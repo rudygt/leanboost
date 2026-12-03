@@ -1,0 +1,144 @@
+"""`leanboost-session check`: diagnostics for an agent, with what Lean already knows how to fix taken care of.
+
+For each file it prints `file:line:col: severity: message` and a summary line, and exits 1 when a file has an
+error (or does not check). On top of the session's diagnostics:
+
+- With `--fix` (or `LEANBOOST_CHECK_FIX=1`), the edits Lean's diagnostics spell out (`autofix.plan`) are applied
+  to the file and it is checked again. They are kept only when the re-check shows no new problem, and each one
+  is reported; otherwise the file is put back as it was.
+- An unknown identifier or constant is followed by the closest names in the project's lemma index (after
+  `leanboost-lemmas index`), or, when the name exists, by where it is declared (an import is missing).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from . import autofix
+from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon
+
+MAX_SUGGESTED = 4  # unknown names per run that get suggestions
+
+
+def _relative(root: Path | None, file: Path) -> str:
+    with contextlib.suppress(ValueError, TypeError):
+        return file.relative_to(root).as_posix()  # type: ignore[arg-type]
+    return str(file)
+
+
+def _check(sock: Path, file: Path, timeout: float) -> dict[str, Any]:
+    return _rpc(sock, {"op": "check", "file_path": str(file), "timeout": timeout}, timeout=timeout + 30.0)
+
+
+def autofixed(sock: Path, file: Path, res: dict[str, Any], timeout: float) -> tuple[dict[str, Any], list[str], bool]:
+    """Apply the edits Lean's diagnostics spell out and keep them only if the re-check adds nothing.
+
+    Returns the result to report, the fixes made (`autofix.Edit.what`), and whether they were kept."""
+    raw = file.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return res, [], False
+    edits = autofix.plan(text, res["diagnostics"])
+    if not edits:
+        return res, [], False
+    file.write_bytes(autofix.apply(text, edits).encode("utf-8"))
+    again = _check(sock, file, timeout)
+    fixed = autofix.fixed_messages(res["diagnostics"], text, edits)
+    if "diagnostics" in again and autofix.no_new_diagnostics(res["diagnostics"], fixed, again["diagnostics"]):
+        return again, [e.what for e in edits], True
+    file.write_bytes(raw)
+    return res, [e.what for e in edits], False
+
+
+def name_hints(catalog: Path, home_package: str, diagnostics: list[dict[str, Any]],
+               cache: dict[str, list[tuple[str, str, str]]]) -> dict[int, str]:
+    """For each unknown-name diagnostic (by index), one line: where the name is declared, or names close to it."""
+    if not catalog.is_file():
+        return {}
+    out: dict[int, str] = {}
+    conn = None
+    try:
+        for i, d in enumerate(diagnostics):
+            m = autofix.UNKNOWN_NAME.search(str(d.get("message", "")))
+            if not m or (m.group(1) not in cache and len(cache) >= MAX_SUGGESTED):
+                continue
+            name = m.group(1)
+            if name not in cache:
+                try:
+                    conn = conn or sqlite3.connect(f"file:{catalog}?mode=ro", uri=True)
+                    cache[name] = autofix.similar_names(conn, name, home_package=home_package)
+                except sqlite3.Error:
+                    cache[name] = []
+            rows = cache[name]
+            if rows and rows[0][0] == name:
+                out[i] = (f"  `{name}` is declared in `{rows[0][1]}`; check that this file imports it "
+                          "(`public import` if a public declaration needs it)")
+            elif rows:
+                out[i] = "  did you mean " + ", ".join(f"`{n}` ({mod})" for n, mod, _ in rows)
+    finally:
+        if conn is not None:
+            conn.close()
+    return out
+
+
+def cli_check(args: argparse.Namespace) -> int:
+    from .lemmas import package_name, store_path
+
+    files = [Path(f).resolve() for f in args.files]
+    missing = [str(f) for f in files if not f.is_file()]
+    if missing:
+        print(f"leanboost-check: no such file: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    fix = args.fix if args.fix is not None else os.environ.get("LEANBOOST_CHECK_FIX") == "1"
+    root = _resolve_root(args.root, files[0])
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    sock = ensure_daemon(sdir, root)
+    catalog = Path(os.environ.get("LEANBOOST_LEMMA_DB") or (store_path(root) if root else Path("/nonexistent")))
+    home = package_name(root) if root else ""
+    suggested: dict[str, list[tuple[str, str, str]]] = {}
+
+    failed = False
+    for f in files:
+        rel = _relative(root, f)
+        started = time.monotonic()
+        res = _check(sock, f, args.timeout)
+        fixes: list[str] = []
+        kept = False
+        if fix and res.get("diagnostics") and res.get("status") != "timeout":
+            res, fixes, kept = autofixed(sock, f, res, args.timeout)
+        elapsed = time.monotonic() - started
+        diags = res.get("diagnostics") or []
+        hints = name_hints(catalog, home, diags, suggested)
+        if args.json:
+            out = dict(res, fixes=fixes, fixes_kept=kept, name_hints={str(i): h.strip() for i, h in hints.items()})
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            for i, d in enumerate(diags):
+                print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
+                if i in hints:
+                    print(hints[i])
+            if fixes and kept:
+                for what in fixes:
+                    print(f"leanboost-check: {rel}: fixed: {what}")
+                print(f"leanboost-check: {rel} was edited on disk by these fixes; re-read it before editing those lines")
+            elif fixes:
+                print(f"leanboost-check: {rel}: Lean's suggested edits were not kept (the re-check changed other "
+                      "diagnostics)")
+            if not res.get("ok") and not diags:
+                print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
+            if res.get("hint"):
+                print(res["hint"], file=sys.stderr)
+            counts = {sev: sum(d["severity"] == sev for d in diags) for sev in ("error", "warning")}
+            print(f"leanboost-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) "
+                  f"in {elapsed:.2f}s")
+        failed |= not res.get("ok")
+    return 1 if failed else 0

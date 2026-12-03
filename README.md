@@ -68,6 +68,7 @@ Run the commands anywhere inside your Lake project.
 
 ```sh
 leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
+leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
 leanboost-session native                            # once: Mathlib's tactics as native code
@@ -75,6 +76,16 @@ leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
 
+- `check` exits with status 1 when a file has an error. After an unknown identifier or constant
+  it suggests the closest names in the project's lemma index (`leanboost-lemmas index`, below),
+  or, if the name exists but is not imported, the module that declares it:
+  ```
+  Analysis/Section_5_1.lean:146:6: error: Unknown constant `Rat.Steady.co`
+    did you mean `Chapter5.Rat.Steady.coe` (Analysis.Section_5_1)
+  ```
+- `check --fix` applies the edits Lean's own diagnostics spell out (below) and checks the file
+  again. The edits stay only if the re-check shows no new problem; `check` then lists each fix
+  and says the file changed on disk. Otherwise the file is put back as it was.
 - `leanboost-session native` builds Mathlib's tactics as native code once per Mathlib version
   (`lake build Mathlib:shared`: about 2 minutes on 16 cores and 210 MB of libraries). Workers
   started afterwards load them; each worker then holds about 50 MB more memory. Until then,
@@ -136,9 +147,9 @@ semiring.
 - **What `dups` is for.** Run `dups` before you submit a module. It shows each new theorem
   that restates one already in Mathlib or in your project.
 
-## Apply Lean's fixes (Python)
+## Apply Lean's fixes
 
-The automatic fixes are a library for now:
+`leanboost-session check --fix` does this from the command line. The same steps from Python:
 
 ```python
 from pathlib import Path
@@ -196,6 +207,8 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, the least recently used worker is closed first (also `leanboost-session serve --memory-percent`) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
 | `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
+| `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
 | `LEANBOOST_ENGINE` | where workers run (default and only engine for now: `local`) |
 | `LEAN_SYSROOT` | use this Lean toolchain |
 

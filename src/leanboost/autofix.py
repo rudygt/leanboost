@@ -253,24 +253,27 @@ def _tokens(name: str) -> list[str]:
     return sorted({w for w in words if len(w) >= 3}, key=len, reverse=True)
 
 
-def similar_names(conn, name: str, limit: int = 5) -> list[tuple[str, str, str]]:
+def similar_names(conn, name: str, limit: int = 5, home_package: str = "") -> list[tuple[str, str, str]]:
     """`(declaration, module, package)` rows of the catalog close to `name`, best first.
 
     `conn` is a sqlite3 connection to the lemma store. Exact full-name hits (the declaration exists,
     so an import is missing) come first, then the same final component in another namespace, then
-    names sharing its longest words that read most alike."""
-    last = name.rpartition(".")[2]
+    names sharing its longest words that read most alike. Among equals, a dependency's declaration comes
+    before one of `home_package` (the project itself)."""
+    ns, _, last = name.rpartition(".")
     toks = _tokens(last)[:3]
-    clauses, params = ["decl_name = ?", "decl_name = ?", "decl_name LIKE ? ESCAPE '\\'"], [name, last]
-    params.append("%." + last.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+
+    def like(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    # One query per way of being close, each with its own limit, so a broad one cannot crowd out the rest.
+    queries = [("decl_name IN (?, ?)", [name, last]), ("decl_name LIKE ? ESCAPE '\\'", ["%." + like(last)])]
     if toks:
-        clauses.append("(" + " AND ".join("decl_name LIKE ?" for _ in toks) + ")")
-        params += [f"%{t}%" for t in toks]
-    rows = conn.execute(
-        f"SELECT decl_name, module, source_pkg FROM catalog WHERE kind = 'user' AND ({' OR '.join(clauses)}) LIMIT 5000",
-        params,
-    ).fetchall()
-    ns = name.rpartition(".")[0]
+        queries.append((" AND ".join("decl_name LIKE ?" for _ in toks), [f"%{t}%" for t in toks]))
+    if ns:  # same namespace (possibly under an opened one), same first letters: `Rat.Steady.co` → `….Rat.Steady.coe`
+        queries.append(("decl_name LIKE ? ESCAPE '\\'", [f"%{like(ns)}.{like(last[:2])}%"]))
+    rows = [r for where, params in queries for r in conn.execute(
+        f"SELECT decl_name, module, source_pkg FROM catalog WHERE kind = 'user' AND {where} LIMIT 2000", params)]
     flat = name.lower().replace(".", "_")
 
     def alike(decl: str) -> float:
@@ -287,7 +290,7 @@ def similar_names(conn, name: str, limit: int = 5) -> list[tuple[str, str, str]]
             decl == name,
             d_last == last,
             alike(decl) + 0.2 * difflib.SequenceMatcher(None, d_ns, ns).ratio(),
-            row[2] != "TauCeti",
+            row[2] != home_package,
             -len(decl),
         )
 

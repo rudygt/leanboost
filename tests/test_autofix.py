@@ -101,7 +101,7 @@ class TestSimilarNames(unittest.TestCase):
         rows = [
             ("continuous_subtypeVal", "Mathlib.Topology.Constructions", "mathlib", "user"),
             ("Continuous.subtype_val", "Mathlib.Topology.Constructions", "mathlib", "user"),
-            ("TauCeti.BinaryQuadraticForm.cmPoint", "TauCeti.NumberTheory.BQF", "TauCeti", "user"),
+            ("MyLib.BinaryQuadraticForm.cmPoint", "MyLib.NumberTheory.BQF", "MyLib", "user"),
             ("Real.sqrt_nonneg", "Mathlib.Analysis.SpecialFunctions.Sqrt", "mathlib", "user"),
             ("_private.X.0.continuous_subtype_val_aux", "X", "mathlib", "priv"),
         ]
@@ -112,10 +112,22 @@ class TestSimilarNames(unittest.TestCase):
         self.assertNotIn("Real.sqrt_nonneg", got)
         self.assertNotIn("_private.X.0.continuous_subtype_val_aux", got)
         self.assertEqual(
-            [r[0] for r in autofix.similar_names(conn, "TauCeti.QuadraticOrder.cmPoint")],
-            ["TauCeti.BinaryQuadraticForm.cmPoint"],
+            [r[0] for r in autofix.similar_names(conn, "MyLib.QuadraticOrder.cmPoint")],
+            ["MyLib.BinaryQuadraticForm.cmPoint"],
         )
         self.assertEqual(autofix.similar_names(conn, "Real.sqrt_nonneg")[0][0], "Real.sqrt_nonneg")
+
+    def test_a_short_name_is_found_in_its_namespace_under_an_opened_one(self):
+        # teorth/analysis: `Rat.Steady.co` written inside `namespace Chapter5`, which declares `Rat.Steady.coe`.
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE catalog (decl_name TEXT, module TEXT, source_pkg TEXT, kind TEXT)")
+        conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?)", [
+            ("Chapter5.Rat.Steady.coe", "Analysis.Section_5_1", "Analysis", "user"),
+            ("Chapter5.Rat.Steady.add", "Analysis.Section_5_1", "Analysis", "user"),
+            ("Rat.cast_coe", "Mathlib.Data.Rat.Cast", "mathlib", "user"),
+        ])
+        got = [r[0] for r in autofix.similar_names(conn, "Rat.Steady.co")]
+        self.assertEqual(got, ["Chapter5.Rat.Steady.coe"])
 
 
 def _has_lean() -> bool:

@@ -1010,34 +1010,6 @@ def _resolve_root(explicit_root: str | None, target_file: Path | None = None) ->
     return find_checkout(target_file.resolve().parent if target_file else Path.cwd())
 
 
-def cli_check(args: argparse.Namespace) -> int:
-    files = [Path(f).resolve() for f in args.files]
-    missing = [str(f) for f in files if not f.is_file()]
-    if missing:
-        print(f"leanboost-check: no such file: {', '.join(missing)}", file=sys.stderr)
-        return 2
-    root = _resolve_root(args.root, files[0])
-    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
-
-    any_failed = False
-    for f in files:
-        res = _rpc(sock, {"op": "check", "file_path": str(f), "timeout": args.timeout}, timeout=args.timeout + 30.0)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False))
-        else:
-            rel = res.get("rel_path") or str(f)
-            for d in res.get("diagnostics") or []:
-                print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
-            if not res.get("ok") and not res.get("diagnostics"):
-                print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
-            if res.get("hint"):
-                print(res["hint"], file=sys.stderr)
-        if not res.get("ok"):
-            any_failed = True
-    return 1 if any_failed else 0
-
-
 def cli_native(args: argparse.Namespace) -> int:
     """Build Mathlib's tactics as native code (`lake build Mathlib:shared`) for new workers to load."""
     root = _resolve_root(args.root)
@@ -1186,6 +1158,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--session-dir", default=None)
     p_check.add_argument("--timeout", type=float, default=300.0)
     p_check.add_argument("--json", action="store_true")
+    p_check.add_argument("--fix", dest="fix", action="store_true", default=None,
+                         help="apply the edits Lean's diagnostics spell out, kept only if nothing new breaks "
+                              "(default: LEANBOOST_CHECK_FIX=1)")
+    p_check.add_argument("--no-fix", dest="fix", action="store_false")
 
     p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
     p_goals.add_argument("file")
@@ -1236,6 +1212,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(_rpc(sock, {"op": "status"}, 5.0), indent=2))
         return 0
     if args.cmd == "check":
+        from .check import cli_check
+
         return cli_check(args)
     if args.cmd == "goals":
         return cli_goals(args)
