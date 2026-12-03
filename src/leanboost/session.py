@@ -3,7 +3,7 @@
 A bounded LRU pool (`MAX_OPEN = 2` import headers by default) of warm session worker processes
 (`worker/Session.lean`):
   - Dynamically linked against `libleanshared` with automatic `LD_PRELOAD` of native `Mathlib` `.so`s
-  - `LEANBOOST_LEAK_ENV=1`, `MIMALLOC_ALLOW_THP=0`, tactic warmup, `markDeep`, and `sealHeap`
+  - imports leaked as persistent (`leakEnv`), `MIMALLOC_ALLOW_THP=0`, tactic warmup, `markDeep`, and `sealHeap`
   - Incremental per-command `Command.State` checkpoints in the parent (`infoState.enabled := false`)
   - Ephemeral `fork()` child execution for the active tail command, mid-file `goals`, mid-file `try`
     (with hard timeout `SIGKILL`), and `NormStmtExpr` `lookup` — zero parent memory drift.
@@ -35,6 +35,7 @@ from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
     CACHE_ROOT,
     checkout_context,
+    discover_native_preload,
     find_checkout,
     find_lean_sysroot,
     resolve_project_env,
@@ -128,6 +129,23 @@ def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, 
         "rel_path": rel_path,
         "module_name": mod_name,
     }
+
+
+NATIVE_HINT = (
+    "hint: Mathlib's tactics run interpreted in this project; `leanboost-session native` builds them as native "
+    "code once (about 2 minutes on 16 cores), and workers then start several times faster"
+)
+
+
+def _has_mathlib(root: Path | None) -> bool:
+    return root is not None and (root / ".lake" / "packages" / "mathlib").is_dir()
+
+
+def native_hint(root: Path | None, imports: tuple[str, ...], native: bool) -> str | None:
+    """The hint to build native Mathlib, for a worker that imports Mathlib and runs its tactics interpreted."""
+    if native or os.environ.get("LEANBOOST_NO_NATIVE") == "1" or not _has_mathlib(root):
+        return None
+    return NATIVE_HINT if any(m == "Mathlib" or m.startswith("Mathlib.") for m in imports) else None
 
 
 class FileSessionPool:
@@ -515,6 +533,8 @@ class FileSessionPool:
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
             res["native_preloaded"] = w.native
+            if cold and (hint := native_hint(self.root, info["imports"], w.native)):
+                res["hint"] = hint  # once per worker start, not on every check
             return res
 
         return self._restoring_imports(p, run, timeout, diagnostics=True)
@@ -925,9 +945,40 @@ def cli_check(args: argparse.Namespace) -> int:
                 print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
             if not res.get("ok") and not res.get("diagnostics"):
                 print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
+            if res.get("hint"):
+                print(res["hint"], file=sys.stderr)
         if not res.get("ok"):
             any_failed = True
     return 1 if any_failed else 0
+
+
+def cli_native(args: argparse.Namespace) -> int:
+    """Build Mathlib's tactics as native code (`lake build Mathlib:shared`) for new workers to load."""
+    root = _resolve_root(args.root)
+    if not _has_mathlib(root):
+        print("leanboost-session native: this project does not depend on Mathlib (no .lake/packages/mathlib)",
+              file=sys.stderr)
+        return 2
+    lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+    print("building Mathlib:shared (about 2 minutes on 16 cores) ...", file=sys.stderr, flush=True)
+    t0 = time.monotonic()
+    built = subprocess.run([lake, "build", "Mathlib:shared"], cwd=root, capture_output=True, text=True, check=False)
+    if built.returncode != 0:
+        tail = "\n".join((built.stdout + built.stderr).strip().splitlines()[-30:])
+        print(f"leanboost-session native: `lake build Mathlib:shared` failed:\n{tail}", file=sys.stderr)
+        return built.returncode
+    preload = discover_native_preload(project_dir=root, env={})
+    if not preload:
+        print("leanboost-session native: the build succeeded but left no libmathlib_Mathlib.so", file=sys.stderr)
+        return 1
+    libs = preload.split(":")
+    mb = sum(Path(p).stat().st_size for p in libs) / 1e6
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    stop_daemon(sdir)  # its workers started without the libraries
+    note = "" if os.environ.get("LEANBOOST_NO_NATIVE") != "1" else " (LEANBOOST_NO_NATIVE=1 keeps them off)"
+    print(f"native Mathlib built in {time.monotonic() - t0:.0f} s: {len(libs)} libraries, {mb:.0f} MB; "
+          f"new workers load them{note}")
+    return 0
 
 
 def cli_goals(args: argparse.Namespace) -> int:
@@ -1032,6 +1083,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--session-dir", default=None)
     p_stop.add_argument("--root", default=None)
 
+    p_native = sub.add_parser("native", help="Build Mathlib's tactics as native code for workers to load")
+    p_native.add_argument("--root", default=None)
+    p_native.add_argument("--session-dir", default=None)
+
     p_status = sub.add_parser("status", help="Show warm workers in the session daemon")
     p_status.add_argument("--session-dir", default=None)
     p_status.add_argument("--root", default=None)
@@ -1079,6 +1134,8 @@ def main(argv: list[str] | None = None) -> int:
         sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
         stop_daemon(sdir)
         return 0
+    if args.cmd == "native":
+        return cli_native(args)
     if args.cmd == "status":
         root = _resolve_root(args.root)
         sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)

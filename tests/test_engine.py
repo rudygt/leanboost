@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
 from leanboost.session import MAX_PARENT_DIRTY_KIB, FileSessionPool
+from leanboost.session import main as session_main
 
 
 class FakeWorker:
     def __init__(self, spec: WorkerSpec, engine: FakeEngine) -> None:
         self.spec, self.engine = spec, engine
         self.ready_info: dict[str, Any] = {"pid": 4242, "is_module": False}
-        self.startup_s, self.native = 0.01, False
+        self.startup_s, self.native = 0.01, engine.native
         self.dirty, self.closed, self.requests = 0, False, []
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
@@ -43,7 +46,7 @@ class FakeEngine:
 
     def __init__(self) -> None:
         self.started: list[FakeWorker] = []
-        self.dead = self.header_changed_once = False
+        self.dead = self.header_changed_once = self.native = False
 
     def start(self, spec: WorkerSpec) -> FakeWorker:
         w = FakeWorker(spec, self)
@@ -108,6 +111,64 @@ class TestPoolOverAnEngine(unittest.TestCase):
         self.assertTrue(self.pool.check(a)["ok"])
         self.assertEqual(len(self.engine.started), 2)
         self.assertEqual(len(self.engine.started[1].requests), 1)
+
+
+    def test_a_mathlib_worker_without_native_code_hints_once_at_its_start(self) -> None:
+        (self.tmp / ".lake" / "packages" / "mathlib").mkdir(parents=True)
+        a = self.file("A.lean", "import Mathlib.Tactic")
+        self.assertIn("leanboost-session native", self.pool.check(a).get("hint", ""))
+        self.assertNotIn("hint", self.pool.check(a))  # same worker: said once
+        self.assertNotIn("hint", self.pool.check(self.file("B.lean", "import Init")))  # no Mathlib import
+        self.engine.native = True
+        self.engine.dead = True  # the next check starts a native worker
+        self.engine.started[-1].closed = True
+        self.engine.dead = False
+        self.assertNotIn("hint", self.pool.check(a))
+
+
+class TestNativeCommand(unittest.TestCase):
+    """`leanboost-session native` runs `lake build Mathlib:shared` (a scripted `lake` here)."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-native-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "proj"
+        (self.root / ".lake").mkdir(parents=True)
+        (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n")
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        lake = bin_dir / "lake"
+        lake.write_text(
+            "#!/bin/sh\n"
+            'echo "$@" >> "$LAKE_LOG"\n'
+            "lib=.lake/packages/mathlib/.lake/build/lib\n"
+            'mkdir -p "$lib" && head -c 1000000 /dev/zero > "$lib/libmathlib_Mathlib.so"\n'
+        )
+        lake.chmod(0o755)
+        self.env = patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}",
+                                           "LAKE_LOG": str(self.tmp / "lake.log"),
+                                           "LEANBOOST_SESSION_DIR": str(self.tmp / "session")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def run_cli(self) -> tuple[int, str]:
+        err = io.StringIO()
+        with redirect_stderr(err), redirect_stdout(err):
+            rc = session_main(["native", "--root", str(self.root)])
+        return rc, err.getvalue()
+
+    def test_builds_mathlib_shared_and_reports_the_libraries(self) -> None:
+        (self.root / ".lake" / "packages" / "mathlib").mkdir(parents=True)
+        rc, out = self.run_cli()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((self.tmp / "lake.log").read_text().split(), ["build", "Mathlib:shared"])
+        self.assertIn("1 libraries, 1 MB; new workers load them", out)
+
+    def test_a_project_without_mathlib_is_refused_before_building(self) -> None:
+        rc, out = self.run_cli()
+        self.assertEqual(rc, 2)
+        self.assertIn("does not depend on Mathlib", out)
+        self.assertFalse((self.tmp / "lake.log").exists())
 
 
 class TestDefaultEngine(unittest.TestCase):

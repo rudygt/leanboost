@@ -19,15 +19,22 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 ## Measured
 
 A copy of `PFR/Endgame.lean` (487 lines, imports Mathlib) in the
-[PFR project](https://github.com/teorth/pfr), on one Linux machine:
+[PFR project](https://github.com/teorth/pfr), on one Linux machine (16 cores). The last
+column has Mathlib's tactics built as native code (`leanboost-session native`, below).
 
-| What | Time |
-|---|---|
-| `lake env lean` on the file (every check without leanboost) | 6.1 s |
-| First `leanboost-session check` (loads imports, checks the whole file) | 6.1 s |
-| Check again, nothing changed | 0.5 s |
-| Add a theorem at the end, check | 0.4 s |
-| Change a proof in the middle of the file, check | 1.4 s |
+| What | Time | With native Mathlib |
+|---|---|---|
+| `lake env lean` on the file (every check without leanboost) | 6.1 s | |
+| First `leanboost-session check` (loads imports, checks the whole file) | 6.1 s | 5.0 s |
+| of which starting the worker (imports and warm-up) | 3.5 s | 0.75 s |
+| Check again, nothing changed | 0.5 s | 0.36 s |
+| Add a theorem at the end, check | 0.4 s | 0.36 s |
+| Change a proof in the middle of the file, check | 1.4 s | 1.4 s |
+
+Native code speeds up Mathlib's own tactics (`norm_num`, `positivity`, `linarith`, simp
+extensions), not Lean's elaborator, which is compiled already: this file's proofs barely
+change, while tactic-heavy proofs have elaborated 2.4 times faster in our tests. Every new
+worker starts faster, which matters whenever a file's imports change.
 
 Lemma lookup on the same project (Mathlib, PFR and the toolchain: 11,710 modules, 568,343
 theorems):
@@ -63,10 +70,15 @@ Run the commands anywhere inside your Lake project.
 leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
+leanboost-session native                            # once: Mathlib's tactics as native code
 leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
 
+- `leanboost-session native` builds Mathlib's tactics as native code once per Mathlib version
+  (`lake build Mathlib:shared`: about 2 minutes on 16 cores and 210 MB of libraries). Workers
+  started afterwards load them; each worker then holds about 50 MB more memory. Until then,
+  `check` says so once when it starts a worker that imports Mathlib.
 - `try` runs a tactic at a line in a throwaway copy of the session. It prints `PROVED`, or the
   goals that remain, and the file is not changed.
 - `--json` gives machine-readable output.
@@ -161,7 +173,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
   a pool of VM clones restored from a snapshot of a warm worker, for isolation or for checking
   proofs in bulk on a server.
 - **Native tactics.** If the project has built Mathlib's shared library
-  (`lake build Mathlib:shared`), workers load it, so tactics run compiled code.
+  (`leanboost-session native`), workers load it, so tactics run compiled code.
 - **Index.** A small Lean program reads each module's `.olean` files and writes, for every
   theorem, a 128-bit hash of its normalized statement. The session worker computes the same
   hash for a statement you type.

@@ -167,7 +167,6 @@ class LocalForkWorker:
         env["LEANBOOST_MODULE_NAME"] = spec.module_name
         env["LEANBOOST_PACKAGE"] = spec.package_name
         env["LEANBOOST_OPTIONS"] = json.dumps(spec.lean_options)
-        env["LEANBOOST_LEAK_ENV"] = "1"
         env["MIMALLOC_ALLOW_THP"] = "0"
         if "LD_PRELOAD" not in env:
             if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):

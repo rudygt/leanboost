@@ -138,7 +138,7 @@ def discover_native_preload(
     `LEANBOOST_NATIVE_PRELOAD` names them explicitly (colon separated); `LEANBOOST_NO_NATIVE=1` turns this off.
     Otherwise they come from a `lake build Mathlib:shared` under the project's `.lake/packages`.
     """
-    e = env or os.environ
+    e = os.environ if env is None else env
     if e.get("LEANBOOST_NO_NATIVE") == "1":
         return None
     if explicit := e.get("LEANBOOST_NATIVE_PRELOAD"):
