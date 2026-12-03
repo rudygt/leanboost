@@ -1,50 +1,196 @@
 # leanboost
 
-A fast Lean 4 verification loop for AI agents.
+Fast Lean 4 checking for AI agents that write proofs.
 
-Agents that write Lean spend most of their time and tokens waiting on builds, re-reading
-long files and repeating mechanical mistakes. leanboost keeps Lean warm and answers in place:
+An agent proving theorems in Lean works in a loop: edit a file, check it, read the errors, try
+again. With plain Lean every check re-imports Mathlib and re-elaborates the whole file, and every
+mechanical mistake costs another round trip. leanboost makes each pass of that loop cheaper:
 
-- **Warm file sessions**: check, goals and tactic tries against an already-elaborated file
-  prefix, instead of a cold `lake env lean` per attempt.
-- **Lean's own fixes, applied**: unused simp arguments, deprecated names and "Try this"
-  suggestions are fixed in place and kept only when a re-check adds no new diagnostics.
-- **Does this already exist?**: every theorem of a project, its dependencies (Mathlib) and
-  the toolchain, keyed by its normalized statement, so a lemma is found whatever its name,
-  binder names, universe names or which binders are implicit. The same index suggests the name an unknown identifier
-  most likely meant.
+- **Warm sessions.** A background worker keeps the file's imports loaded and remembers the
+  file command by command. After an edit, only the changed commands and the ones after them
+  run again.
+- **Lemma lookup by statement.** Every theorem of your project, its dependencies and the
+  Lean toolchain is indexed by a normalized form of its statement. Before proving something,
+  ask whether it already exists, whatever it is named.
+- **Lean's own fixes, applied.** Unused simp arguments, deprecated names and Lean's
+  "did you mean" hints are turned into exact source edits. You keep an edit only when a
+  re-check shows no new problems.
 
-Status: pre-release, being extracted from a private research codebase. Linux only (the
-session worker forks).
+## Measured
 
-## Use
+A copy of `PFR/Endgame.lean` (487 lines, imports Mathlib) in the
+[PFR project](https://github.com/teorth/pfr), on one Linux machine:
 
-Requires Python 3.11+, [elan](https://github.com/leanprover/elan) with the project's
-toolchain installed, git and a C compiler. Run the commands inside a built Lake project.
+| What | Time |
+|---|---|
+| `lake env lean` on the file (every check without leanboost) | 6.1 s |
+| First `leanboost-session check` (loads imports, checks the whole file) | 6.1 s |
+| Check again, nothing changed | 0.5 s |
+| Add a theorem at the end, check | 0.4 s |
+| Change a proof in the middle of the file, check | 1.4 s |
+
+Lemma lookup on the same project (Mathlib, PFR and the toolchain: 11,710 modules, 568,343
+theorems):
+
+| What | Time |
+|---|---|
+| First `leanboost-lemmas index` | 46 s |
+| Index again when nothing was rebuilt | 0.6 s |
+| Look up a statement, session warm | about 0.15 s |
+
+## Requirements
+
+- Linux. The worker uses `fork()`.
+- Python 3.11 or later.
+- [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
+- git and a C compiler (`cc`), to build the worker the first time.
+- A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
+
+## Install
 
 ```sh
-# Check files incrementally; a background daemon keeps one warm worker per import set.
-leanboost-session check MyProject/Foo.lean
-leanboost-session goals MyProject/Foo.lean 42
-leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
-
-# Index every built theorem (Mathlib: about a minute, then only what was rebuilt).
-leanboost-lemmas index
-leanboost-lemmas lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
-leanboost-lemmas lookup --name card_union
-leanboost-lemmas dups MyProject.Foo   # theorems of a module already proved elsewhere
+git clone https://github.com/rudygt/leanboost
+uv tool install ./leanboost     # or: pip install ./leanboost
 ```
 
-The first session builds its worker: leanboost clones the
-[Lean REPL](https://github.com/leanprover-community/repl) at the tag of your toolchain's Lean
-version, builds it, and links the worker against it under `~/.cache/leanboost`. Set
-`LEANBOOST_REPL_DIR` to use a REPL build of your own. The lemma catalog lives in the project
-at `.lake/leanboost/lemmas.sqlite`.
+This installs two commands: `leanboost-session` and `leanboost-lemmas`.
 
-When the project has built `Mathlib:shared` (`lake build Mathlib:shared`), workers load the
-native Mathlib libraries so tactics run compiled code.
+## Check files: `leanboost-session`
 
-## Publishing hygiene
+Run the commands anywhere inside your Lake project.
 
-Every commit passes `scripts/check-public.py`, which refuses home-directory paths, cloud
-account ids, credentials, private keys and personal email addresses. CI runs it on each push.
+```sh
+leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
+leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
+leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
+leanboost-session status                            # the warm workers
+leanboost-session stop
+```
+
+- `try` runs a tactic at a line in a throwaway copy of the session. It prints `PROVED`, or the
+  goals that remain, and the file is not changed.
+- `--json` gives machine-readable output.
+- The first command starts a background daemon for the project. It keeps up to two warm
+  workers, one for each set of imports, and stops after 15 idle minutes.
+- If the file imports a module of your project that is missing or older than its source, the
+  check runs `lake build` for that module first.
+
+### The first run
+
+The worker links against the [Lean REPL](https://github.com/leanprover-community/repl) built
+for your toolchain. On the first run, leanboost clones the REPL at the tag that matches your
+Lean version (for example `v4.37.0-rc1`), builds it, and links the worker. All of this goes
+under `~/.cache/leanboost` and happens once per toolchain. If the REPL has no tag for your
+version, build a matching REPL yourself and set `LEANBOOST_REPL_DIR` to its directory.
+
+## Find lemmas: `leanboost-lemmas`
+
+```sh
+leanboost-lemmas index                 # scan everything built; later runs rescan only what changed
+leanboost-lemmas lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
+leanboost-lemmas lookup --name card_union
+leanboost-lemmas dups MyProject.Foo    # theorems in a module that are already proved elsewhere
+```
+
+```
+key be8196982ad8e638661dba6bccd42577, elaborated in 0.14 s: 1 match(es)
+mathlib	Finset.card_union_add_card_inter	Mathlib.Data.Finset.Card
+```
+
+`lookup` elaborates the statement in a warm session worker. It then compares the statement's
+key with the index.
+
+The key does not depend on:
+- binder names;
+- universe names;
+- which binders are implicit;
+- `>`, `≥` and `≠`, which match `<`, `≤` and `¬ =`.
+
+The key does depend on the order of the binders.
+
+- **The statement's context.** By default the statement uses the imports `Mathlib` (or `Init`
+  if the project has no Mathlib). Add `--import`, `--open`, or `--file` to elaborate it
+  inside one of your files, with that file's imports and local definitions.
+- **What the index reads.** `index` reads the compiled `.olean` files directly; it imports and
+  elaborates nothing.
+- **Where the index lives.** The index is at `.lake/leanboost/lemmas.sqlite` in your project.
+- **What `dups` is for.** Run `dups` before you submit a module. It shows each new theorem
+  that restates one already in Mathlib or in your project.
+
+## Apply Lean's fixes (Python)
+
+The automatic fixes are a library for now:
+
+```python
+from pathlib import Path
+from leanboost import autofix
+from leanboost.session import FileSessionPool
+
+pool = FileSessionPool(root=Path("."))
+path = Path("MyProject/Foo.lean")
+before = pool.check(path)
+text = path.read_text()
+edits = autofix.plan(text, before["diagnostics"])
+path.write_text(autofix.apply(text, edits))
+after = pool.check(path)
+fixed = autofix.fixed_messages(before["diagnostics"], text, edits)
+if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnostics"]):
+    path.write_text(text)  # the fix made things worse: put the file back
+```
+
+`autofix.plan` turns these diagnostics into edits:
+- unused simp arguments;
+- deprecated names, when the replacement has the same type;
+- hints that show a character diff, such as `letI` to `let`.
+
+`autofix.similar_names` lists the indexed names closest to an unknown identifier.
+
+## How it works
+
+- **Sessions.** One worker process per set of imports loads them once.
+  - The worker keeps Lean's state after each command of the file. A check elaborates only
+    from the first changed command onward.
+  - The last command, goal queries and tactic tries run in a forked child process. The warm
+    parent never changes, and a runaway tactic is killed without losing the session.
+  - After loading, the worker marks the imported environment as permanent and compacts its
+    heap. Forked children then share that memory with the parent instead of copying it.
+- **Native tactics.** If the project has built Mathlib's shared library
+  (`lake build Mathlib:shared`), workers load it, so tactics run compiled code.
+- **Index.** A small Lean program reads each module's `.olean` files and writes, for every
+  theorem, a 128-bit hash of its normalized statement. The session worker computes the same
+  hash for a statement you type.
+
+## Configuration
+
+| Variable | Effect |
+|---|---|
+| `LEANBOOST_REPL_DIR` | use this REPL build instead of cloning one |
+| `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
+| `LEANBOOST_MAX_OPEN` | warm workers per project (default 2) |
+| `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
+| `LEANBOOST_MAX_PARENT_DIRTY_MIB` | restart a worker whose private memory grows past this (default 900) |
+| `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
+| `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEAN_SYSROOT` | use this Lean toolchain |
+
+## Status
+
+Pre-release. leanboost is being extracted from a private research codebase, where it runs in
+an agent loop that writes and submits Mathlib-style proofs. Expect the commands and options to
+change.
+
+## Development
+
+```sh
+PYTHONPATH=src uv run --no-project --with pytest python -m pytest tests
+```
+
+The tests build a real worker and need a Lean toolchain; without one, those tests are skipped.
+
+Every commit passes `scripts/check-public.py` (also run in CI). The script blocks
+home-directory paths, cloud account IDs, credentials, private keys and personal email
+addresses. To enable it as a pre-commit hook, run `git config core.hooksPath .githooks`.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
