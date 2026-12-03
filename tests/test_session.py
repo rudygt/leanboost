@@ -1,0 +1,634 @@
+"""Unit tests for the unified incremental `FileSessionPool` (`check`, `goals`, `try`, `lookup`)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from leanboost.session import (
+    FileSessionPool,
+    ensure_daemon,
+    lean_options_for,
+    stop_daemon,
+)
+from leanboost.session import main as session_cli
+from leanboost.toolchain import find_lean_sysroot
+
+
+def _has_toolchain() -> bool:
+    try:
+        find_lean_sysroot()
+    except Exception:
+        return False
+    return True
+
+
+@unittest.skipUnless(_has_toolchain(), "a Lean toolchain is required")
+class TestFileSession(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-session-"))
+        self.pool = FileSessionPool(root=self.tmp, max_open=2, lean_options={})
+
+    def tearDown(self) -> None:
+        self.pool.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_incremental_check_goals_try_and_lookup(self) -> None:
+        mod_file = self.tmp / "Sample.lean"
+        mod_file.write_text(
+            "module\n\n"
+            "public import Init\n\n"
+            "public def addTwo (n : Nat) : Nat := n + 2\n\n"
+            "public theorem mid_thm (a b : Nat) : a + b = b + a := by\n"
+            "  sorry\n\n"
+            "public theorem end_thm (n : Nat) : addTwo n = n + 2 := by\n"
+            "  rfl\n",
+            encoding="utf-8",
+        )
+
+        # 1. Initial check (clean except sorry warning when warningAsError=false)
+        r1 = self.pool.check(mod_file)
+        self.assertTrue(r1["ok"], r1)
+        self.assertGreaterEqual(r1.get("added_cmds", 0), 2, r1)
+
+        # 2. An unchanged re-check elaborates nothing new
+        r1_again = self.pool.check(mod_file)
+        self.assertEqual(r1_again.get("added_cmds"), 0, r1_again)
+        self.assertEqual(r1_again["diagnostics"], r1["diagnostics"])
+
+        # 3. Edit ONLY the bottom theorem to have an error -> reuses prefix checkpoints (`added_cmds == 0`)
+        mod_file.write_text(
+            "module\n\n"
+            "public import Init\n\n"
+            "public def addTwo (n : Nat) : Nat := n + 2\n\n"
+            "public theorem mid_thm (a b : Nat) : a + b = b + a := by\n"
+            "  omega\n\n"
+            "public theorem end_thm (n : Nat) : addTwo n = n + 3 := by\n"
+            "  rfl\n",
+            encoding="utf-8",
+        )
+        r_bad = self.pool.check(mod_file)
+        self.assertFalse(r_bad["ok"])
+        self.assertTrue(any(d["severity"] == "error" and d["line"] >= 10 for d in r_bad["diagnostics"]), r_bad)
+
+        # 4. Mid-file `goals` and `try` even while `end_thm` below line 8 is broken!
+        mod_file.write_text(
+            "module\n\n"
+            "public import Init\n\n"
+            "public def addTwo (n : Nat) : Nat := n + 2\n\n"
+            "public theorem mid_thm (a b : Nat) : a + b = b + a := by\n"
+            "  sorry\n\n"
+            "public theorem broken_below : 1 = 2 := by\n"
+            "  rfl\n",
+            encoding="utf-8",
+        )
+        g = self.pool.goals(mod_file, 8)
+        self.assertTrue(g["ok"], g)
+        self.assertTrue(any("a + b = b + a" in s for s in g["goals_before"]), g)
+
+        # Try partial tactic (`intro` / `have`) -> leaves open goal (`status == "ok"`)
+        t_step = self.pool.try_tactic(mod_file, 8, "have h : a + 0 = a := Nat.add_zero a")
+        self.assertTrue(t_step["ok"], t_step)
+        self.assertEqual(t_step["status"], "ok")
+        self.assertEqual(len(t_step["goals_after"]), 1)
+        self.assertIn("h : a + 0 = a", t_step["goals_after"][0])
+
+        # Try closing tactic (`omega`) -> `status == "proved"` and file on disk is untouched!
+        t_prove = self.pool.try_tactic(mod_file, 8, "omega")
+        self.assertTrue(t_prove["ok"], t_prove)
+        self.assertEqual(t_prove["status"], "proved")
+        self.assertIn("sorry", mod_file.read_text(encoding="utf-8"))
+
+        # Try invalid tactic -> `status == "error"`
+        t_err = self.pool.try_tactic(mod_file, 8, "exact 42")
+        self.assertFalse(t_err["ok"])
+        self.assertEqual(t_err["status"], "error")
+
+        # Try sorry smuggling -> rejected (`status == "error"`, not `"proved"`)
+        t_sorry = self.pool.try_tactic(mod_file, 8, "sorry")
+        self.assertFalse(t_sorry["ok"], t_sorry)
+        self.assertEqual(t_sorry["status"], "error")
+
+        # Try infinite-loop tactic bomb -> killed at timeout, parent stays healthy!
+        t_loop = self.pool.try_tactic(mod_file, 8, "sleep 5000", timeout=0.6)
+        self.assertFalse(t_loop["ok"])
+        self.assertEqual(t_loop["status"], "timeout")
+
+        # Confirm warm parent survived the timeout kill cleanly
+        t_after = self.pool.try_tactic(mod_file, 8, "omega")
+        self.assertTrue(t_after["ok"], t_after)
+        self.assertEqual(t_after["status"], "proved")
+
+        # 5. Statement keys for lookup reuse the warm `module` worker (no 2nd worker spawned)
+        self.assertEqual(len(self.pool._workers), 1)
+        k1 = self.pool.statement_key("(x y : Nat) : x + y = y + x", imports=("Init",))
+        k2 = self.pool.statement_key("∀ {a b : Nat}, a + b = b + a", imports=("Init",))
+        self.assertTrue(k1["ok"] and k2["ok"], (k1, k2))
+        self.assertEqual(k1["norm_key"], k2["norm_key"])
+        self.assertEqual(len(self.pool._workers), 1)
+        self.assertFalse(self.pool.statement_key("(x : Nat) : x = x + 1 +", imports=("Init",))["ok"])
+
+        # Confirm `norm_key` from the reused `module` worker matches a plain non-module worker identically
+        plain_pool = FileSessionPool(root=self.tmp, max_open=1, lean_options={})
+        try:
+            k_plain = plain_pool.statement_key("(x y : Nat) : x + y = y + x", imports=("Init",))
+            self.assertTrue(k_plain["ok"], k_plain)
+            self.assertEqual(k1["norm_key"], k_plain["norm_key"])
+        finally:
+            plain_pool.close()
+
+    def test_try_accepts_semicolon_and_multiline_tactic_sequences(self) -> None:
+        f = self.tmp / "TrySeq.lean"
+        f.write_text(
+            "theorem seq1 (a b : Nat) : a + b = b + a := by\n"
+            "  sorry\n",
+            encoding="utf-8",
+        )
+        # Semicolon-chained closing sequence (like the prompt example `simp [hx]; ring`)
+        t_semi = self.pool.try_tactic(f, 2, "have h : a + 0 = a := Nat.add_zero a; omega")
+        self.assertTrue(t_semi["ok"], t_semi)
+        self.assertEqual(t_semi["status"], "proved", t_semi)
+
+        # Semicolon-chained partial sequence leaves expected hypotheses in goal state
+        t_part = self.pool.try_tactic(
+            f, 2, "have h1 : a + 0 = a := Nat.add_zero a; have h2 : b + 0 = b := Nat.add_zero b"
+        )
+        self.assertTrue(t_part["ok"], t_part)
+        self.assertEqual(t_part["status"], "ok", t_part)
+        self.assertIn("h1 : a + 0 = a", t_part["goals_after"][0])
+        self.assertIn("h2 : b + 0 = b", t_part["goals_after"][0])
+
+        # Multi-line indented tactic sequence closing goal
+        t_multi = self.pool.try_tactic(f, 2, "have h : a + 0 = a := by\n  simp\nomega")
+        self.assertTrue(t_multi["ok"], t_multi)
+        self.assertEqual(t_multi["status"], "proved", t_multi)
+
+        # Error on the second line of a multi-line tactic sequence reports at file line 3
+        t_err = self.pool.try_tactic(f, 2, "have h : a + 0 = a := Nat.add_zero a\nexact foo")
+        self.assertFalse(t_err["ok"], t_err)
+        self.assertEqual(t_err["status"], "error", t_err)
+        self.assertTrue(any("foo" in d["message"] and d["line"] == 3 for d in t_err["diagnostics"]), t_err)
+
+        # Out-of-range line reports the last command's line range
+        t_oob = self.pool.try_tactic(f, 99, "omega")
+        self.assertFalse(t_oob["ok"], t_oob)
+        self.assertIn("last command spans lines", t_oob.get("error", ""), t_oob)
+
+        # Linters are silenced during try trials (unused hypothesis produces no warning)
+        t_quiet = self.pool.try_tactic(f, 2, "have unused_h : True := trivial; omega")
+        self.assertTrue(t_quiet["ok"], t_quiet)
+        self.assertEqual(t_quiet["status"], "proved", t_quiet)
+        self.assertEqual(t_quiet.get("diagnostics"), [], t_quiet)
+
+    def test_try_accepts_block_copied_with_file_indentation(self) -> None:
+        f = self.tmp / "TryIndent.lean"
+        f.write_text(
+            "theorem ind1 (a b : Nat) : a + b = b + a := by\n"
+            "  sorry\n",
+            encoding="utf-8",
+        )
+        # Copied out of the file: a bare first line, the rest at the proof's own two-space indent.
+        copied = self.pool.try_tactic(f, 2, "have h : a + 0 = a := by simp\n  omega")
+        self.assertTrue(copied["ok"], copied)
+        self.assertEqual(copied["status"], "proved", copied)
+
+        # Errors in such a block land on file positions, on the first line too.
+        first = self.pool.try_tactic(f, 2, "exact foo\n  omega")
+        self.assertTrue(any("foo" in d["message"] and (d["line"], d["col"]) == (2, 8) for d in first["diagnostics"]), first)
+        second = self.pool.try_tactic(f, 2, "have h : a + 0 = a := by simp\n  exact foo")
+        self.assertTrue(any("foo" in d["message"] and (d["line"], d["col"]) == (3, 8) for d in second["diagnostics"]), second)
+
+    def test_check_builds_imports_whose_olean_is_missing(self) -> None:
+        """Lake copies cached outputs into `.lake/build` only when a build asks, so a checkout can lack an
+        import's `.olean`. The check builds the file's imports and answers for the file, not with follow-on
+        errors. Lean names only the first `.olean` it cannot load, so one build must restore all of them."""
+        sysroot = find_lean_sysroot()
+        name = sysroot.name.replace("---", ":").replace("--", "/")
+        proj = self.tmp / "proj"
+        (proj / "Proj").mkdir(parents=True)
+        (proj / "lean-toolchain").write_text(name + "\n")
+        (proj / "lakefile.toml").write_text('name = "proj"\n[[lean_lib]]\nname = "Proj"\n')
+        (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 1\n")
+        (proj / "Proj/B.lean").write_text("import Proj.A\ndef Proj.top : Nat := Proj.base + 1\n")
+        (proj / "Proj/X.lean").write_text("def Proj.x : Nat := 3\n")
+        (proj / "Proj/C.lean").write_text("import Proj.B\nimport Proj.X\ntheorem t : Proj.top + Proj.x = 5 := rfl\n")
+        path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
+        subprocess.run(["lake", "build", "Proj.C"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
+        # Lean stops at A (C imports B imports A) and never gets to X, a direct import.
+        oleans = [proj / f".lake/build/lib/lean/Proj/{m}.olean" for m in ("A", "X")]
+        for olean in oleans:
+            olean.unlink()
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                r = pool.check(proj / "Proj/C.lean")
+            finally:
+                pool.close()
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["built_imports"], ["Proj.A", "Proj.B", "Proj.X"])
+            self.assertTrue(all(olean.is_file() for olean in oleans))
+
+            # An import that does not build is reported once, with Lake's own error.
+            (proj / "Proj/A.lean").write_text("def Proj.base : Nat := oops\n")
+            oleans[0].unlink()
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                r = pool.goals(proj / "Proj/C.lean", 3)
+                c = pool.check(proj / "Proj/C.lean")
+            finally:
+                pool.close()
+        self.assertIn("`lake build Proj.A Proj.B Proj.X` failed", r.get("error") or "", r)
+        self.assertFalse(c["ok"])
+        self.assertEqual(len(c["diagnostics"]), 1, c)
+        self.assertIn("Proj.A has no build outputs", c["diagnostics"][0]["message"])
+        self.assertIn("oops", c["diagnostics"][0]["message"])
+
+    def _abc_project(self) -> tuple[Path, dict[str, str]]:
+        """Proj.C imports Proj.B, which imports Proj.A; all three built."""
+        sysroot = find_lean_sysroot()
+        name = sysroot.name.replace("---", ":").replace("--", "/")
+        proj = self.tmp / "proj"
+        (proj / "Proj").mkdir(parents=True)
+        (proj / "lean-toolchain").write_text(name + "\n")
+        (proj / "lakefile.toml").write_text('name = "proj"\n[[lean_lib]]\nname = "Proj"\n')
+        (proj / ".gitignore").write_text(".lake\n")
+        (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 1\n")
+        (proj / "Proj/B.lean").write_text("import Proj.A\ndef Proj.top : Nat := Proj.base + 1\n")
+        (proj / "Proj/C.lean").write_text("import Proj.B\ntheorem t : Proj.top = 2 := rfl\n")
+        path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
+        subprocess.run(["lake", "build", "Proj.C"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
+        return proj, path
+
+    def test_check_rebuilds_imports_edited_since_their_olean(self) -> None:
+        """Lean loads an import's `.olean` without comparing it with the source, so after an edit to an
+        imported module the check rebuilds it first instead of answering with the old declarations."""
+        proj, path = self._abc_project()
+        c = proj / "Proj/C.lean"
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                first = pool.check(c)
+                (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 2\ndef Proj.extra : Nat := 5\n")
+                c.write_text("import Proj.B\ntheorem t : Proj.top = 3 := rfl\ntheorem u : Proj.extra = 5 := rfl\n")
+                edited = pool.check(c)
+                again = pool.check(c)
+                # Building A alone leaves B compiled against the old A.
+                (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 2\ndef Proj.extra : Nat := 6\n")
+                subprocess.run(["lake", "build", "Proj.A"], cwd=proj, check=True, capture_output=True)
+                c.write_text("import Proj.B\ntheorem u : Proj.extra = 6 := rfl\n")
+                partial = pool.check(c)
+                (proj / "Proj/A.lean").write_text("def Proj.base : Nat := oops\n")
+                broken = pool.goals(c, 2)
+                broken_check = pool.check(c)
+            finally:
+                pool.close()
+        self.assertTrue(first["ok"], first)
+        self.assertNotIn("built_imports", first)
+        self.assertTrue(edited["ok"], edited)
+        self.assertEqual(edited["built_imports"], ["Proj.A", "Proj.B"])
+        self.assertTrue(again["ok"], again)
+        self.assertNotIn("built_imports", again)
+        self.assertTrue(partial["ok"], partial)
+        self.assertEqual(partial["built_imports"], ["Proj.B"])
+        # The failed build deletes A's outputs, so the next check builds again instead of using the warm header.
+        for r, reason in ((broken, "changed since its `.olean` was built"), (broken_check, "has no build outputs")):
+            self.assertFalse(r["ok"], r)
+            self.assertIn(f"Proj.A {reason}", r["error"])
+            self.assertIn("`lake build Proj.A Proj.B` failed", r["error"])
+            self.assertIn("oops", r["error"])
+        self.assertEqual([d["message"] for d in broken_check["diagnostics"]], [broken_check["error"]])
+
+    def test_checkout_trusts_cached_oleans_until_a_source_is_edited(self) -> None:
+        """The build cache restores `.olean`s with their own old times, older than the sources Git wrote at
+        checkout; they are not taken for stale. A source edited after the checkout is, and once Lake has
+        confirmed a module, its old-looking `.olean` is not rebuilt again."""
+        proj, path = self._abc_project()
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"], ["commit", "-qm", "two", "--allow-empty"]):
+            subprocess.run([*git, *args], cwd=proj, check=True, capture_output=True)
+        subprocess.run([*git, "checkout", "-q", "--detach", "HEAD~1"], cwd=proj, check=True, capture_output=True)
+        for olean in (proj / ".lake/build/lib/lean/Proj").glob("*.olean"):
+            os.utime(olean, (1_000_000_000, 1_000_000_000))
+        c = proj / "Proj/C.lean"
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                checked_out = pool.check(c)
+                a = proj / "Proj/A.lean"
+                a.write_text("def Proj.base : Nat := 2\n")
+                later = time.time() + 5  # past the reflog's whole second
+                os.utime(a, (later, later))
+                c.write_text("import Proj.B\ntheorem t : Proj.top = 3 := rfl\n")
+                edited = pool.check(c)
+                again = pool.check(c)
+            finally:
+                pool.close()
+        self.assertTrue(checked_out["ok"], checked_out)
+        self.assertNotIn("built_imports", checked_out)
+        self.assertTrue(edited["ok"], edited)
+        self.assertEqual(edited["built_imports"], ["Proj.A", "Proj.B"])
+        self.assertTrue(again["ok"], again)
+        self.assertNotIn("built_imports", again)
+
+    def test_check_builds_imports_when_the_package_has_no_build_outputs(self) -> None:
+        """With no outputs under the package's prefix at all, Lean says "unknown module prefix" instead of
+        naming a module; the check builds the file's own imports, not the whole library."""
+        proj, path = self._abc_project()
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"], ["commit", "-qm", "two", "--allow-empty"]):
+            subprocess.run([*git, *args], cwd=proj, check=True, capture_output=True)
+        subprocess.run([*git, "checkout", "-q", "--detach", "HEAD~1"], cwd=proj, check=True, capture_output=True)
+        shutil.rmtree(proj / ".lake/build/lib/lean/Proj")
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                r = pool.check(proj / "Proj/C.lean")
+            finally:
+                pool.close()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["built_imports"], ["Proj.B"])
+        self.assertTrue((proj / ".lake/build/lib/lean/Proj/A.olean").is_file())
+
+    def test_try_kernel_check_accepts_hypotheses_with_solved_universe_levels(self) -> None:
+        f = self.tmp / "TryLevels.lean"
+        # `h`'s type keeps the universe metavariable of `Sort _`, solved to 1 only after the binder is added.
+        f.write_text(
+            "theorem lvl1 (a : Nat) : a = a := by\n"
+            "  have h (n : Nat) : (fun (α : Sort _) (x : α) => x) Nat n = n := fun _ => rfl\n"
+            "  sorry\n",
+            encoding="utf-8",
+        )
+        res = self.pool.try_tactic(f, 3, "have := h a; rfl")
+        self.assertEqual(res["status"], "proved", res)
+        self.assertEqual(res["proof_status"], "Completed", res)
+
+    def test_lookup_first_boots_module_worker_and_sees_local_defs(self) -> None:
+        mod_file = self.tmp / "LocalDef.lean"
+        mod_file.write_text(
+            "module\n\n"
+            "public import Init\n\n"
+            "@[expose] public def myLocalPlusSeven (n : Nat) : Nat := n + 7\n\n"
+            "public theorem local_helper (n : Nat) : myLocalPlusSeven n = n + 7 := rfl\n",
+            encoding="utf-8",
+        )
+        # 1. Calling lookup BEFORE check boots a `module` worker (enabling importArts)
+        lk0 = self.pool.statement_key("(a b : Nat) : a + b = b + a", imports=("Init",), file_path=mod_file)
+        self.assertTrue(lk0["ok"], lk0)
+        self.assertEqual(len(self.pool._workers), 1)
+        w = list(self.pool._workers.values())[0]
+        self.assertTrue(w.ready_info.get("is_module"), w.ready_info)
+
+        # 2. Subsequent check reuses that exact same worker (cold_parent == False, still 1 worker)
+        r = self.pool.check(mod_file)
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["cold_parent"], r)
+        self.assertEqual(len(self.pool._workers), 1)
+
+        # 3. Lookup referencing `myLocalPlusSeven` defined in `mod_file` succeeds via cached file env
+        lk_local = self.pool.statement_key(
+            "(n : Nat) : myLocalPlusSeven n = n + 7",
+            imports=("Init",),
+            file_path=mod_file,
+        )
+        self.assertTrue(lk_local["ok"], lk_local)
+        self.assertTrue(lk_local.get("used_file_env"), lk_local)
+        self.assertEqual(len(self.pool._workers), 1)
+
+    def test_error_after_cached_prefix_is_reported(self) -> None:
+        f = self.tmp / "Mid.lean"
+        good = (
+            "theorem a1 : 1 + 1 = 2 := rfl\n\n"
+            "theorem a2 (n : Nat) : n + 0 = n := rfl\n\n"
+            "theorem a3 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem a4 : True := trivial\n"
+        )
+        f.write_text(good, encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+        f.write_text(good.replace("n + 0 = n := rfl", "n + 0 = n + 1 := rfl"), encoding="utf-8")
+        bad = self.pool.check(f)
+        self.assertFalse(bad["ok"], bad)
+        self.assertEqual({d["line"] for d in bad["diagnostics"] if d["severity"] == "error"}, {3}, bad)
+        f.write_text(good, encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+
+    def test_proof_only_edit_reuses_later_commands(self) -> None:
+        f = self.tmp / "Splice.lean"
+        base = (
+            "theorem p1 : 1 + 1 = 2 := rfl\n\n"
+            "theorem p2 (n : Nat) : n + 0 = n := by\n  simp\n\n"
+            "theorem p3 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem p4 : (2 : Nat) = 3 := rfl\n\n"
+            "theorem p5 : True := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        cold = self.pool.check(f)
+        self.assertEqual({d["line"] for d in cold["diagnostics"] if d["severity"] == "error"}, {8}, cold)
+
+        # The proof of p2 grows by two lines: p3 and p4 are reused and p4's error moves down two lines.
+        longer = base.replace("  simp\n", "  have h : n + 0 = n := by\n    simp\n  exact h\n")
+        f.write_text(longer, encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
+        self.assertEqual({d["line"] for d in res["diagnostics"] if d["severity"] == "error"}, {10}, res)
+
+        # A broken proof keeps the statement, so later commands are still reused.
+        broken = base.replace("  simp\n", "  exact foo\n")
+        f.write_text(broken, encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
+        self.assertEqual({d["line"] for d in res["diagnostics"] if d["severity"] == "error"}, {4, 8}, res)
+
+        # A changed statement re-elaborates everything after it.
+        restated = base.replace("theorem p2 (n : Nat) : n + 0 = n", "theorem p2 (n : Nat) : 0 + n + 0 = n")
+        f.write_text(restated, encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertEqual(res.get("reused_cmds"), 0, res)
+
+    def test_proof_edit_that_adds_or_drops_aux_lemmas_reuses_later_commands(self) -> None:
+        f = self.tmp / "SpliceAux.lean"
+        base = (
+            "theorem q1 (a b : Nat) (h : a ≤ b) : a < b + 1 := by\n  grind\n\n"
+            "theorem q2 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem q3 : (2 : Nat) = 3 := rfl\n\n"
+            "theorem q4 : True := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        self.pool.check(f)
+        # `grind` adds `q1._proof_1_1`; the broken proof adds none, and the fixed one adds it back.
+        fixed = base.replace("  grind\n", "  -- fixed\n  grind\n")
+        for text, errors in [(base.replace("  grind\n", "  exact foo\n"), {2, 6}), (fixed, {7})]:
+            f.write_text(text, encoding="utf-8")
+            res = self.pool.check(f)
+            self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
+            self.assertEqual({d["line"] for d in res["diagnostics"] if d["severity"] == "error"}, errors, res)
+
+    def test_edit_of_an_older_version_reuses_that_version(self) -> None:
+        f = self.tmp / "Versions.lean"
+        base = (
+            "theorem v1 : 1 + 1 = 2 := rfl\n\n"
+            "theorem v2 (n : Nat) : n + 0 = n := by\n  simp\n\n"
+            "theorem v3 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem v4 : (2 : Nat) = 3 := rfl\n\n"
+            "theorem v5 : True := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        self.pool.check(f)
+        f.write_text(base.replace("theorem v2", "example : True := trivial\n\ntheorem v2"), encoding="utf-8")
+        self.pool.check(f)
+        # The example is reverted and v2's proof edited before the next check: the engine last saw the
+        # text with the example, and still holds the older version's suffix.
+        f.write_text(base.replace("  simp\n", "  exact foo\n"), encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
+        self.assertEqual({d["line"] for d in res["diagnostics"] if d["severity"] == "error"}, {4, 8}, res)
+
+    def test_last_command_is_elaborated_after_the_check_answers(self) -> None:
+        f = self.tmp / "Tail.lean"
+        base = (
+            "theorem w1 (n : Nat) : n + 0 = n := by\n  simp\n\n"
+            "theorem w2 (a b : Nat) : a + b = b + a := by\n  omega\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        first = self.pool.check(f)
+        self.assertEqual(first.get("child_steps"), 2, first)
+        # The parent elaborates the last command after answering, while an agent reads the result.
+        time.sleep(0.2)
+        goals = self.pool.goals(f, 5)
+        self.assertTrue(goals["ok"] and goals.get("target_cached"), goals)
+        f.write_text(base.replace("  simp\n", "  simp only [Nat.add_zero]\n"), encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res.get("reused_cmds"), res.get("child_steps")), (1, 1), res)
+
+    def test_try_reports_tactic_errors_at_file_positions_and_goals_are_cached(self) -> None:
+        f = self.tmp / "TryErr.lean"
+        f.write_text("theorem t1 (a b : Nat) : a + b = b + a := by\n  sorry\n", encoding="utf-8")
+        first = self.pool.goals(f, 2)
+        self.assertTrue(first["ok"], first)
+        again = self.pool.goals(f, 2)
+        self.assertTrue(again.get("target_cached"), again)
+        res = self.pool.try_tactic(f, 2, "exact foo")
+        self.assertEqual(res["status"], "error", res)
+        self.assertTrue(any("foo" in d["message"] and d["line"] == 2 for d in res["diagnostics"]), res)
+        res = self.pool.try_tactic(f, 2, "rw [Nat.mul_comm]")
+        self.assertEqual(res["status"], "error", res)
+        self.assertTrue(res["diagnostics"], res)
+
+    def test_project_options_turn_linter_warnings_into_errors(self) -> None:
+        f = self.tmp / "Lint.lean"
+        f.write_text("theorem lint1 (h : 1 = 1) : True := trivial\n", encoding="utf-8")
+        plain = self.pool.check(f)
+        self.assertTrue(plain["ok"], plain)
+        self.assertTrue(any("not explicitly referenced" in d["message"] for d in plain["diagnostics"]), plain)
+        strict = FileSessionPool(root=self.tmp, max_open=1, lean_options={"warningAsError": "true"})
+        try:
+            res = strict.check(f)
+        finally:
+            strict.close()
+        self.assertFalse(res["ok"], res)
+        self.assertTrue(any(d["severity"] == "error" and "not explicitly referenced" in d["message"] for d in res["diagnostics"]), res)
+
+    def test_slow_prefix_command_times_out_and_parent_restarts(self) -> None:
+        f = self.tmp / "Slow.lean"
+        f.write_text("theorem s1 : True := by\n  sleep 5000\n  trivial\n\ntheorem s2 : True := trivial\n", encoding="utf-8")
+        res = self.pool.check(f, timeout=1.0)
+        self.assertEqual(res.get("status"), "timeout", res)
+        f.write_text("theorem s1 : True := trivial\n\ntheorem s2 : True := trivial\n", encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+
+    def test_unix_socket_daemon_cli_lifecycle(self) -> None:
+        sdir = self.tmp / "sess"
+        f = self.tmp / "CliMod.lean"
+        f.write_text(
+            "import Init\n\ntheorem cli_t (n : Nat) : n + 0 = n := by\n  sorry\n",
+            encoding="utf-8",
+        )
+        try:
+            ensure_daemon(sdir, self.tmp, max_open=2)
+            rc_g = session_cli(["goals", str(f), "4", "--session-dir", str(sdir), "--root", str(self.tmp)])
+            self.assertEqual(rc_g, 0)
+            rc_t = session_cli(["try", str(f), "4", "omega", "--session-dir", str(sdir), "--root", str(self.tmp)])
+            self.assertEqual(rc_t, 0)
+        finally:
+            stop_daemon(sdir)
+
+
+class TestLeanOptions(unittest.TestCase):
+    def test_package_then_library_options(self) -> None:
+        lakefile = {
+            "name": "MyLib",
+            "leanOptions": {"maxHeartbeats": 400000, "warningAsError": False},
+            "lean_lib": [
+                {"name": "Other", "leanOptions": {"pp.all": True}},
+                {
+                    "name": "MyLib",
+                    "globs": ["MyLib.*"],
+                    "leanOptions": {"weak": {"linter": {"style": {"longFile": 1500}}}, "warningAsError": True},
+                },
+            ],
+        }
+        self.assertEqual(
+            lean_options_for(lakefile, "MyLib.Topology.CompactOpen"),
+            {"maxHeartbeats": "400000", "warningAsError": "true", "weak.linter.style.longFile": "1500"},
+        )
+        self.assertEqual(lean_options_for(lakefile, "Scratch"), {"maxHeartbeats": "400000", "warningAsError": "false"})
+
+
+class TestStaleImports(unittest.TestCase):
+    def test_diamond_stale_propagation_and_reflog_cache(self) -> None:
+        from unittest.mock import patch
+
+        tmp = Path(tempfile.mkdtemp(prefix="leanboost_stale_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # Set up a git repo with a commit so `.git/logs/HEAD` exists.
+        subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e"], cwd=tmp, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=tmp, check=True)
+        (tmp / "Base.lean").write_text("import Init\ndef b := 1\n", encoding="utf-8")
+        (tmp / "Left.lean").write_text("import Base\ndef l := b\n", encoding="utf-8")
+        (tmp / "Right.lean").write_text("import Base\ndef r := b\n", encoding="utf-8")
+        (tmp / "Top.lean").write_text("import Left\nimport Right\ndef t := l + r\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=tmp, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=tmp, check=True)
+
+        # Pretend Base was edited at t=140 and rebuilt (Base.olean at t=150), while both arms of
+        # the diamond (Left.olean, Right.olean) are still at t=100 -> both Left and Right are stale.
+        lib = tmp / ".lake" / "build" / "lib" / "lean"
+        lib.mkdir(parents=True)
+        for mod, ts in (("Base", 150), ("Left", 100), ("Right", 100)):
+            ol = lib / f"{mod}.olean"
+            ol.write_bytes(b"ok")
+            os.utime(ol, (ts, ts))
+        os.utime(tmp / "Base.lean", (140, 140))
+        os.utime(tmp / "Left.lean", (50, 50))
+        os.utime(tmp / "Right.lean", (50, 50))
+
+        pool = FileSessionPool(root=tmp)
+        real_run = subprocess.run
+        git_calls = 0
+
+        def counting_run(cmd, *args, **kwargs):
+            nonlocal git_calls
+            if cmd and cmd[0] == "git":
+                git_calls += 1
+            return real_run(cmd, *args, **kwargs)
+
+        with patch("leanboost.session.subprocess.run", side_effect=counting_run):
+            stale1, _ = pool._stale_imports(tmp / "Top.lean")
+            stale2, _ = pool._stale_imports(tmp / "Top.lean")
+
+        # Both sides of the diamond (Left and Right) must be detected stale.
+        self.assertEqual(stale1, ["Left", "Right"])
+        self.assertEqual(stale2, ["Left", "Right"])
+        # Reflog was read only once across both calls because `.git/logs/HEAD` did not change.
+        self.assertEqual(git_calls, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

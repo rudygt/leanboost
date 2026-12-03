@@ -1,0 +1,174 @@
+"""The lemma catalog: every theorem of a checkout and its dependencies, keyed by its normalized statement.
+
+One SQLite file per checkout. A module's rows are always replaced together, and the catalog remembers which
+`.olean` each module's rows came from, so reindexing scans only what was rebuilt since.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any, NamedTuple
+
+# Congruence lemmas Lean realizes on demand (`f.congr_simp`, `f.match_1.congr_eq_1`, `f.hcongr_3`) reappear in
+# every module that needs them; they count as internal, not as duplicates.
+_REALIZED_CONGR = re.compile(r"\.(?:congr_simp|congr_eq_\d+|hcongr_\d+)$")
+
+
+class CatalogRow(NamedTuple):
+    """One theorem of a built module."""
+
+    module: str
+    decl_name: str
+    norm_key: str
+    source_pkg: str
+    kind: str  # 'user', 'priv' (private name) or 'aux' (an internal detail), as `NormScan.classifyDecl` says
+    exported: bool  # False for theorems only in the module's `.olean.private`
+
+    @classmethod
+    def from_scan_line(cls, line: str) -> CatalogRow:
+        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, raw, alpha, norm, ..."""
+        f = line.rstrip("\n").split("\t")
+        if len(f) != 11:
+            raise ValueError(f"expected 11 stream-scan columns, got {len(f)}: {line[:200]!r}")
+        kind = "aux" if _REALIZED_CONGR.search(f[0]) else f[3]
+        return cls(f[1], f[0], f[7], f[2], kind, f[4] == "1")
+
+
+class ModuleFile(NamedTuple):
+    """A built module, and the stamp of its `.olean` that says whether its rows are current."""
+
+    module: str
+    package: str
+    olean: Path
+
+    def stamp(self) -> tuple[int, int]:
+        st = self.olean.stat()
+        return st.st_mtime_ns, st.st_size
+
+
+class Catalog:
+    def __init__(self, db_path: Path, home_package: str = "") -> None:
+        """`home_package`'s theorems are listed after its dependencies' ones: reuse comes first."""
+        self.db_path = db_path
+        self.home_package = home_package
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS modules (
+                    module TEXT PRIMARY KEY,
+                    package TEXT NOT NULL,
+                    olean TEXT NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    scanned_at REAL NOT NULL
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS catalog (
+                    module TEXT NOT NULL REFERENCES modules(module),
+                    decl_name TEXT NOT NULL,
+                    norm_key TEXT NOT NULL,
+                    source_pkg TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('user', 'priv', 'aux')),
+                    exported INTEGER NOT NULL,
+                    PRIMARY KEY (module, decl_name)
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS idx_catalog_norm_key ON catalog(norm_key);
+                CREATE INDEX IF NOT EXISTS idx_catalog_decl_name ON catalog(decl_name);
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def stale(self, built: Iterable[ModuleFile]) -> list[ModuleFile]:
+        """The built modules whose rows are missing or come from another `.olean` than the one there now."""
+        with self._lock:
+            known = {r["module"]: (r["olean"], r["mtime_ns"], r["size"])
+                     for r in self._conn.execute("SELECT module, olean, mtime_ns, size FROM modules")}
+        return [m for m in built if known.get(m.module) != (str(m.olean), *m.stamp())]
+
+    def modules(self) -> set[str]:
+        with self._lock:
+            return {r[0] for r in self._conn.execute("SELECT module FROM modules")}
+
+    def replace_modules(self, scanned: Iterable[ModuleFile], rows: Iterable[CatalogRow]) -> int:
+        """Make each scanned module hold exactly its `rows`, in one transaction.
+
+        Rows from an earlier scan are dropped, so a theorem that was renamed or deleted stops answering
+        lookups. Rerunning with the same input converges.
+        """
+        mods = {m.module: m for m in scanned}
+        inserted = 0
+
+        def checked() -> Iterable[tuple[Any, ...]]:
+            nonlocal inserted
+            for r in rows:
+                if r.module not in mods:
+                    raise ValueError(f"row {r.decl_name} belongs to {r.module}, outside the replaced modules")
+                inserted += 1
+                yield (*r[:5], int(r.exported))
+
+        now = time.time()
+        with self._lock:
+            try:
+                self._conn.executemany("DELETE FROM catalog WHERE module = ?", ((m,) for m in sorted(mods)))
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO modules VALUES (?, ?, ?, ?, ?, ?)",
+                    ((m.module, m.package, str(m.olean), *m.stamp(), now) for m in mods.values()),
+                )
+                self._conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?, ?, ?)", checked())
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return inserted
+
+    def drop_modules(self, modules: Iterable[str]) -> None:
+        """Forget modules that are no longer built."""
+        names = [(m,) for m in sorted(set(modules))]
+        with self._lock:
+            self._conn.executemany("DELETE FROM catalog WHERE module = ?", names)
+            self._conn.executemany("DELETE FROM modules WHERE module = ?", names)
+            self._conn.commit()
+
+    def _query(self, where: str, params: tuple[Any, ...], limit: int | None = None) -> list[dict[str, Any]]:
+        sql = f"""
+            SELECT decl_name, module, source_pkg, kind, exported, norm_key, COUNT(*) OVER () AS total
+            FROM catalog WHERE {where}
+            ORDER BY (source_pkg = ?), CASE kind WHEN 'user' THEN 0 WHEN 'priv' THEN 1 ELSE 2 END,
+                     length(decl_name), decl_name, module
+        """
+        if limit is not None:
+            sql += f" LIMIT {int(limit)}"
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, (*params, self.home_package)).fetchall()]
+
+    def by_keys(self, norm_keys: list[str]) -> list[dict[str, Any]]:
+        """Every theorem whose statement has one of `norm_keys` (one statement's keys under each universe order)."""
+        return self._query(f"norm_key IN ({','.join('?' * len(norm_keys))})", tuple(norm_keys))
+
+    def in_module(self, module: str) -> list[dict[str, Any]]:
+        return self._query("module = ?", (module,))
+
+    def by_name(self, substring: str, limit: int = 50) -> list[dict[str, Any]]:
+        """Theorems whose name contains `substring` (ASCII case-insensitive); each row carries `total`."""
+        escaped = substring.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return self._query("decl_name LIKE ? ESCAPE '\\'", (f"%{escaped}%",), limit)
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            mods = self._conn.execute("SELECT COUNT(*) FROM modules").fetchone()[0]
+            thms = self._conn.execute("SELECT COUNT(*) FROM catalog").fetchone()[0]
+        return {"modules": int(mods), "theorems": int(thms)}

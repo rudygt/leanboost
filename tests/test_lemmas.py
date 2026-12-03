@@ -1,0 +1,147 @@
+"""The lemma catalog and `leanboost-lemmas`: index built `.olean` files, find a statement by its key."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from leanboost import lemmas
+from leanboost.catalog import Catalog, CatalogRow, ModuleFile
+from leanboost.toolchain import find_lean_sysroot, lean_version
+
+
+def row(module, name, key, pkg="Dep", kind="user"):
+    return CatalogRow(module, name, key, pkg, kind, True)
+
+
+class TestCatalog(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-catalog-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.catalog = Catalog(self.tmp / "c.sqlite", home_package="Home")
+        self.addCleanup(self.catalog.close)
+
+    def built(self, module, pkg="Dep", body=b"x"):
+        path = self.tmp / f"{module}.olean"
+        path.write_bytes(body)
+        return ModuleFile(module, pkg, path)
+
+    def test_a_module_holds_exactly_its_last_scan(self) -> None:
+        a = self.built("A")
+        self.catalog.replace_modules([a], [row("A", "old", "k1"), row("A", "kept", "k2")])
+        self.catalog.replace_modules([a], [row("A", "kept", "k2")])
+        self.assertEqual(self.catalog.by_keys(["k1"]), [])  # renamed or deleted: no longer answers
+        self.assertEqual([r["decl_name"] for r in self.catalog.by_keys(["k2"])], ["kept"])
+        with self.assertRaises(ValueError):
+            self.catalog.replace_modules([a], [row("B", "elsewhere", "k3")])
+        self.assertEqual(self.catalog.counts(), {"modules": 1, "theorems": 1})  # the failed replace rolled back
+
+    def test_only_rebuilt_or_new_modules_are_stale(self) -> None:
+        a, b = self.built("A"), self.built("B")
+        self.catalog.replace_modules([a, b], [])
+        self.assertEqual(self.catalog.stale([a, b]), [])
+        b = self.built("B", body=b"rebuilt")
+        c = self.built("C")
+        self.assertEqual([m.module for m in self.catalog.stale([a, b, c])], ["B", "C"])
+
+    def test_dependencies_come_before_the_home_package_and_usable_names_first(self) -> None:
+        mods = [self.built("H", "Home"), self.built("D")]
+        self.catalog.replace_modules(mods, [
+            row("H", "Home.a", "k", "Home"),
+            row("D", "Dep.internal", "k", kind="aux"),
+            row("D", "Dep.a_longer_name", "k"),
+        ])
+        names = [r["decl_name"] for r in self.catalog.by_keys(["k"])]
+        self.assertEqual(names, ["Dep.a_longer_name", "Dep.internal", "Home.a"])
+
+    def test_name_search_takes_the_text_literally(self) -> None:
+        self.catalog.replace_modules([self.built("A")], [row("A", "add_comm", "k1"), row("A", "addXcomm", "k2")])
+        self.assertEqual([r["decl_name"] for r in self.catalog.by_name("d_c")], ["add_comm"])
+        self.assertEqual(self.catalog.by_name("ADD_COMM")[0]["total"], 1)
+
+
+def _has_lean() -> bool:
+    try:
+        find_lean_sysroot()
+    except Exception:  # noqa: BLE001 - any failure to locate Lean means skip
+        return False
+    return True
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestWithLean(unittest.TestCase):
+    """A two-module Lake package: index it with the toolchain's library, then look statements up."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-lemmas-"))
+        root = cls.root = cls.tmp / "demo"
+        (root / "Demo").mkdir(parents=True)
+        sysroot = find_lean_sysroot()
+        (root / "lean-toolchain").write_text(f"leanprover/lean4:v{lean_version(sysroot)}\n")
+        (root / "lakefile.toml").write_text('name = "demo"\ndefaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n')
+        (root / "Demo.lean").write_text("import Demo.Basic\n")
+        (root / "Demo" / "Basic.lean").write_text(
+            "theorem Demo.swap_add (a b : Nat) : a + b = b + a := Nat.add_comm a b\n"
+            "theorem Demo.fresh (n : Nat) : n + 0 + 0 = n := rfl\n"
+        )
+        env = dict(os.environ, PATH=f"{sysroot / 'bin'}:{os.environ['PATH']}",
+                   LEANBOOST_SESSION_DIR=str(cls.tmp / "session"))
+        cls.env = env
+        subprocess.run(["lake", "build"], cwd=root, env=env, check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        subprocess.run([sys.executable, "-m", "leanboost.session", "stop", "--root", str(cls.root)],
+                       env=cls.env, capture_output=True, check=False)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def lemmas(self, *args: str) -> tuple[int, str]:
+        out = io.StringIO()
+        old = dict(os.environ)
+        os.environ.update(self.env)
+        try:
+            with redirect_stdout(out):
+                rc = lemmas.main([*args, "--checkout", str(self.root)])
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        return rc, out.getvalue()
+
+    def test_index_then_lookup_by_statement_name_and_duplicates(self) -> None:
+        rc, out = self.lemmas("index", "--json")
+        report = json.loads(out)
+        self.assertEqual(rc, 0)
+        self.assertGreater(report["theorems"], 1000)  # the toolchain's Init, Std and Lean are in
+        rc, out = self.lemmas("index", "--json")
+        self.assertEqual(json.loads(out)["scanned"], 0)  # nothing rebuilt: nothing rescanned
+
+        rc, out = self.lemmas("lookup", "(x y : Nat) : x + y = y + x", "--import", "Init", "--json")
+        found = {(m["source_pkg"], m["decl_name"]) for m in json.loads(out)["matches"]}
+        self.assertEqual(rc, 0)
+        self.assertIn(("lean4", "Nat.add_comm"), found)
+        self.assertIn(("demo", "Demo.swap_add"), found)
+
+        rc, out = self.lemmas("lookup", "(m : Nat) : m * 7 = 7 * m + 0 + 0 + 0", "--import", "Init")
+        self.assertEqual(rc, 1, out)
+
+        rc, out = self.lemmas("lookup", "--name", "swap_add")
+        self.assertIn("demo\tDemo.swap_add\tDemo.Basic", out)
+
+        rc, out = self.lemmas("dups", "Demo.Basic")
+        self.assertEqual(rc, 1)
+        self.assertIn("Demo.swap_add\tDemo.Basic\n", out)
+        self.assertIn("= lean4\tNat.add_comm", out)
+        self.assertNotIn("Demo.fresh", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

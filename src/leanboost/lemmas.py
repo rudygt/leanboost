@@ -1,0 +1,293 @@
+"""Does this statement already exist? The lemma store of a Lake checkout and its dependencies.
+
+`index` stream-scans the built `.olean` files (no import, no elaboration) into the checkout's catalog,
+rescanning only the modules rebuilt since the last index. `lookup` elaborates a statement in a warm session
+worker, takes its normalized key (`NormStmtExpr`: binder names, universe names, implicit versus explicit
+binders and `>`/`≥`/`≠` versus `<`/`≤`/`¬ =` do not matter; binder order does) and lists every theorem with
+that key; `--name` searches names instead. `dups` lists the theorems
+of some modules whose statement is already proved elsewhere.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .catalog import Catalog, CatalogRow, ModuleFile
+from .session import CACHE_ROOT, _rpc, default_session_dir, ensure_daemon
+from .toolchain import file_imports, find_checkout, toolchain_sysroot
+
+SCAN_DIR = Path(__file__).resolve().parent / "scan"
+
+
+def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str, str]:
+    lib = str(sysroot / "lib" / "lean")
+    return {**os.environ, "LEAN_SYSROOT": str(sysroot), "LEAN_PATH": ":".join([*(lean_path or []), lib]),
+            "LD_LIBRARY_PATH": lib}
+
+
+def scan_binary(sysroot: Path) -> Path:
+    """`scan/Scan.lean` linked with `scan/NormScan.lean`, built once per toolchain and source."""
+    libs = [("NormScan", (SCAN_DIR / "NormScan.lean").read_text(encoding="utf-8"))]
+    main_src = (SCAN_DIR / "Scan.lean").read_text(encoding="utf-8")
+    h = hashlib.sha256(str(sysroot).encode())
+    for mod, src in [*libs, ("Main", main_src)]:
+        h.update(f"\0{mod}\0{src}".encode())
+    out = CACHE_ROOT / "bin" / f"scan-{h.hexdigest()[:16]}"
+    exe = out / "leanboost-scan"
+    if exe.is_file():
+        return exe
+    out.mkdir(parents=True, exist_ok=True)
+    bin_dir, env = sysroot / "bin", lean_tool_env(sysroot, [str(out)])
+    objs = []
+    for mod, src in libs:
+        (out / f"{mod}.lean").write_text(src, encoding="utf-8")
+        subprocess.run([bin_dir / "lean", "-o", f"{mod}.olean", "-c", f"{mod}.c", f"{mod}.lean"], cwd=out, env=env,
+                       check=True)
+        subprocess.run([bin_dir / "leanc", "-O2", "-c", f"{mod}.c", "-o", f"{mod}.o"], cwd=out, env=env, check=True)
+        objs.append(f"{mod}.o")
+    (out / "Main.lean").write_text(main_src, encoding="utf-8")
+    subprocess.run([bin_dir / "lean", "-c", "Main.c", "Main.lean"], cwd=out, env=env, check=True)
+    subprocess.run([bin_dir / "leanc", "-O2", *objs, "Main.c", "-o", "leanboost-scan.tmp", "-lleanshared",
+                    f"-Wl,-rpath,{sysroot / 'lib' / 'lean'}"], cwd=out, env=env, check=True)
+    os.replace(out / "leanboost-scan.tmp", exe)
+    return exe
+
+
+def package_name(checkout: Path) -> str:
+    toml = checkout / "lakefile.toml"
+    if toml.is_file() and (m := re.search(r'^name\s*=\s*"([^"]+)"', toml.read_text(), re.MULTILINE)):
+        return m.group(1)
+    lean = checkout / "lakefile.lean"
+    if lean.is_file() and (m := re.search(r"^package\s+«?([^\s»]+)»?", lean.read_text(), re.MULTILINE)):
+        return m.group(1)
+    return checkout.name
+
+
+def store_path(checkout: Path) -> Path:
+    return checkout / ".lake" / "leanboost" / "lemmas.sqlite"
+
+
+def open_catalog(checkout: Path) -> Catalog:
+    return Catalog(store_path(checkout), home_package=package_name(checkout))
+
+
+def _built(package: str, lib: Path) -> list[ModuleFile]:
+    out = []
+    for dirpath, _, names in os.walk(lib, followlinks=True):
+        for name in names:
+            if name.endswith(".olean"):
+                path = Path(dirpath) / name
+                module = ".".join(path.relative_to(lib).with_suffix("").parts)
+                out.append(ModuleFile(module, package, path))
+    return out
+
+
+# The toolchain's own libraries whose theorems a proof can use.
+TOOLCHAIN_ROOTS = ("Init", "Std", "Lean")
+
+
+def built_modules(checkout: Path, *, dependencies: bool = True) -> list[ModuleFile]:
+    """Every module with a built `.olean`: the checkout's own, each Lake dependency's, then the toolchain's."""
+    mods = _built(package_name(checkout), checkout / ".lake" / "build" / "lib" / "lean")
+    if dependencies:
+        for pkg in sorted((checkout / ".lake" / "packages").glob("*/.lake/build/lib/lean")):
+            mods += _built(pkg.parents[3].name, pkg)
+        core = toolchain_sysroot(checkout) / "lib" / "lean"
+        mods += [m for m in _built("lean4", core) if m.module.split(".")[0] in TOOLCHAIN_ROOTS]
+    return mods
+
+
+def scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
+    """Stream-scan the modules' `.olean` parts (public, server, private)."""
+    if not modules:
+        return []
+    def parts(m: ModuleFile) -> list[str]:
+        server, private = Path(f"{m.olean}.server"), Path(f"{m.olean}.private")
+        return [str(server), str(private)] if server.is_file() else ["", ""]
+
+    manifest = ["\t".join([m.module, m.package, str(m.olean), *parts(m)]) for m in modules]
+    with tempfile.TemporaryDirectory(prefix="leanboost-scan-") as tmp:
+        mpath, tpath, spath = (Path(tmp) / n for n in ("manifest.tsv", "thms.tsv", "stats.tsv"))
+        mpath.write_text("\n".join(manifest) + "\n")
+        proc = subprocess.run([scan_binary(sysroot), "stream-scan", mpath, tpath, spath], env=lean_tool_env(sysroot),
+                              capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or " errors=0 " not in proc.stderr:
+            raise RuntimeError(f"stream-scan failed: {proc.stderr.strip()[-2000:]}")
+        with tpath.open(encoding="utf-8") as f:
+            return [CatalogRow.from_scan_line(line) for line in f]
+
+
+def index(checkout: Path, *, dependencies: bool = True) -> dict[str, Any]:
+    """Bring the checkout's catalog up to date with what is built now."""
+    t0 = time.monotonic()
+    catalog = open_catalog(checkout)
+    try:
+        built = built_modules(checkout, dependencies=dependencies)
+        stale = catalog.stale(built)
+        rows = scan(toolchain_sysroot(checkout), stale)
+        catalog.replace_modules(stale, rows)
+        gone = catalog.modules() - {m.module for m in built} if dependencies else set()
+        catalog.drop_modules(gone)
+        return {"built": len(built), "scanned": len(stale), "theorems_scanned": len(rows), "dropped": len(gone),
+                **catalog.counts(), "seconds": round(time.monotonic() - t0, 1), "store": str(catalog.db_path)}
+    finally:
+        catalog.close()
+
+
+def statement_key(checkout: Path, statement: str, imports: tuple[str, ...], opens: tuple[str, ...], *,
+                  file_path: Path | None, timeout: float) -> dict[str, Any]:
+    """The statement's key, from the checkout's session daemon (started if needed)."""
+    sock = ensure_daemon(default_session_dir(checkout), checkout)
+    req: dict[str, Any] = {"op": "statement_key", "statement": statement, "imports": list(imports),
+                           "opens": list(opens), "timeout": timeout}
+    if file_path is not None:
+        req["file_path"] = str(file_path.resolve())
+    return _rpc(sock, req, timeout + 120)
+
+
+def duplicates(catalog: Catalog, modules: list[str]) -> list[dict[str, Any]]:
+    """Each usable theorem of `modules` whose statement another usable theorem elsewhere already has."""
+    out = []
+    for m in modules:
+        for r in catalog.in_module(m):
+            if r["kind"] == "aux":
+                continue
+            others = [o for o in catalog.by_keys([r["norm_key"]])
+                      if o["kind"] != "aux" and (o["module"], o["decl_name"]) != (r["module"], r["decl_name"])]
+            if others:
+                out.append({**r, "same_statement": others})
+    return out
+
+
+def describe(row: dict[str, Any]) -> str:
+    tags = {"priv": ["private"], "aux": ["internal"]}.get(row["kind"], [])
+    if not row["exported"]:
+        tags.append("not exported")
+    return f"{row['source_pkg']}\t{row['decl_name']}\t{row['module']}" + (f"\t[{', '.join(tags)}]" if tags else "")
+
+
+def _checkout(args: argparse.Namespace) -> Path:
+    start = args.checkout or (Path(args.file).resolve().parent if getattr(args, "file", None) else Path.cwd())
+    found = find_checkout(Path(start).resolve())
+    if found is None:
+        raise SystemExit("leanboost-lemmas: not inside a built Lake checkout (no lean-toolchain and .lake); "
+                         "pass --checkout DIR")
+    return found
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    report = index(_checkout(args), dependencies=not args.own)
+    if args.json:
+        print(json.dumps(report))
+    else:
+        print(f"{report['modules']} modules, {report['theorems']} theorems in {report['store']}; rescanned "
+              f"{report['scanned']} of {report['built']} built modules ({report['theorems_scanned']} theorems) "
+              f"in {report['seconds']} s" + (f"; dropped {report['dropped']} no longer built" if report["dropped"] else ""))
+    return 0
+
+
+def cmd_lookup(args: argparse.Namespace) -> int:
+    checkout = _checkout(args)
+    catalog = open_catalog(checkout)
+    if catalog.counts()["modules"] == 0:
+        print("leanboost-lemmas: the catalog is empty; run `leanboost-lemmas index` first", file=sys.stderr)
+        return 2
+    if args.name is not None:
+        rows = catalog.by_name(args.name, args.limit)
+        if args.json:
+            print(json.dumps({"name": args.name, "total": rows[0]["total"] if rows else 0, "matches": rows}))
+            return 0 if rows else 1
+        for r in rows:
+            print(describe(r))
+        if rows and rows[0]["total"] > len(rows):
+            print(f"({rows[0]['total'] - len(rows)} more; --limit raises the cap)")
+        return 0 if rows else 1
+    if not args.statement:
+        print("leanboost-lemmas lookup: give a STATEMENT or --name", file=sys.stderr)
+        return 2
+    file_path = Path(args.file) if args.file else None
+    default = ("Mathlib",) if (checkout / ".lake" / "packages" / "mathlib").is_dir() else ("Init",)
+    imports = (*(file_imports(file_path) if file_path else ()), *args.imports) or default
+    t = time.monotonic()
+    key = statement_key(checkout, args.statement, imports, tuple(args.opens), file_path=file_path,
+                        timeout=args.timeout)
+    if not key.get("ok"):
+        print(json.dumps(key) if args.json else f"leanboost-lemmas lookup: {key.get('error')}")
+        return 2
+    wall = time.monotonic() - t
+    rows = catalog.by_keys(key.get("norm_keys_any_level_order") or [key["norm_key"]])
+    shown = [r for r in rows if args.all or r["kind"] != "aux"]
+    if args.json:
+        print(json.dumps({**key, "wall_ms": round(wall * 1000, 1), "matches": shown}))
+        return 0 if shown else 1
+    print(f"key {key['norm_key']}, elaborated in {wall:.2f} s: {len(shown)} match(es)")
+    for r in shown:
+        reordered = "\t[universe parameters in another order]" if r["norm_key"] != key["norm_key"] else ""
+        print(describe(r) + reordered)
+    if hidden := len(rows) - len(shown):
+        print(f"({hidden} internal declaration(s) with this statement hidden; --all lists them)")
+    return 0 if shown else 1
+
+
+def cmd_dups(args: argparse.Namespace) -> int:
+    catalog = open_catalog(_checkout(args))
+    found = duplicates(catalog, args.modules)
+    if args.json:
+        print(json.dumps(found))
+    for d in [] if args.json else found:
+        print(f"{d['decl_name']}\t{d['module']}")
+        for o in d["same_statement"]:
+            print(f"    = {describe(o)}")
+    if not args.json:
+        print(f"{len(found)} theorem(s) in {len(args.modules)} module(s) restate one proved elsewhere")
+    return 1 if found else 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="leanboost-lemmas", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("index", help="scan built .olean files into the checkout's catalog")
+    p.add_argument("--checkout", type=Path)
+    p.add_argument("--own", action="store_true", help="only the checkout's own modules, not its dependencies")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_index)
+
+    p = sub.add_parser("lookup", help="theorems with the same statement, or whose name contains --name")
+    p.add_argument("statement", nargs="?")
+    p.add_argument("--name")
+    p.add_argument("--file", help="elaborate in this file's context (its imports and local definitions)")
+    p.add_argument("--import", dest="imports", action="append", default=[])
+    p.add_argument("--open", dest="opens", action="append", default=[])
+    p.add_argument("--checkout", type=Path)
+    p.add_argument("--timeout", type=float, default=60.0)
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--all", action="store_true", help="include internal declarations")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_lookup)
+
+    p = sub.add_parser("dups", help="theorems of MODULES whose statement is already proved elsewhere")
+    p.add_argument("modules", nargs="+")
+    p.add_argument("--checkout", type=Path)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=cmd_dups)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

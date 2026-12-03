@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 
 from leanboost import autofix
 
@@ -113,6 +116,51 @@ class TestSimilarNames(unittest.TestCase):
             ["TauCeti.BinaryQuadraticForm.cmPoint"],
         )
         self.assertEqual(autofix.similar_names(conn, "Real.sqrt_nonneg")[0][0], "Real.sqrt_nonneg")
+
+
+def _has_lean() -> bool:
+    try:
+        from leanboost.toolchain import find_lean_sysroot
+
+        find_lean_sysroot()
+    except Exception:  # noqa: BLE001 - any failure to locate Lean means skip
+        return False
+    return True
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestWithLean(unittest.TestCase):
+    def test_real_diagnostics_fix_cleanly(self):
+        from leanboost.session import FileSessionPool
+
+        tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-autofix-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pool = FileSessionPool(root=tmp, max_open=1, lean_options={"warningAsError": "true"})
+        self.addCleanup(pool.close)
+        f = tmp / "Fix.lean"
+        f.write_text(
+            "theorem newName (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+            "@[deprecated newName (since := \"2026-01-01\")]\n"
+            "theorem oldName (n : Nat) : n + 0 = n := Nat.add_zero n\n\n"
+            "theorem uses (n m : Nat) : n + 0 + m = n + m := by\n"
+            "  simp only [Nat.add_zero, Nat.mul_one, Nat.zero_add]\n\n"
+            "theorem uses2 (n : Nat) : n + 0 = n := oldName n\n",
+            encoding="utf-8",
+        )
+        res = pool.check(f)
+        text = f.read_text(encoding="utf-8")
+        edits = autofix.plan(text, res["diagnostics"])
+        whats = " | ".join(e.what for e in edits)
+        self.assertIn("`Nat.mul_one`", whats, res["diagnostics"])
+        self.assertIn("`Nat.zero_add`", whats, res["diagnostics"])
+        self.assertIn("`oldName` with `newName`", whats, res["diagnostics"])
+        f.write_text(autofix.apply(text, edits), encoding="utf-8")
+        again = pool.check(f)
+        self.assertTrue(again["ok"], again)
+        self.assertEqual([d for d in again["diagnostics"] if d["severity"] in ("error", "warning")], [])
+        fixed = autofix.fixed_messages(res["diagnostics"], text, edits)
+        self.assertTrue(autofix.no_new_diagnostics(res["diagnostics"], fixed, again["diagnostics"]))
+        self.assertIn("simp only [Nat.add_zero]", f.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,213 @@
+"""Find a Lean toolchain and a Lake project's build outputs, and link native code against the toolchain."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def elan_home() -> Path:
+    return Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+
+
+def _is_sysroot(p: Path) -> bool:
+    return (p / "bin" / "lean").is_file() and (p / "bin" / "leanc").is_file()
+
+
+def toolchain_slug(name: str) -> str:
+    """`leanprover/lean4:v4.37.0` -> elan's directory name `leanprover--lean4---v4.37.0`."""
+    return name.strip().replace("/", "--").replace(":", "---")
+
+
+def toolchain_sysroot(checkout: Path) -> Path:
+    """The installed toolchain a Lake checkout's `lean-toolchain` names."""
+    slug = toolchain_slug((checkout / "lean-toolchain").read_text(encoding="utf-8"))
+    sysroot = elan_home() / "toolchains" / slug
+    if not _is_sysroot(sysroot):
+        raise RuntimeError(f"toolchain {slug} is not installed under {sysroot.parent} (run `elan toolchain install`)")
+    return sysroot
+
+
+def find_lean_sysroot(project_dir: Path | None = None) -> Path:
+    """`LEAN_SYSROOT`, then the project's `lean-toolchain`, then `lean` on PATH, then the newest elan toolchain."""
+    if env_sysroot := os.environ.get("LEAN_SYSROOT"):
+        if _is_sysroot(Path(env_sysroot)):
+            return Path(env_sysroot)
+    if project_dir is not None and (Path(project_dir) / "lean-toolchain").is_file():
+        return toolchain_sysroot(Path(project_dir))
+    if lean_bin := shutil.which("lean"):
+        out = subprocess.run([lean_bin, "--print-prefix"], capture_output=True, text=True, check=False)
+        if out.returncode == 0 and _is_sysroot(Path(out.stdout.strip())):
+            return Path(out.stdout.strip())
+    toolchains = elan_home() / "toolchains"
+    if toolchains.is_dir():
+        for candidate in sorted(toolchains.iterdir(), reverse=True):
+            if _is_sysroot(candidate):
+                return candidate
+    raise RuntimeError("Could not locate a Lean 4 toolchain (set LEAN_SYSROOT or install one with elan)")
+
+
+def lean_version(sysroot: Path) -> str:
+    """The toolchain's Lean version, e.g. `4.37.0-rc1`."""
+    out = subprocess.run([str(sysroot / "bin" / "lean"), "--version"], capture_output=True, text=True, check=True)
+    m = re.search(r"version (\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)", out.stdout)
+    if not m:
+        raise RuntimeError(f"cannot read the Lean version from {out.stdout.strip()!r}")
+    return m.group(1)
+
+
+def resolve_project_env(
+    project_dir: Path | None = None,
+    sysroot: Path | None = None,
+) -> tuple[Path, dict[str, str]]:
+    """Subprocess environment (`LEAN_SYSROOT`, `LEAN_PATH`, `LD_LIBRARY_PATH`) for a project, or the bare toolchain."""
+    resolved_sysroot = sysroot or find_lean_sysroot(project_dir)
+    env = os.environ.copy()
+    env["PATH"] = f"{resolved_sysroot / 'bin'}:{env.get('PATH', '')}"
+    env["LEAN_SYSROOT"] = str(resolved_sysroot)
+    if project_dir is not None:
+        env["LEAN_PATH"] = subprocess.run(
+            [str(resolved_sysroot / "bin" / "lake"), "env", "printenv", "LEAN_PATH"],
+            cwd=project_dir, env=env, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+    else:
+        env["LEAN_PATH"] = str(resolved_sysroot / "lib" / "lean")
+    lib_lean = str(resolved_sysroot / "lib" / "lean")
+    env["LD_LIBRARY_PATH"] = f"{lib_lean}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_lean
+    return resolved_sysroot, env
+
+
+def link_lean_dynamic(
+    sysroot: Path,
+    objects: list[Path | str],
+    out_path: Path,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Link Lean C objects against `libleanshared`, so native libraries can be `LD_PRELOAD`ed into the result."""
+    lib_lean = sysroot / "lib" / "lean"
+    clang = sysroot / "bin" / "clang"
+    if clang.is_file():
+        cmd = [
+            str(clang), "--sysroot", str(sysroot), "-fuse-ld=lld", "-rdynamic", "-o", str(out_path),
+            *(str(o) for o in objects),
+            "-L", str(sysroot / "lib"), "-L", str(sysroot / "lib" / "glibc"),
+            "-lc", "-lc_nonshared", "-Wl,--as-needed", "-l:ld.so", "-Wl,--no-as-needed", "-lpthread_nonshared",
+            "-L", str(lib_lean), f"-Wl,-rpath,{lib_lean}",
+            "-lInit_shared", "-lleanshared_3", "-lleanshared_2", "-lleanshared_1", "-lleanshared",
+            "-lpthread", "-ldl", "-lrt", "-lm", "-pthread",
+        ]
+    else:
+        cmd = [
+            str(sysroot / "bin" / "leanc"), "-O2", "-rdynamic", *(str(o) for o in objects), "-o", str(out_path),
+            "-lleanshared", f"-Wl,-rpath,{lib_lean}",
+        ]
+    subprocess.run(cmd, env=env, check=True)
+
+
+# Lake's `Mathlib:shared` facet output and its dependencies' libraries, in load order.
+_MATHLIB_SHARED = (
+    "batteries/.lake/build/lib/libbatteries_Batteries.so",
+    "Qq/.lake/build/lib/libQq_Qq.so",
+    "aesop/.lake/build/lib/libaesop_Aesop.so",
+    "plausible/.lake/build/lib/libplausible_Plausible.so",
+    "proofwidgets/.lake/build/lib/libproofwidgets_ProofWidgets.so",
+    "importGraph/.lake/build/lib/libimportGraph_ImportGraph.so",
+    "LeanSearchClient/.lake/build/lib/libLeanSearchClient_LeanSearchClient.so",
+    "mathlib/.lake/build/lib/libmathlib_Mathlib.so",
+)
+
+
+def discover_native_preload(
+    project_dir: Path | None = None,
+    lean_path: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str | None:
+    """The native Mathlib libraries to `LD_PRELOAD` into a worker, so tactics run compiled code, if built.
+
+    `LEANBOOST_NATIVE_PRELOAD` names them explicitly (colon separated); `LEANBOOST_NO_NATIVE=1` turns this off.
+    Otherwise they come from a `lake build Mathlib:shared` under the project's `.lake/packages`.
+    """
+    e = env or os.environ
+    if e.get("LEANBOOST_NO_NATIVE") == "1":
+        return None
+    if explicit := e.get("LEANBOOST_NATIVE_PRELOAD"):
+        return explicit.strip() or None
+    if project_dir is None:
+        return None
+    pkgs = Path(project_dir) / ".lake" / "packages"
+    if not (pkgs / _MATHLIB_SHARED[-1]).is_file():
+        return None
+    return ":".join(str(pkgs / r) for r in _MATHLIB_SHARED if (pkgs / r).is_file())
+
+
+@dataclass(frozen=True)
+class LeanContext:
+    """What a statement elaborates against: a toolchain, a module search path and the imports."""
+
+    sysroot: Path
+    lean_path: tuple[str, ...]
+    imports: tuple[str, ...]
+
+    def olean(self, module: str) -> Path:
+        rel = Path(*module.split(".")).with_suffix(".olean")
+        for d in (*self.lean_path, str(self.sysroot / "lib" / "lean")):
+            if (p := Path(d) / rel).is_file():
+                return p
+        raise FileNotFoundError(f"{module} is not built on the search path of {self.lean_path[0]}")
+
+    def key(self, worker_bin: Path) -> str:
+        """Equal for two contexts whose imports resolve to the same files: they can share one warm parent."""
+        h = hashlib.sha256(f"{self.sysroot}\0{worker_bin}".encode())
+        for m in self.imports:
+            st = (p := self.olean(m)).stat()
+            h.update(f"\0{m}\0{p}\0{st.st_mtime_ns}\0{st.st_size}".encode())
+        return h.hexdigest()[:16]
+
+    def to_json(self) -> str:
+        return json.dumps({"sysroot": str(self.sysroot), "lean_path": self.lean_path, "imports": self.imports})
+
+    @classmethod
+    def from_json(cls, raw: str) -> LeanContext:
+        d = json.loads(raw)
+        return cls(Path(d["sysroot"]), tuple(d["lean_path"]), tuple(d["imports"]))
+
+
+def find_checkout(start: Path) -> Path | None:
+    """The nearest enclosing Lake checkout: a directory with `lean-toolchain` and a `.lake` build directory."""
+    for d in (start, *start.parents):
+        if (d / "lean-toolchain").is_file() and (d / ".lake").is_dir():
+            return d
+    return None
+
+
+def checkout_context(checkout: Path, imports: tuple[str, ...]) -> LeanContext:
+    """The checkout's own build outputs, then its dependencies' (no `lake env` call)."""
+    path = [checkout / ".lake" / "build" / "lib" / "lean"]
+    path += sorted((checkout / ".lake" / "packages").glob("*/.lake/build/lib/lean"))
+    return LeanContext(toolchain_sysroot(checkout), tuple(str(p) for p in path if p.is_dir()), imports)
+
+
+_IMPORT = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]+)")
+
+
+def file_imports(path: Path) -> tuple[str, ...]:
+    """The modules a Lean file's header imports."""
+    imports, depth = [], 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if depth or s.startswith("/-"):
+            depth += s.count("/-") - s.count("-/")
+            continue
+        if not s or s.startswith("--") or s in ("module", "prelude"):
+            continue
+        if m := _IMPORT.match(s):
+            imports.append(m.group(1))
+            continue
+        break
+    return tuple(imports) or ("Init",)
