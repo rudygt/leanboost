@@ -23,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from .catalog import Catalog, CatalogRow, ModuleFile
-from .session import CACHE_ROOT, _rpc, default_session_dir, ensure_daemon
-from .toolchain import file_imports, find_checkout, toolchain_sysroot
+from .session import _rpc, default_session_dir, ensure_daemon
+from .toolchain import CACHE_ROOT, file_imports, find_checkout, toolchain_sysroot
 
 SCAN_DIR = Path(__file__).resolve().parent / "scan"
 

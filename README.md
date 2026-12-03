@@ -154,6 +154,12 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
     parent never changes, and a runaway tactic is killed without losing the session.
   - After loading, the worker marks the imported environment as permanent and compacts its
     heap. Forked children then share that memory with the parent instead of copying it.
+- **Engines.** Where a worker runs is behind a small interface (`leanboost/engine.py`): start a
+  worker for a header, send it requests, and report whether it is alive and how much memory it has
+  written. Today's engine, `local`, runs workers as child processes and forks one per request.
+  Other engines can implement the same interface without changes to the session code, for example
+  a pool of VM clones restored from a snapshot of a warm worker, for isolation or for checking
+  proofs in bulk on a server.
 - **Native tactics.** If the project has built Mathlib's shared library
   (`lake build Mathlib:shared`), workers load it, so tactics run compiled code.
 - **Index.** A small Lean program reads each module's `.olean` files and writes, for every
@@ -171,6 +177,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_MAX_PARENT_DIRTY_MIB` | restart a worker whose private memory grows past this (default 900) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
 | `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEANBOOST_ENGINE` | where workers run (default and only engine for now: `local`) |
 | `LEAN_SYSROOT` | use this Lean toolchain |
 
 ## Status

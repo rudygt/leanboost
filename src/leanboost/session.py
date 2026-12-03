@@ -17,14 +17,12 @@ import fcntl
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
@@ -32,23 +30,16 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+from .engine import Engine, Worker, WorkerSpec, default_engine
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
+    CACHE_ROOT,
     checkout_context,
-    discover_native_preload,
     find_checkout,
     find_lean_sysroot,
-    lean_version,
-    link_lean_dynamic,
     resolve_project_env,
 )
 
-WORKER_DIR = Path(__file__).resolve().parent / "worker"
-SESSION_LEAN = WORKER_DIR / "Session.lean"
-RUNTIME_C = WORKER_DIR / "runtime.c"
-REPL_URL = "https://github.com/leanprover-community/repl"
-LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-CACHE_ROOT = Path(os.environ.get("LEANBOOST_CACHE") or LOGIN_HOME / ".cache" / "leanboost")
 DEFAULT_SESSIONS_ROOT = CACHE_ROOT / "sessions"
 DEFAULT_MAX_OPEN = int(os.environ.get("LEANBOOST_MAX_OPEN", "2"))
 DEFAULT_IDLE_SECONDS = float(os.environ.get("LEANBOOST_SESSION_IDLE", "900"))
@@ -58,99 +49,6 @@ _IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
 _MISSING_OLEAN_RE = re.compile(r"object file '([^']+)' of module (\S+) does not exist")
 _UNKNOWN_PREFIX_RE = re.compile(r"unknown module prefix '([^']+)'")
-
-
-def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
-    """A build of the Lean REPL for this toolchain: `LEANBOOST_REPL_DIR`, or the REPL's tag for the toolchain's
-    Lean version (`v4.37.0-rc1`), cloned and built once under the cache."""
-    if explicit := os.environ.get("LEANBOOST_REPL_DIR"):
-        return Path(explicit)
-    tag = f"v{lean_version(sysroot)}"
-    repl_dir = (cache_dir or CACHE_ROOT / "repl") / tag
-    if (repl_dir / ".lake" / "build" / "ir" / "REPL").is_dir():
-        return repl_dir
-    repl_dir.parent.mkdir(parents=True, exist_ok=True)
-    with open(repl_dir.parent / f"{tag}.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not (repl_dir / "lakefile.toml").is_file() and not (repl_dir / "lakefile.lean").is_file():
-            shutil.rmtree(repl_dir, ignore_errors=True)
-            clone = subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", tag, REPL_URL, str(repl_dir)],
-                                   capture_output=True, text=True)
-            if clone.returncode != 0:
-                raise RuntimeError(
-                    f"the Lean REPL has no tag {tag} for this toolchain ({clone.stderr.strip()}); "
-                    "build a matching REPL and point LEANBOOST_REPL_DIR at it"
-                )
-        _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
-        env["ELAN_TOOLCHAIN"] = str(sysroot)
-        subprocess.run([str(sysroot / "bin" / "lake"), "build"], cwd=repl_dir, env=env, check=True)
-    return repl_dir
-
-
-def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None = None) -> Path:
-    """Compile `worker/Session.lean` and `worker/runtime.c`, link them with the REPL's objects against
-    `libleanshared`, and keep the result under a key of every input."""
-    resolved_sysroot = sysroot or find_lean_sysroot()
-    cache_dir = cache_dir or CACHE_ROOT / "bin"
-    repl_dir = ensure_repl(resolved_sysroot)
-    repl_build = repl_dir / ".lake" / "build"
-    repl_lib = repl_build / "lib" / "lean"
-    repl_ir = repl_build / "ir" / "REPL"
-    if not repl_lib.is_dir() or not repl_ir.is_dir():
-        raise RuntimeError(f"REPL build artifacts not found under {repl_build}; run `lake build` in {repl_dir}")
-
-    repl_objs = sorted(p for p in repl_ir.rglob("*.c.o.export") if p.name != "Main.c.o.export")
-    if not repl_objs:
-        raise RuntimeError(f"No REPL .c.o.export objects found under {repl_ir}")
-
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    h = hashlib.sha256(b"leanboost-session-v1\0")
-    h.update(SESSION_LEAN.read_bytes())
-    h.update(RUNTIME_C.read_bytes())
-    h.update(str(resolved_sysroot).encode("utf-8"))
-    for obj in repl_objs:
-        st = obj.stat()
-        h.update(f"{obj.name}:{st.st_size}:{st.st_mtime_ns}".encode())
-    key = h.hexdigest()[:16]
-
-    bin_path = cache_dir / f"leanboost_session-{key}"
-    if bin_path.is_file():
-        return bin_path
-
-    _, env = resolve_project_env(project_dir=None, sysroot=resolved_sysroot)
-    env["LEAN_PATH"] = f"{repl_lib}:{resolved_sysroot / 'lib' / 'lean'}"
-
-    build_dir = cache_dir / f"build-session-{key}"
-    build_dir.mkdir(parents=True, exist_ok=True)
-    lean_copy = build_dir / "Session.lean"
-    c_path = build_dir / "Session.c"
-    o_path = build_dir / "Session.o"
-    runtime_o = build_dir / "runtime.o"
-    tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
-
-    shutil.copy2(SESSION_LEAN, lean_copy)
-    cc = shutil.which("cc") or shutil.which("gcc") or "cc"
-    subprocess.run(
-        [cc, "-O2", "-c", "-fPIC", f"-I{resolved_sysroot / 'include'}", str(RUNTIME_C), "-o", str(runtime_o)],
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
-    subprocess.run(
-        [str(resolved_sysroot / "bin" / "lean"), "-c", str(c_path), "Session.lean"],
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
-    subprocess.run(
-        [str(resolved_sysroot / "bin" / "leanc"), "-c", "-O2", str(c_path), "-o", str(o_path)],
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
-    link_lean_dynamic(resolved_sysroot, [o_path, *repl_objs, runtime_o], tmp_bin, env=env)
-    os.replace(tmp_bin, bin_path)
-    return bin_path
 
 
 def _flatten_options(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
@@ -232,217 +130,6 @@ def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, 
     }
 
 
-def _private_dirty_kib(pid: int) -> int:
-    try:
-        txt = Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8")
-        m = re.search(r"^Private_Dirty:\s+(\d+) kB", txt, re.MULTILINE)
-        return int(m.group(1)) if m else 0
-    except OSError:
-        return 0
-
-
-class ParentTimeout(RuntimeError):
-    pass
-
-
-class HeaderSessionWorker:
-    """One warm session worker parent serving a specific `(sysroot, lean_path, header_sig)`."""
-
-    def __init__(
-        self,
-        *,
-        session_bin: Path,
-        sysroot: Path,
-        lean_path: tuple[str, ...],
-        header_src: str,
-        init_rel_path: str,
-        module_name: str,
-        package_name: str,
-        lean_options: dict[str, str],
-        project_dir: Path | None = None,
-        imports_sig: str = "",
-    ) -> None:
-        self.sysroot = sysroot
-        self.lean_path = lean_path
-        self.header_src = header_src
-        self.imports_sig = imports_sig
-        self.lock = threading.Lock()
-        self.tmp_dir = Path(tempfile.mkdtemp(prefix="leanboost-fsw-"))
-        self._req_seq = 0
-
-        hdr_file = self.tmp_dir / "header.lean"
-        hdr_file.write_text(header_src, encoding="utf-8")
-
-        lib_lean = str(sysroot / "lib" / "lean")
-        full_lp = ":".join([*lean_path, lib_lean])
-        env = dict(os.environ)
-        env["LEAN_SYSROOT"] = str(sysroot)
-        env["LEAN_PATH"] = full_lp
-        env["LD_LIBRARY_PATH"] = f"{lib_lean}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_lean
-        env["LEANBOOST_HEADER_FILE"] = str(hdr_file)
-        env["LEANBOOST_FILE_NAME"] = init_rel_path
-        env["LEANBOOST_MODULE_NAME"] = module_name
-        env["LEANBOOST_PACKAGE"] = package_name
-        env["LEANBOOST_OPTIONS"] = json.dumps(lean_options)
-        env["LEANBOOST_LEAK_ENV"] = "1"
-        env["MIMALLOC_ALLOW_THP"] = "0"
-        if "LD_PRELOAD" not in env:
-            if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):
-                env["LD_PRELOAD"] = preload
-
-        self.native_preloaded = bool(env.get("LD_PRELOAD"))
-        self._stderr_path = self.tmp_dir / "stderr.log"
-        self._stderr_fp = self._stderr_path.open("wb")
-        t0 = time.monotonic()
-        self.proc = subprocess.Popen(
-            [str(session_bin)],
-            cwd=str(project_dir or self.tmp_dir),
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._stderr_fp,
-            text=True,
-            bufsize=1,
-        )
-        assert self.proc.stdout is not None
-        ready = self.proc.stdout.readline().strip()
-        if not ready.startswith("READY "):
-            err_tail = self._stderr_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-            self.close()
-            raise RuntimeError(f"session worker failed to start: {ready!r}\n{err_tail}")
-        self.ready_info = json.loads(ready[6:])
-        self.pid = int(self.ready_info.get("pid") or self.proc.pid)
-        self.startup_s = round(time.monotonic() - t0, 3)
-
-    def alive(self) -> bool:
-        return self.proc.poll() is None
-
-    def dirty_kib(self) -> int:
-        return _private_dirty_kib(self.pid)
-
-    def _send_line(self, line: str, timeout: float | None = None) -> dict[str, Any]:
-        """One request line, one reply line. The parent elaborates a file's unchanged prefix before
-        it forks, so a slow command there would block the reply; past `timeout` the parent is killed
-        and the pool starts a fresh one on the next request."""
-        assert self.proc.stdin is not None and self.proc.stdout is not None
-        fired = threading.Event()
-
-        def expire() -> None:
-            fired.set()
-            self.proc.kill()
-
-        watchdog = threading.Timer(timeout, expire) if timeout else None
-        if watchdog:
-            watchdog.start()
-        try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
-            resp = self.proc.stdout.readline().strip()
-        except (BrokenPipeError, OSError):
-            resp = ""
-        finally:
-            if watchdog:
-                watchdog.cancel()
-        if not resp:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                self.proc.wait(timeout=10.0)
-            if fired.is_set():
-                raise ParentTimeout(f"session worker parent did not answer within {timeout:.1f}s")
-            err_tail = self._stderr_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-            raise RuntimeError(f"session worker closed stdout unexpectedly.\n{err_tail}")
-        return json.loads(resp)
-
-    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
-        with self.lock:
-            self._req_seq += 1
-            req_path = self.tmp_dir / f"req_{self._req_seq}.json"
-            resp_path = self.tmp_dir / f"resp_{self._req_seq}.json"
-            full_payload = {**payload, "resp_path": str(resp_path)}
-            req_path.write_text(json.dumps(full_payload, ensure_ascii=False), encoding="utf-8")
-            try:
-                t0 = time.monotonic()
-                try:
-                    ack = self._send_line(f"CMD {req_path}", timeout=timeout)
-                except ParentTimeout as exc:
-                    return {"ok": False, "status": "timeout", "error": str(exc), "wall_ms": round((time.monotonic() - t0) * 1000.0, 2)}
-                if not ack.get("forked"):
-                    if ack.get("header_changed"):
-                        return {"ok": False, "header_changed": True}
-                    if resp_path.is_file():
-                        data = json.loads(resp_path.read_text(encoding="utf-8"))
-                        data["wall_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
-                        return data
-                    return {"ok": False, "error": ack.get("error", "request rejected")}
-
-                cpid = int(ack["pid"])
-                deadline = max(t0 + timeout, time.monotonic() + 1.0)
-                timed_out = False
-                while not resp_path.is_file():
-                    if time.monotonic() >= deadline:
-                        timed_out = True
-                        with contextlib.suppress(ProcessLookupError):
-                            os.kill(cpid, signal.SIGKILL)
-                        break
-                    # Check if child already exited without writing resp_path (crash / OOM)
-                    st_txt = ""
-                    with contextlib.suppress(OSError):
-                        st_txt = Path(f"/proc/{cpid}/stat").read_text(encoding="utf-8")
-                    if not st_txt or ") Z " in st_txt:
-                        break
-                    time.sleep(0.004)
-
-                wait_info = self._send_line(f"WAIT {cpid}")
-                wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                if timed_out:
-                    return {
-                        "ok": False,
-                        "status": "timeout",
-                        "error": f"Timed out after {timeout:.1f}s",
-                        "wall_ms": wall_ms,
-                    }
-                if not resp_path.is_file():
-                    return {
-                        "ok": False,
-                        "status": "crash",
-                        "error": f"Worker child exited without response (wait={wait_info.get('status')})",
-                        "wall_ms": wall_ms,
-                    }
-                data = json.loads(resp_path.read_text(encoding="utf-8"))
-                data["wall_ms"] = wall_ms
-                for k in ("cached_cmds", "added_cmds", "reused_cmds", "target_cached", "sync_ms"):
-                    if k in ack:
-                        data[k] = ack[k]
-                return data
-            finally:
-                req_path.unlink(missing_ok=True)
-                resp_path.unlink(missing_ok=True)
-
-    def check_file(self, file_path: Path, rel_path: str, module_name: str, *, timeout: float = 300.0) -> dict[str, Any]:
-        return self.execute(
-            {"op": "check", "file_path": str(file_path), "rel_path": rel_path, "module_name": module_name},
-            timeout=timeout,
-        )
-
-    def close(self) -> None:
-        with self.lock:
-            if self.proc.poll() is None:
-                with contextlib.suppress(Exception):
-                    if self.proc.stdin:
-                        self.proc.stdin.write("QUIT\n")
-                        self.proc.stdin.flush()
-                    self.proc.wait(timeout=5.0)
-                if self.proc.poll() is None:
-                    self.proc.kill()
-                    self.proc.wait()
-            for stream in (self.proc.stdin, self.proc.stdout):
-                if stream is not None:
-                    with contextlib.suppress(OSError):
-                        stream.close()
-            with contextlib.suppress(OSError):
-                self._stderr_fp.close()
-            shutil.rmtree(self.tmp_dir, ignore_errors=True)
-
-
 class FileSessionPool:
     """Bounded LRU pool (`max_open` warm import headers) serving `check`, `goals`, `try`, and `lookup`."""
 
@@ -452,7 +139,7 @@ class FileSessionPool:
         root: Path | None = None,
         max_open: int = DEFAULT_MAX_OPEN,
         lean_options: dict[str, str] | None = None,
-        session_bin: Path | None = None,
+        engine: Engine | None = None,
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.max_open = max(1, max_open)
@@ -460,9 +147,9 @@ class FileSessionPool:
         self.package_name = str(self._lakefile.get("name") or "")
         self._lean_options_override = lean_options
         self._sysroot: Path | None = None
-        self._session_bin = session_bin
+        self.engine = engine or default_engine()
         self._pool_lock = threading.Lock()
-        self._workers: OrderedDict[str, HeaderSessionWorker] = OrderedDict()
+        self._workers: OrderedDict[str, Worker] = OrderedDict()
         self._source_imports: dict[Path, tuple[tuple[int, int], tuple[str, ...]]] = {}
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
@@ -509,11 +196,11 @@ class FileSessionPool:
             h.update(f"\0ORD:{imp}".encode())
         return h.hexdigest()[:16]
 
-    def _find_reusable_lookup_worker(self, imports_sig: str) -> HeaderSessionWorker | None:
+    def _find_reusable_lookup_worker(self, imports_sig: str) -> Worker | None:
         """Reuse any live warm worker whose exact import `.olean` set matches `imports_sig`."""
         with self._pool_lock:
             for key, w in reversed(self._workers.items()):
-                if w.imports_sig == imports_sig and w.alive() and w.dirty_kib() <= MAX_PARENT_DIRTY_KIB:
+                if w.spec.imports_sig == imports_sig and w.alive() and w.parent_dirty_kib() <= MAX_PARENT_DIRTY_KIB:
                     self._workers.move_to_end(key)
                     return w
         return None
@@ -527,19 +214,17 @@ class FileSessionPool:
         rel_path: str,
         module_name: str,
         force_restart: bool = False,
-    ) -> tuple[HeaderSessionWorker, bool]:
+    ) -> tuple[Worker, bool]:
         sysroot, lean_path = self._resolve_context(imports)
-        if self._session_bin is None:
-            self._session_bin = ensure_session_binary(sysroot=sysroot)
         options = self.lean_options(module_name)
         imports_sig = self._imports_sig(sysroot, lean_path, imports)
         key = self._header_key(sysroot, lean_path, is_module, imports, options)
 
-        evicted: list[HeaderSessionWorker] = []
+        evicted: list[Worker] = []
         with self._pool_lock:
             existing = self._workers.get(key)
             if existing is not None:
-                if force_restart or not existing.alive() or existing.dirty_kib() > MAX_PARENT_DIRTY_KIB:
+                if force_restart or not existing.alive() or existing.parent_dirty_kib() > MAX_PARENT_DIRTY_KIB:
                     self._workers.pop(key, None)
                     evicted.append(existing)
                 else:
@@ -553,17 +238,18 @@ class FileSessionPool:
         for w in evicted:
             w.close()
 
-        new_w = HeaderSessionWorker(
-            session_bin=self._session_bin,
-            sysroot=sysroot,
-            lean_path=lean_path,
-            header_src=header_src,
-            init_rel_path=rel_path,
-            module_name=module_name,
-            package_name=self.package_name,
-            lean_options=options,
-            project_dir=self.root,
-            imports_sig=imports_sig,
+        new_w = self.engine.start(
+            WorkerSpec(
+                sysroot=sysroot,
+                lean_path=lean_path,
+                header_src=header_src,
+                init_rel_path=rel_path,
+                module_name=module_name,
+                package_name=self.package_name,
+                lean_options=options,
+                project_dir=self.root,
+                imports_sig=imports_sig,
+            )
         )
         with self._pool_lock:
             # Handle race if another thread inserted the same key concurrently
@@ -577,7 +263,7 @@ class FileSessionPool:
             self._workers[key] = new_w
             return new_w, True
 
-    def _get_worker_for_file(self, file_path: Path, *, force_restart: bool = False) -> tuple[HeaderSessionWorker, dict[str, Any], bool]:
+    def _get_worker_for_file(self, file_path: Path, *, force_restart: bool = False) -> tuple[Worker, dict[str, Any], bool]:
         info = extract_header_info(file_path, self.root)
         w, cold = self._get_worker_for_header(
             header_src=info["header_src"],
@@ -819,15 +505,16 @@ class FileSessionPool:
 
         def run(force_restart: bool) -> dict[str, Any]:
             w, info, cold = self._get_worker_for_file(p, force_restart=force_restart)
-            args = (p, info["rel_path"], info["module_name"])
-            res = w.check_file(*args, timeout=timeout)
+            payload = {"op": "check", "file_path": str(p), "rel_path": info["rel_path"],
+                       "module_name": info["module_name"]}
+            res = w.execute(payload, timeout=timeout)
             if res.get("header_changed"):
                 w, info, cold = self._get_worker_for_file(p, force_restart=True)
-                res = w.check_file(*args, timeout=timeout)
+                res = w.execute(payload, timeout=timeout)
             res["rel_path"] = info["rel_path"]
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
-            res["native_preloaded"] = w.native_preloaded
+            res["native_preloaded"] = w.native
             return res
 
         return self._restoring_imports(p, run, timeout, diagnostics=True)
@@ -956,10 +643,11 @@ class FileSessionPool:
             workers = [
                 {
                     "key": k,
-                    "pid": w.pid,
+                    "engine": self.engine.name,
+                    "pid": w.ready_info.get("pid"),
                     "alive": w.alive(),
-                    "dirty_mib": round(w.dirty_kib() / 1024.0, 1),
-                    "native": w.native_preloaded,
+                    "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
+                    "native": w.native,
                     "startup_s": w.startup_s,
                 }
                 for k, w in self._workers.items()

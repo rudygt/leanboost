@@ -5,11 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+# The login user's home, also when `HOME` points elsewhere (a sandbox): caches are per user, not per sandbox.
+LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+CACHE_ROOT = Path(os.environ.get("LEANBOOST_CACHE") or LOGIN_HOME / ".cache" / "leanboost")
 
 
 def elan_home() -> Path:
