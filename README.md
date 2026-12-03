@@ -86,9 +86,11 @@ leanboost-session stop
   workers, one for each set of imports, and stops after 15 idle minutes.
 - If the file imports a module of your project that is missing or older than its source, the
   check runs `lake build` for that module first.
-- The project's Lean options (`autoImplicit`, linters, ...) apply as `lake build` applies
-  them, per library. A `lakefile.lean` is evaluated by Lake once per change to it; if that
-  fails, `check` says it is using Lean's defaults.
+- The project's Lean options (`leanOptions`: `autoImplicit`, linters, ...) apply per library,
+  as in the editor. Arguments a project passes to command-line builds only (`moreLeanArgs`,
+  such as `-Dwarn.sorry=false`) do not, so `check` still reports every `sorry`. A
+  `lakefile.lean` is evaluated by Lake once per change to it; if that fails, `check` says it
+  is using Lean's defaults.
 
 ### The first run
 
@@ -121,7 +123,9 @@ The key does not depend on:
 - which binders are implicit;
 - `>`, `≥` and `≠`, which match `<`, `≤` and `¬ =`.
 
-The key does depend on the order of the binders.
+The key does depend on the order of the binders. `lookup` finds restatements, not more general
+lemmas: `0 ≤ x * y` stated for `ℝ` does not find `mul_nonneg`, which is stated for any ordered
+semiring.
 
 - **The statement's context.** By default the statement uses the imports `Mathlib` (or `Init`
   if the project has no Mathlib). Add `--import`, `--open`, or `--file` to elaborate it
@@ -189,7 +193,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
 | `LEANBOOST_MAX_OPEN` | warm workers per project (default 2) |
 | `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
-| `LEANBOOST_MAX_PARENT_DIRTY_MIB` | restart a worker whose private memory grows past this (default 900) |
+| `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, the least recently used worker is closed first (also `leanboost-session serve --memory-percent`) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
 | `LEANBOOST_NO_NATIVE=1` | never load native libraries |
 | `LEANBOOST_ENGINE` | where workers run (default and only engine for now: `local`) |

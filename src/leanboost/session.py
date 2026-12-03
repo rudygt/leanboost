@@ -45,7 +45,24 @@ from .toolchain import (
 DEFAULT_SESSIONS_ROOT = CACHE_ROOT / "sessions"
 DEFAULT_MAX_OPEN = int(os.environ.get("LEANBOOST_MAX_OPEN", "2"))
 DEFAULT_IDLE_SECONDS = float(os.environ.get("LEANBOOST_SESSION_IDLE", "900"))
-MAX_PARENT_DIRTY_KIB = int(os.environ.get("LEANBOOST_MAX_PARENT_DIRTY_MIB", "900")) * 1024
+# The share of the machine's memory a project's warm workers may hold together (their parents' private memory;
+# the mapped `.olean` files are shared and reclaimable, so they do not count).
+DEFAULT_MEMORY_PERCENT = float(os.environ.get("LEANBOOST_MEMORY_PERCENT", "50"))
+
+
+def machine_memory_kib() -> int:
+    """Physical memory (`MemTotal`), or the cgroup's memory limit when this runs in a smaller container."""
+    total = 0
+    with contextlib.suppress(OSError, ValueError):
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                total = int(line.split()[1])
+                break
+    with contextlib.suppress(OSError, ValueError):
+        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if limit != "max":
+            total = min(total, int(limit) // 1024) if total else int(limit) // 1024
+    return total
 
 _IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]+)")
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
@@ -103,9 +120,9 @@ def read_lakefile(root: Path | None) -> dict[str, Any]:
 
 
 def lean_options_for(lakefile: dict[str, Any], module_name: str) -> dict[str, str]:
-    """The `-D` options Lake passes when compiling `module_name`: the package's `leanOptions`,
-    overridden by those of the `lean_lib` whose roots or globs own the module.
-    Only `lakefile.toml` is read; a `lakefile.lean` project gets Lean's defaults."""
+    """The options Lean runs `module_name` with in the editor: the package's `leanOptions`, overridden by
+    those of the `lean_lib` whose roots or globs own the module. Command-line-only arguments
+    (`moreLeanArgs`, such as `-Dwarn.sorry=false`) are left out, as the editor leaves them out."""
     opts = _flatten_options(lakefile.get("leanOptions") or {})
     top = module_name.split(".", 1)[0]
     for lib in lakefile.get("lean_lib") or []:
@@ -191,6 +208,7 @@ class FileSessionPool:
         max_open: int = DEFAULT_MAX_OPEN,
         lean_options: dict[str, str] | None = None,
         engine: Engine | None = None,
+        memory_percent: float | None = None,
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.max_open = max(1, max_open)
@@ -207,6 +225,8 @@ class FileSessionPool:
         self.engine = engine or default_engine()
         self._pool_lock = threading.Lock()
         self._workers: OrderedDict[str, Worker] = OrderedDict()
+        pct = DEFAULT_MEMORY_PERCENT if memory_percent is None else memory_percent
+        self.memory_budget_kib = int(machine_memory_kib() * pct / 100)
         self._source_imports: dict[Path, tuple[tuple[int, int], tuple[str, ...]]] = {}
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
@@ -221,6 +241,19 @@ class FileSessionPool:
         sysroot, env = resolve_project_env(project_dir=self.root if has_lake else None, sysroot=self._sysroot)
         lp = tuple(p for p in env.get("LEAN_PATH", "").split(":") if p and p != str(sysroot / "lib" / "lean"))
         return sysroot, lp
+
+    def _over_budget(self, keep: Worker) -> tuple[list[Worker], bool]:
+        """With the pool lock held: the least recently used workers other than `keep` to close until the pool fits
+        its memory budget, and whether `keep` alone still exceeds it (then it is restarted too)."""
+        sizes = {k: w.parent_dirty_kib() for k, w in self._workers.items()}
+        total = sum(sizes.values())
+        evicted = []
+        for k in [k for k, w in self._workers.items() if w is not keep]:
+            if total <= self.memory_budget_kib:
+                break
+            evicted.append(self._workers.pop(k))
+            total -= sizes[k]
+        return evicted, total > self.memory_budget_kib
 
     def lean_options(self, module_name: str) -> dict[str, str]:
         if self._lean_options_override is not None:
@@ -257,7 +290,7 @@ class FileSessionPool:
         """Reuse any live warm worker whose exact import `.olean` set matches `imports_sig`."""
         with self._pool_lock:
             for key, w in reversed(self._workers.items()):
-                if w.spec.imports_sig == imports_sig and w.alive() and w.parent_dirty_kib() <= MAX_PARENT_DIRTY_KIB:
+                if w.spec.imports_sig == imports_sig and w.alive() and w.parent_dirty_kib() <= self.memory_budget_kib:
                     self._workers.move_to_end(key)
                     return w
         return None
@@ -278,22 +311,28 @@ class FileSessionPool:
         key = self._header_key(sysroot, lean_path, is_module, imports, options)
 
         evicted: list[Worker] = []
+        reuse: Worker | None = None
         with self._pool_lock:
             existing = self._workers.get(key)
             if existing is not None:
-                if force_restart or not existing.alive() or existing.parent_dirty_kib() > MAX_PARENT_DIRTY_KIB:
+                self._workers.move_to_end(key)
+                alone_too_big = False
+                if not force_restart and existing.alive():
+                    evicted, alone_too_big = self._over_budget(existing)
+                if force_restart or not existing.alive() or alone_too_big:
                     self._workers.pop(key, None)
                     evicted.append(existing)
                 else:
-                    self._workers.move_to_end(key)
-                    return existing, False
-
-            while len(self._workers) >= self.max_open:
-                _, old_w = self._workers.popitem(last=False)
-                evicted.append(old_w)
+                    reuse = existing
+            if reuse is None:
+                while len(self._workers) >= self.max_open:
+                    _, old_w = self._workers.popitem(last=False)
+                    evicted.append(old_w)
 
         for w in evicted:
             w.close()
+        if reuse is not None:
+            return reuse, False
 
         new_w = self.engine.start(
             WorkerSpec(
@@ -712,7 +751,13 @@ class FileSessionPool:
                 }
                 for k, w in self._workers.items()
             ]
-        return {"ok": True, "root": str(self.root) if self.root else None, "max_open": self.max_open, "workers": workers}
+        return {
+            "ok": True,
+            "root": str(self.root) if self.root else None,
+            "max_open": self.max_open,
+            "memory_budget_mib": self.memory_budget_kib // 1024,
+            "workers": workers,
+        }
 
     def close(self) -> None:
         with self._pool_lock:
@@ -823,13 +868,14 @@ def serve_daemon(
     root: Path | None = None,
     max_open: int = DEFAULT_MAX_OPEN,
     idle_seconds: float = DEFAULT_IDLE_SECONDS,
+    memory_percent: float | None = None,
 ) -> int:
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sock_path = session_dir / "session.sock"
     staging = session_dir / f".session.sock.{os.getpid()}"
     staging.unlink(missing_ok=True)
 
-    pool = FileSessionPool(root=root, max_open=max_open)
+    pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(staging))
     srv.listen(64)
@@ -1118,6 +1164,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--root", default=None)
     p_serve.add_argument("--max-open", type=int, default=DEFAULT_MAX_OPEN)
     p_serve.add_argument("--idle", type=float, default=DEFAULT_IDLE_SECONDS)
+    p_serve.add_argument("--memory-percent", type=float, default=None,
+                         help=f"share of the machine's memory the warm workers may hold together "
+                              f"(default {DEFAULT_MEMORY_PERCENT:g}, or LEANBOOST_MEMORY_PERCENT)")
 
     p_stop = sub.add_parser("stop", help="Stop a running session daemon")
     p_stop.add_argument("--session-dir", default=None)
@@ -1167,6 +1216,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.session_dir),
             root=Path(args.root).resolve() if args.root else None,
             max_open=args.max_open,
+            memory_percent=args.memory_percent,
             idle_seconds=args.idle,
         )
     if args.cmd == "stop":

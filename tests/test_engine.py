@@ -13,8 +13,11 @@ from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
-from leanboost.session import MAX_PARENT_DIRTY_KIB, FileSessionPool
+from leanboost.session import FileSessionPool
 from leanboost.session import main as session_main
+
+
+GIB = 1024 * 1024  # in KiB
 
 
 class FakeWorker:
@@ -26,6 +29,8 @@ class FakeWorker:
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         self.requests.append(payload)
+        if self.engine.dirty_after_request is not None:
+            self.dirty = self.engine.dirty_after_request
         if self.engine.header_changed_once:
             self.engine.header_changed_once = False
             return {"ok": False, "header_changed": True}
@@ -47,6 +52,7 @@ class FakeEngine:
     def __init__(self) -> None:
         self.started: list[FakeWorker] = []
         self.dead = self.header_changed_once = self.native = False
+        self.dirty_after_request: int | None = None
 
     def start(self, spec: WorkerSpec) -> FakeWorker:
         w = FakeWorker(spec, self)
@@ -65,9 +71,16 @@ class TestPoolOverAnEngine(unittest.TestCase):
         env = patch.dict(os.environ, {"LEAN_SYSROOT": str(sysroot)})
         env.start()
         self.addCleanup(env.stop)
+        memory = patch("leanboost.session.machine_memory_kib", return_value=10 * GIB)  # a 10 GiB machine
+        memory.start()
+        self.addCleanup(memory.stop)
         self.engine = FakeEngine()
-        self.pool = FileSessionPool(root=self.tmp, max_open=1, lean_options={}, engine=self.engine)
-        self.addCleanup(self.pool.close)
+        self.pool = self.new_pool(max_open=1)
+
+    def new_pool(self, **kw: Any) -> FileSessionPool:
+        pool = FileSessionPool(root=self.tmp, lean_options={}, engine=self.engine, **kw)
+        self.addCleanup(pool.close)
+        return pool
 
     def file(self, name: str, imports: str) -> Path:
         p = self.tmp / name
@@ -93,16 +106,48 @@ class TestPoolOverAnEngine(unittest.TestCase):
         self.assertTrue(first.closed)
         self.assertFalse(second.closed)
 
-    def test_a_dead_or_bloated_worker_is_replaced(self) -> None:
+    def test_a_dead_worker_is_replaced(self) -> None:
         a = self.file("A.lean", "import Init")
         self.pool.check(a)
-        self.engine.started[0].dirty = MAX_PARENT_DIRTY_KIB + 1
+        self.engine.dead = True
+        self.pool.check(a)
+        self.assertEqual(len(self.engine.started), 2)
+
+    def test_a_heavy_worker_within_the_budget_is_kept(self) -> None:
+        a = self.file("A.lean", "import Init")
+        self.engine.dirty_after_request = 4 * GIB  # under half of 10 GiB
+        for _ in range(3):
+            self.pool.check(a)
+        self.assertEqual(len(self.engine.started), 1)
+        self.assertEqual(self.pool.status()["memory_budget_mib"], 5 * 1024)
+
+    def test_over_budget_the_least_recently_used_other_worker_goes_first(self) -> None:
+        pool = self.new_pool(max_open=3)
+        self.engine.dirty_after_request = 2 * GIB
+        a, b, c = (self.file(f"{n}.lean", imp) for n, imp in
+                   (("A", "import Init"), ("B", "import Init.Data.List"), ("C", "import Init.Data.Array")))
+        for f in (a, b, c, b):  # 6 GiB in three workers; the fourth request finds the pool over 5 GiB
+            pool.check(f)
+        wa, wb, wc = self.engine.started
+        self.assertTrue(wa.closed)  # least recently used
+        self.assertFalse(wb.closed or wc.closed)
+        self.assertEqual(len(self.engine.started), 3)
+
+    def test_a_worker_over_the_budget_by_itself_is_restarted(self) -> None:
+        a = self.file("A.lean", "import Init")
+        self.pool.check(a)
+        self.engine.started[0].dirty = 6 * GIB
         self.pool.check(a)
         self.assertEqual(len(self.engine.started), 2)
         self.assertTrue(self.engine.started[0].closed)
-        self.engine.dead = True
-        self.pool.check(a)
-        self.assertEqual(len(self.engine.started), 3)
+
+    def test_the_share_of_memory_can_be_raised(self) -> None:
+        pool = self.new_pool(max_open=1, memory_percent=80)
+        a = self.file("A.lean", "import Init")
+        self.engine.dirty_after_request = 6 * GIB
+        pool.check(a)
+        pool.check(a)
+        self.assertEqual(len(self.engine.started), 1)
 
     def test_a_changed_header_restarts_the_worker_and_reruns_the_request(self) -> None:
         a = self.file("A.lean", "import Init")

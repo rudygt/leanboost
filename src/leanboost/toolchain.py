@@ -88,6 +88,13 @@ def resolve_project_env(
     return resolved_sysroot, env
 
 
+def _leanshared_parts(lib_lean: Path) -> list[str]:
+    """`-lleanshared_N` for each part the toolchain splits `libleanshared` into, highest first (v4.36: 2, v4.37: 3)."""
+    parts = sorted((int(m.group(1)) for p in lib_lean.glob("libleanshared_*.so")
+                    if (m := re.fullmatch(r"libleanshared_(\d+)\.so", p.name))), reverse=True)
+    return [f"-lleanshared_{n}" for n in parts]
+
+
 def link_lean_dynamic(
     sysroot: Path,
     objects: list[Path | str],
@@ -104,7 +111,7 @@ def link_lean_dynamic(
             "-L", str(sysroot / "lib"), "-L", str(sysroot / "lib" / "glibc"),
             "-lc", "-lc_nonshared", "-Wl,--as-needed", "-l:ld.so", "-Wl,--no-as-needed", "-lpthread_nonshared",
             "-L", str(lib_lean), f"-Wl,-rpath,{lib_lean}",
-            "-lInit_shared", "-lleanshared_3", "-lleanshared_2", "-lleanshared_1", "-lleanshared",
+            "-lInit_shared", *_leanshared_parts(lib_lean), "-lleanshared",
             "-lpthread", "-ldl", "-lrt", "-lm", "-pthread",
         ]
     else:
