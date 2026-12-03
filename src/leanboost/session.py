@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -63,10 +64,42 @@ def _flatten_options(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
     return out
 
 
+class LakefileError(RuntimeError):
+    pass
+
+
 def read_lakefile(root: Path | None) -> dict[str, Any]:
-    if root is None or not (root / "lakefile.toml").is_file():
+    """The project's Lake configuration as `lakefile.toml` would hold it.
+
+    A `lakefile.lean` is Lean code: Lake evaluates it and translates the result (`lake translate-config
+    toml`, about 3 s for Mathlib's), kept under the cache by the file's content.
+    """
+    if root is None:
         return {}
-    return tomllib.loads((root / "lakefile.toml").read_text(encoding="utf-8"))
+    if (root / "lakefile.toml").is_file():
+        return tomllib.loads((root / "lakefile.toml").read_text(encoding="utf-8"))
+    lean = root / "lakefile.lean"
+    if not lean.is_file():
+        return {}
+    raw = lean.read_bytes()
+    key = hashlib.sha256(str(root).encode() + b"\0" + raw).hexdigest()[:16]
+    cached = CACHE_ROOT / "lakefiles" / f"{key}.toml"
+    if not cached.is_file():
+        lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+        with tempfile.TemporaryDirectory(prefix="leanboost-lakefile-") as tmp:
+            out = Path(tmp) / "lakefile.toml"
+            try:
+                done = subprocess.run([lake, "translate-config", "toml", str(out)], cwd=root, capture_output=True,
+                                      text=True, timeout=600, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise LakefileError(str(exc)) from exc
+            if done.returncode != 0 or not out.is_file():
+                raise LakefileError((done.stderr or done.stdout).strip()[-600:] or f"exit {done.returncode}")
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cached = cached.with_suffix(f".tmp{os.getpid()}")
+            shutil.copyfile(out, tmp_cached)
+            os.replace(tmp_cached, cached)
+    return tomllib.loads(cached.read_text(encoding="utf-8"))
 
 
 def lean_options_for(lakefile: dict[str, Any], module_name: str) -> dict[str, str]:
@@ -161,7 +194,13 @@ class FileSessionPool:
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.max_open = max(1, max_open)
-        self._lakefile = read_lakefile(self.root)
+        self.lakefile_error: str | None = None
+        try:
+            self._lakefile = read_lakefile(self.root)
+        except LakefileError as exc:
+            self._lakefile = {}
+            self.lakefile_error = f"hint: could not read the project's Lean options from lakefile.lean ({exc}); " \
+                "checking with Lean's defaults"
         self.package_name = str(self._lakefile.get("name") or "")
         self._lean_options_override = lean_options
         self._sysroot: Path | None = None
@@ -533,8 +572,9 @@ class FileSessionPool:
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
             res["native_preloaded"] = w.native
-            if cold and (hint := native_hint(self.root, info["imports"], w.native)):
-                res["hint"] = hint  # once per worker start, not on every check
+            hints = [self.lakefile_error, native_hint(self.root, info["imports"], w.native)] if cold else []
+            if hints := [h for h in hints if h]:
+                res["hint"] = "\n".join(hints)  # once per worker start, not on every check
             return res
 
         return self._restoring_imports(p, run, timeout, diagnostics=True)

@@ -86,6 +86,9 @@ leanboost-session stop
   workers, one for each set of imports, and stops after 15 idle minutes.
 - If the file imports a module of your project that is missing or older than its source, the
   check runs `lake build` for that module first.
+- The project's Lean options (`autoImplicit`, linters, ...) apply as `lake build` applies
+  them, per library. A `lakefile.lean` is evaluated by Lake once per change to it; if that
+  fails, `check` says it is using Lean's defaults.
 
 ### The first run
 

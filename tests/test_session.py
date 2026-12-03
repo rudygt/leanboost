@@ -630,5 +630,51 @@ class TestStaleImports(unittest.TestCase):
         self.assertEqual(git_calls, 1)
 
 
+@unittest.skipUnless(_has_toolchain(), "a Lean toolchain is required")
+class TestLakefileLean(unittest.TestCase):
+    """A `lakefile.lean` project's options reach the check, as `lake build` would apply them."""
+
+    def setUp(self) -> None:
+        from leanboost.toolchain import lean_version
+
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-lakefile-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cache = patch("leanboost.session.CACHE_ROOT", self.tmp / "cache")
+        cache.start()
+        self.addCleanup(cache.stop)
+        (self.tmp / "lean-toolchain").write_text(f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n")
+        (self.tmp / "lakefile.lean").write_text(
+            "import Lake\nopen Lake DSL\n\n"
+            "def strict : Array LeanOption := #[⟨`autoImplicit, false⟩]\n\n"
+            "package demo where\n  leanOptions := strict\n\n"
+            "@[default_target] lean_lib Demo where\n  leanOptions := #[⟨`linter.unusedVariables, false⟩]\n",
+            encoding="utf-8",
+        )
+
+    def test_options_computed_by_the_lakefile_apply_and_are_read_once(self) -> None:
+        pool = FileSessionPool(root=self.tmp, max_open=1)
+        self.addCleanup(pool.close)
+        self.assertIsNone(pool.lakefile_error)
+        self.assertEqual(pool.lean_options("Demo.Basic"), {"autoImplicit": "false", "linter.unusedVariables": "false"})
+        f = self.tmp / "Demo" / "Basic.lean"
+        f.parent.mkdir()
+        f.write_text("theorem refl_any (x : α) : x = x := rfl\n", encoding="utf-8")
+        res = pool.check(f)
+        self.assertFalse(res["ok"], res)
+        self.assertIn("Unknown identifier `α`", " ".join(d["message"] for d in res["diagnostics"]), res)
+        with patch("leanboost.session.subprocess.run", side_effect=AssertionError("lake ran again")):
+            self.assertEqual(FileSessionPool(root=self.tmp, max_open=1).lean_options("Demo.Basic")["autoImplicit"],
+                             "false")
+
+    def test_an_unreadable_lakefile_is_reported_not_silently_ignored(self) -> None:
+        (self.tmp / "lakefile.lean").write_text("import Lake\nthis is not Lean\n", encoding="utf-8")
+        pool = FileSessionPool(root=self.tmp, max_open=1)
+        self.addCleanup(pool.close)
+        self.assertIn("could not read the project's Lean options from lakefile.lean", pool.lakefile_error or "")
+        f = self.tmp / "Plain.lean"
+        f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+        self.assertIn("checking with Lean's defaults", pool.check(f).get("hint", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
