@@ -76,7 +76,11 @@ leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
 
-- `check` exits with status 1 when a file has an error. After an unknown identifier or constant
+- `check` exits with status 1 when a file has an error or its check timed out, and 3 when the
+  session could not check a file at all, so a script can fall back to `lake build`. With
+  `--no-start` it uses only a daemon that is already running (exit 3 if there is none), for
+  callers that start the daemon themselves, for example inside a sandbox.
+- After an unknown identifier or constant
   it suggests the closest names in the project's lemma index (`leanboost-lemmas index`, below),
   or, if the name exists but is not imported, the module that declares it:
   ```

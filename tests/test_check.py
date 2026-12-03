@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
@@ -87,6 +88,51 @@ class TestCheckCommand(unittest.TestCase):
         self.assertNotIn("fixed: ", out)
         self.assertIn("did you mean `Nat.add_comm`", out)
         self.assertIn("Fix.lean: 1 error(s), 2 warning(s)", out)
+
+
+class TestUncheckedExitStatus(unittest.TestCase):
+    """A file the session could not check at all exits 3, apart from Lean errors (1), so callers can fall back."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-check-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n")
+        self.file = self.tmp / "A.lean"
+        self.file.write_text("theorem t : True := trivial\n")
+        daemon = patch("leanboost.check.ensure_daemon", return_value=self.tmp / "session.sock")
+        daemon.start()
+        self.addCleanup(daemon.stop)
+
+    def run_check(self, answer: Any) -> tuple[int, str]:
+        out = io.StringIO()
+        with patch("leanboost.check._rpc", side_effect=answer), redirect_stdout(out), redirect_stderr(out):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--no-fix"])
+        return rc, out.getvalue()
+
+    def test_a_dead_session_exits_3(self) -> None:
+        rc, out = self.run_check(ConnectionRefusedError("refused"))
+        self.assertEqual(rc, 3, out)
+        self.assertIn("session unavailable", out)
+
+    def test_a_timeout_is_a_failed_check_not_an_unchecked_file(self) -> None:
+        rc, out = self.run_check(lambda *a, **k: {"ok": False, "status": "timeout", "error": "slow"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("timed out after 300s", out)
+
+    def test_no_start_without_a_running_session_exits_3_and_starts_nothing(self) -> None:
+        out = io.StringIO()
+        with patch("leanboost.check.ensure_daemon") as start, redirect_stdout(out), redirect_stderr(out):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp),
+                               "--session-dir", str(self.tmp / "none"), "--no-start"])
+        self.assertEqual(rc, 3, out.getvalue())
+        self.assertIn("no running session", out.getvalue())
+        start.assert_not_called()
+
+    def test_lean_errors_exit_1(self) -> None:
+        diag = {"line": 1, "col": 0, "severity": "error", "message": "boom"}
+        rc, out = self.run_check(lambda *a, **k: {"ok": False, "diagnostics": [diag]})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("A.lean:1:0: error: boom", out)
 
 
 if __name__ == "__main__":

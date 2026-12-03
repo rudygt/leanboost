@@ -1,7 +1,9 @@
 """`leanboost-session check`: diagnostics for an agent, with what Lean already knows how to fix taken care of.
 
-For each file it prints `file:line:col: severity: message` and a summary line, and exits 1 when a file has an
-error (or does not check). On top of the session's diagnostics:
+For each file it prints `file:line:col: severity: message` and a summary line. It exits 1 when a file has an
+error or its check timed out, and 3 when the session could not check a file at all (a caller can fall back to
+`lake build`). It starts the project's session daemon if none runs; with `--no-start` it uses only a running
+one and exits 3 without it. On top of the session's diagnostics:
 
 - With `--fix` (or `LEANBOOST_CHECK_FIX=1`), the edits Lean's diagnostics spell out (`autofix.plan`) are applied
   to the file and it is checked again. They are kept only when the re-check shows no new problem, and each one
@@ -35,7 +37,10 @@ def _relative(root: Path | None, file: Path) -> str:
 
 
 def _check(sock: Path, file: Path, timeout: float) -> dict[str, Any]:
-    return _rpc(sock, {"op": "check", "file_path": str(file), "timeout": timeout}, timeout=timeout + 30.0)
+    try:
+        return _rpc(sock, {"op": "check", "file_path": str(file), "timeout": timeout}, timeout=timeout + 30.0)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"session unavailable ({exc})"}
 
 
 def autofixed(sock: Path, file: Path, res: dict[str, Any], timeout: float) -> tuple[dict[str, Any], list[str], bool]:
@@ -101,12 +106,22 @@ def cli_check(args: argparse.Namespace) -> int:
     fix = args.fix if args.fix is not None else os.environ.get("LEANBOOST_CHECK_FIX") == "1"
     root = _resolve_root(args.root, files[0])
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    if args.no_start:
+        sock = sdir / "session.sock"
+        try:
+            running = _rpc(sock, {"op": "ping"}, 5.0).get("ok") is True
+        except (OSError, ValueError):
+            running = False
+        if not running:
+            print(f"leanboost-check: no running session at {sdir}", file=sys.stderr)
+            return 3
+    else:
+        sock = ensure_daemon(sdir, root)
     catalog = Path(os.environ.get("LEANBOOST_LEMMA_DB") or (store_path(root) if root else Path("/nonexistent")))
     home = package_name(root) if root else ""
     suggested: dict[str, list[tuple[str, str, str]]] = {}
 
-    failed = False
+    failed = unchecked = False
     for f in files:
         rel = _relative(root, f)
         started = time.monotonic()
@@ -133,7 +148,9 @@ def cli_check(args: argparse.Namespace) -> int:
             elif fixes:
                 print(f"leanboost-check: {rel}: Lean's suggested edits were not kept (the re-check changed other "
                       "diagnostics)")
-            if not res.get("ok") and not diags:
+            if res.get("status") == "timeout":
+                print(f"leanboost-check: {rel}: timed out after {args.timeout:.0f}s", file=sys.stderr)
+            elif not res.get("ok") and not diags:
                 print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
             if res.get("hint"):
                 print(res["hint"], file=sys.stderr)
@@ -141,4 +158,5 @@ def cli_check(args: argparse.Namespace) -> int:
             print(f"leanboost-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) "
                   f"in {elapsed:.2f}s")
         failed |= not res.get("ok")
-    return 1 if failed else 0
+        unchecked |= "diagnostics" not in res and res.get("status") != "timeout"
+    return 3 if unchecked else 1 if failed else 0

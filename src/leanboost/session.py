@@ -1162,6 +1162,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="apply the edits Lean's diagnostics spell out, kept only if nothing new breaks "
                               "(default: LEANBOOST_CHECK_FIX=1)")
     p_check.add_argument("--no-fix", dest="fix", action="store_false")
+    p_check.add_argument("--no-start", action="store_true",
+                         help="use only a running session daemon; exit 3 if there is none")
 
     p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
     p_goals.add_argument("file")
