@@ -211,6 +211,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, the least recently used worker is closed first (also `leanboost-session serve --memory-percent`) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
 | `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
 | `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
 | `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
 | `LEANBOOST_ENGINE` | where workers run (default and only engine for now: `local`) |

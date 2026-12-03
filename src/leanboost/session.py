@@ -192,8 +192,11 @@ def _has_mathlib(root: Path | None) -> bool:
 
 
 def native_hint(root: Path | None, imports: tuple[str, ...], native: bool) -> str | None:
-    """The hint to build native Mathlib, for a worker that imports Mathlib and runs its tactics interpreted."""
-    if native or os.environ.get("LEANBOOST_NO_NATIVE") == "1" or not _has_mathlib(root):
+    """The hint to build native Mathlib, for a worker that imports Mathlib and runs its tactics interpreted.
+
+    `LEANBOOST_NATIVE_HINT=0` turns it off, for setups that provide native code their own way."""
+    off = os.environ.get("LEANBOOST_NO_NATIVE") == "1" or os.environ.get("LEANBOOST_NATIVE_HINT") == "0"
+    if native or off or not _has_mathlib(root):
         return None
     return NATIVE_HINT if any(m == "Mathlib" or m.startswith("Mathlib.") for m in imports) else None
 

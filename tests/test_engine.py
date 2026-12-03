@@ -170,6 +170,11 @@ class TestPoolOverAnEngine(unittest.TestCase):
         self.engine.dead = False
         self.assertNotIn("hint", self.pool.check(a))
 
+    def test_the_native_hint_can_be_turned_off(self) -> None:
+        (self.tmp / ".lake" / "packages" / "mathlib").mkdir(parents=True)
+        with patch.dict(os.environ, {"LEANBOOST_NATIVE_HINT": "0"}):
+            self.assertNotIn("hint", self.pool.check(self.file("A.lean", "import Mathlib.Tactic")))
+
 
 class TestNativeCommand(unittest.TestCase):
     """`leanboost-session native` runs `lake build Mathlib:shared` (a scripted `lake` here)."""
