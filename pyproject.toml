@@ -1,0 +1,10 @@
+[project]
+name = "leanboost"
+version = "0.0.0"
+description = "A fast Lean 4 verification loop for AI agents: warm file sessions, Lean's own fixes applied, and Mathlib names on hand."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
