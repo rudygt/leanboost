@@ -196,6 +196,9 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
   proofs in bulk on a server.
 - **Native tactics.** If the project has built Mathlib's shared library
   (`leanboost-session native`), workers load it, so tactics run compiled code.
+  - For a file that is a `module`, Lean runs only part of each import's native initialization,
+    but compiled tactic code can depend on the rest (a crash in Lean up to at least 4.38).
+    Workers run the rest themselves, about 10 ms for all of Mathlib.
 - **Index.** A small Lean program reads each module's `.olean` files and writes, for every
   theorem, a 128-bit hash of its normalized statement. The session worker computes the same
   hash for a statement you type.

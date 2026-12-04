@@ -17,8 +17,29 @@ open Lean Elab
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeep (env : @& Environment) : IO UInt64
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeepAll (envs : @& Array Environment) : IO UInt64
 @[extern "leanboost_stdin_ready"] opaque leanboostStdinReady : IO Bool
+/-- Lean's own entry point for a module initializer by symbol name: `false` when no native code has it. -/
+@[extern "lean_run_mod_init_core"] opaque leanboostRunModInit (sym : @& String) : IO Bool
 
 namespace LeanBoostSession
+
+/--
+Runs the `runtime_initialize_*` half of every import that has native code; returns how many ran.
+
+Into a module, Lean runs only the `meta_initialize_*` half of a non-`meta` import (outside the
+language server), but the compiler can put constants that native `meta` code reads, such as the
+boxed literals it hoists out of a `meta` def, in the runtime half. Without this, that code reads
+NULL and crashes. Lean runs both halves for files that are not modules and in the language server,
+and each initializer runs at most once.
+-/
+def runNativeRuntimeInits (env : Environment) : IO Nat := do
+  let mods := env.header.modules
+  let mut ran := 0
+  for i in [0:mods.size] do
+    let some mod := mods[i]? | continue
+    let sym := mkModuleInitializationFunctionName mod.module (env.getModulePackageByIdx? i) .runtime
+    if ← leanboostRunModInit sym then
+      ran := ran + 1
+  return ran
 
 /-! ## Exact 128-bit `NormStmtExpr` key (the lemma store's `.olean` scanner computes the same key) -/
 namespace NormStmt
@@ -1303,6 +1324,15 @@ unsafe def main (_ : List String) : IO Unit := do
   for m in hdrElabMsgs.toList do
     headerDiags := headerDiags.push (← messageToDiag m)
   let tImportDone ← IO.monoNanosNow
+  -- Native code comes only from `LD_PRELOAD` (see `local_engine.py`); files that are not modules got
+  -- both initializer halves already.
+  let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty
+  let (runtimeInits, runtimeInitError) ←
+    if native && hdrStx.isModule then
+      try pure (← runNativeRuntimeInits baseEnv, none)
+      catch e => pure (0, some e.toString)
+    else pure (0, none)
+  let tRuntimeInitDone ← IO.monoNanosNow
 
   -- Warm up core tactic discrimination & lookup trees on a throwaway state before sealing
   let warmSrc :=
@@ -1327,6 +1357,9 @@ unsafe def main (_ : List String) : IO Unit := do
     ("import_ms", toJson ((tImportDone - t0).toFloat / 1000000.0)),
     -- `goals` and `try` replies carry only their command's diagnostics; a failed import shows here.
     ("header_errors", toJson ((headerDiags.filter (·.severity == "error")).map (·.message))),
+    ("runtime_inits", toJson runtimeInits),
+    ("runtime_init_ms", toJson ((tRuntimeInitDone - tImportDone).toFloat / 1000000.0)),
+    ("runtime_init_error", toJson runtimeInitError),
     ("marked", toJson marked0),
     ("sealed", Json.bool sealed0)
   ]

@@ -355,6 +355,39 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual(r["built_imports"], ["Proj.B"])
         self.assertTrue((proj / ".lake/build/lib/lean/Proj/A.olean").is_file())
 
+    def test_native_meta_code_of_a_module_import_sees_its_runtime_constants(self) -> None:
+        """Lean sets some constants that native `meta` code reads (here, the boxed `' '` that the compiler
+        hoists out of `spaces`) only in the import's `runtime_initialize_*`, and skips that initializer for
+        a non-`meta` import into a module. A worker that loads the import's native code runs it, or the
+        `meta` code reads NULL and the worker crashes."""
+        sysroot = find_lean_sysroot()
+        name = sysroot.name.replace("---", ":").replace("--", "/")
+        proj = self.tmp / "nat"
+        proj.mkdir()
+        (proj / "lean-toolchain").write_text(name + "\n")
+        (proj / "lakefile.toml").write_text(
+            'name = "nat"\n[[lean_lib]]\nname = "Gen"\nprecompileModules = true\n[[lean_lib]]\nname = "Use"\n')
+        (proj / "Gen.lean").write_text(
+            "module\n\npublic meta import Lean\n\npublic section\n\n"
+            "meta def spaces (n : Nat) : String := String.ofList ((List.range n).map (fun _ => ' '))\n\n"
+            'syntax (name := spacesTerm) "spaces% " num : term\n\n'
+            "macro_rules\n  | `(spaces% $n) => pure (Lean.Syntax.mkStrLit (spaces n.getNat))\n")
+        use = proj / "Use.lean"
+        use.write_text('module\n\nimport Gen\n\nexample : spaces% 3 = "   " := rfl\n')
+        path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
+        subprocess.run(["lake", "build", "Gen", "Gen:shared"], cwd=proj, env={**os.environ, **path}, check=True,
+                       capture_output=True)
+        (lib,) = (proj / ".lake/build/lib").glob("lib*Gen*.so")
+        with patch.dict(os.environ, {**path, "LEANBOOST_NATIVE_PRELOAD": str(lib)}):
+            pool = FileSessionPool(root=proj, max_open=1)
+            try:
+                r = pool.check(use)
+            finally:
+                pool.close()
+        self.assertTrue(r.get("native_preloaded"), r)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["diagnostics"], [], r)
+
     def test_try_kernel_check_accepts_hypotheses_with_solved_universe_levels(self) -> None:
         f = self.tmp / "TryLevels.lean"
         # `h`'s type keeps the universe metavariable of `Sort _`, solved to 1 only after the binder is added.
