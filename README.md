@@ -198,7 +198,8 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
   (`leanboost-session native`), workers load it, so tactics run compiled code.
   - For a file that is a `module`, Lean runs only part of each import's native initialization,
     but compiled tactic code can depend on the rest (a crash in Lean up to at least 4.38).
-    Workers run the rest themselves, about 10 ms for all of Mathlib.
+    Workers import such files with the initialization the language server uses, which runs both
+    parts. The import itself (what the file can see) stays as in `lake build`.
 - **Index.** A small Lean program reads each module's `.olean` files and writes, for every
   theorem, a 128-bit hash of its normalized statement. The session worker computes the same
   hash for a statement you type.

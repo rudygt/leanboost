@@ -17,29 +17,36 @@ open Lean Elab
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeep (env : @& Environment) : IO UInt64
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeepAll (envs : @& Array Environment) : IO UInt64
 @[extern "leanboost_stdin_ready"] opaque leanboostStdinReady : IO Bool
-/-- Lean's own entry point for a module initializer by symbol name: `false` when no native code has it. -/
-@[extern "lean_run_mod_init_core"] opaque leanboostRunModInit (sym : @& String) : IO Bool
 
 namespace LeanBoostSession
 
 /--
-Runs the `runtime_initialize_*` half of every import that has native code; returns how many ran.
+`Elab.processHeaderCore` (the same from Lean 4.33 to 4.37), except that the imports' initializers
+see `initOpts`. The import level is the command line's, whatever `initOpts` says.
 
-Into a module, Lean runs only the `meta_initialize_*` half of a non-`meta` import (outside the
-language server), but the compiler can put constants that native `meta` code reads, such as the
-boxed literals it hoists out of a `meta` def, in the runtime half. Without this, that code reads
-NULL and crashes. Lean runs both halves for files that are not modules and in the language server,
-and each initializer runs at most once.
+A worker that loads native code passes `Elab.inServer` there for a `module` file, as the language
+server does. Into a module, Lean otherwise runs only the `meta_initialize_*` half of a non-`meta`
+import, but the compiler can put constants that native `meta` code reads, such as the boxed
+literals it hoists out of a `meta` def, in the runtime half: that code then reads NULL and crashes,
+during the import itself when a `meta` constant is computed from them. With `Elab.inServer`, each
+import's `runtime_initialize_*` runs before its `meta_initialize_*`.
 -/
-def runNativeRuntimeInits (env : Environment) : IO Nat := do
-  let mods := env.header.modules
-  let mut ran := 0
-  for i in [0:mods.size] do
-    let some mod := mods[i]? | continue
-    let sym := mkModuleInitializationFunctionName mod.module (env.getModulePackageByIdx? i) .runtime
-    if ← leanboostRunModInit sym then
-      ran := ran + 1
-  return ran
+def processHeader (startPos : String.Pos.Raw) (imports : Array Import) (isModule : Bool)
+    (opts initOpts : Options) (messages : MessageLog) (inputCtx : Parser.InputContext)
+    (mainModule : Name) (package? : Option PkgId) (arts : NameMap ImportArtifacts)
+    (headerStx : HeaderSyntax) : IO (Environment × MessageLog) := do
+  let level := if isModule then .exported else .private
+  let (env, messages) ← try
+    let env ← importModules (leakEnv := true) (loadExts := true) (level := level) imports initOpts 0 #[] arts
+    pure (env, messages)
+  catch e =>
+    let env ← mkEmptyEnvironment
+    let pos := inputCtx.fileMap.toPosition startPos
+    pure (env, messages.add { fileName := inputCtx.fileName, data := toString e, pos := pos })
+  let env := env.setMainModule mainModule |>.setModulePackage package?
+  let messages := checkDeprecatedImports env imports opts inputCtx startPos messages (some headerStx) none
+  let messages := checkModuleNamePortability mainModule inputCtx startPos messages
+  return (env, messages)
 
 /-! ## Exact 128-bit `NormStmtExpr` key (the lemma store's `.olean` scanner computes the same key) -/
 namespace NormStmt
@@ -1316,23 +1323,17 @@ unsafe def main (_ : List String) : IO Unit := do
   let baseSpec := makeHeaderSpec hdrStx
   let fullImports := (← IO.getEnv "LEANBOOST_FULL_IMPORTS") == some "1"
   let importArts ← if fullImports then pure ({} : NameMap ImportArtifacts) else buildImportArts hdrStx
-  let (baseEnv, hdrElabMsgs) ← Elab.processHeaderCore
-    hdrStx.startPos hdrStx.imports hdrStx.isModule (syncOpts rawOpts) hdrParseMsgs initCtx
-    0 #[] (leakEnv := true) mainModName pkgId? importArts (some hdrStx)
+  -- Native code comes only from `LD_PRELOAD` (see `local_engine.py`).
+  let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty
+  let hdrOpts := syncOpts rawOpts
+  let initOpts := if native && hdrStx.isModule then Elab.inServer.set hdrOpts true else hdrOpts
+  let (baseEnv, hdrElabMsgs) ← processHeader hdrStx.startPos hdrStx.imports hdrStx.isModule hdrOpts
+    initOpts hdrParseMsgs initCtx mainModName pkgId? importArts hdrStx
   let parentOpts := syncOpts (← Language.Lean.reparseOptions rawOpts)
   let mut headerDiags : Array DiagEntry := #[]
   for m in hdrElabMsgs.toList do
     headerDiags := headerDiags.push (← messageToDiag m)
   let tImportDone ← IO.monoNanosNow
-  -- Native code comes only from `LD_PRELOAD` (see `local_engine.py`); files that are not modules got
-  -- both initializer halves already.
-  let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty
-  let (runtimeInits, runtimeInitError) ←
-    if native && hdrStx.isModule then
-      try pure (← runNativeRuntimeInits baseEnv, none)
-      catch e => pure (0, some e.toString)
-    else pure (0, none)
-  let tRuntimeInitDone ← IO.monoNanosNow
 
   -- Warm up core tactic discrimination & lookup trees on a throwaway state before sealing
   let warmSrc :=
@@ -1357,9 +1358,6 @@ unsafe def main (_ : List String) : IO Unit := do
     ("import_ms", toJson ((tImportDone - t0).toFloat / 1000000.0)),
     -- `goals` and `try` replies carry only their command's diagnostics; a failed import shows here.
     ("header_errors", toJson ((headerDiags.filter (·.severity == "error")).map (·.message))),
-    ("runtime_inits", toJson runtimeInits),
-    ("runtime_init_ms", toJson ((tRuntimeInitDone - tImportDone).toFloat / 1000000.0)),
-    ("runtime_init_error", toJson runtimeInitError),
     ("marked", toJson marked0),
     ("sealed", Json.bool sealed0)
   ]

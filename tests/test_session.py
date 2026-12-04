@@ -358,8 +358,9 @@ class TestFileSession(unittest.TestCase):
     def test_native_meta_code_of_a_module_import_sees_its_runtime_constants(self) -> None:
         """Lean sets some constants that native `meta` code reads (here, the boxed `' '` that the compiler
         hoists out of `spaces`) only in the import's `runtime_initialize_*`, and skips that initializer for
-        a non-`meta` import into a module. A worker that loads the import's native code runs it, or the
-        `meta` code reads NULL and the worker crashes."""
+        a non-`meta` import into a module. A worker that loads the import's native code runs it before the
+        import's `meta_initialize_*`, or `meta` code reads NULL and the worker crashes: while importing
+        (`threeSpaces` is computed by the `meta` initializer) or later (the `spaces%` macro)."""
         sysroot = find_lean_sysroot()
         name = sysroot.name.replace("---", ":").replace("--", "/")
         proj = self.tmp / "nat"
@@ -370,6 +371,7 @@ class TestFileSession(unittest.TestCase):
         (proj / "Gen.lean").write_text(
             "module\n\npublic meta import Lean\n\npublic section\n\n"
             "meta def spaces (n : Nat) : String := String.ofList ((List.range n).map (fun _ => ' '))\n\n"
+            "meta def threeSpaces : String := spaces 3\n\n"
             'syntax (name := spacesTerm) "spaces% " num : term\n\n'
             "macro_rules\n  | `(spaces% $n) => pure (Lean.Syntax.mkStrLit (spaces n.getNat))\n")
         use = proj / "Use.lean"
