@@ -154,9 +154,12 @@ def cli_check(args: argparse.Namespace) -> int:
                 print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
             if res.get("hint"):
                 print(res["hint"], file=sys.stderr)
-            counts = {sev: sum(d["severity"] == sev for d in diags) for sev in ("error", "warning")}
-            print(f"leanboost-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) "
-                  f"in {elapsed:.2f}s")
+            if "diagnostics" in res:
+                counts = {sev: sum(d["severity"] == sev for d in diags) for sev in ("error", "warning")}
+                print(f"leanboost-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) "
+                      f"in {elapsed:.2f}s")
+            else:
+                print(f"leanboost-check: {rel}: not checked ({elapsed:.2f}s)")
         failed |= not res.get("ok")
         unchecked |= "diagnostics" not in res and res.get("status") != "timeout"
     return 3 if unchecked else 1 if failed else 0

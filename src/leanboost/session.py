@@ -974,6 +974,16 @@ def serve_daemon(
     return 0
 
 
+def _running(pid: int) -> bool:
+    """Whether `pid` is a live process. A zombie is not: where PID 1 does not reap orphans (a container
+    started without `--init`), the stopped daemon stays a zombie and `kill(pid, 0)` keeps succeeding."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+
+
 def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
     sock_path = session_dir / "session.sock"
     pid_file = session_dir / "daemon.pid"
@@ -988,9 +998,7 @@ def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
     if pid is not None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
+            if not _running(pid):
                 return True
             time.sleep(0.02)
         with contextlib.suppress(ProcessLookupError):

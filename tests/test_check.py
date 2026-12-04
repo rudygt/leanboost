@@ -113,11 +113,14 @@ class TestUncheckedExitStatus(unittest.TestCase):
         rc, out = self.run_check(ConnectionRefusedError("refused"))
         self.assertEqual(rc, 3, out)
         self.assertIn("session unavailable", out)
+        self.assertIn("A.lean: not checked", out)
+        self.assertNotIn("error(s)", out)
 
     def test_a_timeout_is_a_failed_check_not_an_unchecked_file(self) -> None:
         rc, out = self.run_check(lambda *a, **k: {"ok": False, "status": "timeout", "error": "slow"})
         self.assertEqual(rc, 1, out)
         self.assertIn("timed out after 300s", out)
+        self.assertNotIn("error(s)", out)
 
     def test_no_start_without_a_running_session_exits_3_and_starts_nothing(self) -> None:
         out = io.StringIO()

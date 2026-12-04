@@ -142,6 +142,10 @@ class TestWithLean(unittest.TestCase):
         self.assertIn("= lean4\tNat.add_comm", out)
         self.assertNotIn("Demo.fresh", out)
 
+        rc, out = self.lemmas("dups", "Demo.Unbuilt")
+        self.assertEqual(rc, 2)  # not "0 theorems restate one": nothing of it was looked at
+        self.assertIn("Demo.Unbuilt not in the index", out)
+
 
 if __name__ == "__main__":
     unittest.main()

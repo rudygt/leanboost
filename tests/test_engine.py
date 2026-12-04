@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -13,7 +15,7 @@ from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
-from leanboost.session import FileSessionPool
+from leanboost.session import FileSessionPool, stop_daemon
 from leanboost.session import main as session_main
 
 
@@ -231,3 +233,19 @@ class TestDefaultEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStopDaemon(unittest.TestCase):
+    def test_a_daemon_left_as_a_zombie_counts_as_stopped(self) -> None:
+        # In a container without an init process, nothing reaps the daemon once it exits.
+        zombie = subprocess.Popen(["true"])
+        try:
+            while Path(f"/proc/{zombie.pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z":
+                time.sleep(0.01)
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "daemon.pid").write_text(f"{zombie.pid}\n")
+                t0 = time.monotonic()
+                self.assertTrue(stop_daemon(Path(d), timeout=5.0))
+                self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            zombie.wait()

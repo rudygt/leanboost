@@ -241,6 +241,11 @@ def cmd_lookup(args: argparse.Namespace) -> int:
 
 def cmd_dups(args: argparse.Namespace) -> int:
     catalog = open_catalog(_checkout(args))
+    if missing := [m for m in args.modules if m not in catalog.modules()]:
+        error = (f"{', '.join(missing)} not in the index: build {'it' if len(missing) == 1 else 'them'} "
+                 f"(`lake build {' '.join(missing)}`), then run `leanboost-lemmas index`")
+        print(json.dumps({"error": error, "not_indexed": missing}) if args.json else f"leanboost-lemmas dups: {error}")
+        return 2
     found = duplicates(catalog, args.modules)
     if args.json:
         print(json.dumps(found))
