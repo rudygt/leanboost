@@ -512,6 +512,31 @@ class TestFileSession(unittest.TestCase):
         res = self.pool.check(f)
         self.assertEqual(res.get("reused_cmds"), 0, res)
 
+    def test_a_proof_edit_re_elaborates_later_commands_that_can_see_proofs(self) -> None:
+        """`#print axioms` reads a proof, so a proof edit above it must not keep its old result."""
+        f = self.tmp / "SeesProofs.lean"
+        base = (
+            "theorem r1 : True := True.intro\n\n"
+            "theorem r2 (n : Nat) : 0 + n = n := by simp\n\n"
+            "/-- info: 'r1' does not depend on any axioms -/\n"
+            "#guard_msgs in\n#print axioms r1\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        first = self.pool.check(f)
+        self.assertTrue(first["ok"], first)
+        # Same statement, but the proof now uses an axiom.
+        f.write_text(base.replace(":= True.intro", ":= Classical.choice ⟨True.intro⟩"), encoding="utf-8")
+        warm = self.pool.check(f)
+        fresh_pool = FileSessionPool(root=self.tmp, max_open=1, lean_options={})
+        try:
+            fresh = fresh_pool.check(f)
+        finally:
+            fresh_pool.close()
+        self.assertFalse(fresh["ok"], fresh)
+        self.assertEqual(warm.get("reused_cmds"), 0, warm)
+        key = lambda r: sorted((d["line"], d["severity"], d["message"]) for d in r["diagnostics"])  # noqa: E731
+        self.assertEqual(key(warm), key(fresh))
+
     def test_proof_edit_that_adds_or_drops_aux_lemmas_reuses_later_commands(self) -> None:
         f = self.tmp / "SpliceAux.lean"
         base = (

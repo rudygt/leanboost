@@ -384,6 +384,8 @@ structure CmdCheckpoint where
   isTerminal  : Bool
   /-- For a `theorem`/`lemma`/`example`: the command text before its body. -/
   proofHeader? : Option String
+  /-- The command cannot observe the proof of an earlier theorem (`blindToProofs`). -/
+  blindToProofs : Bool
 
 /-- The text a file had when its checkpoints were taken, and the checkpoints. -/
 structure FileCache where
@@ -496,6 +498,31 @@ partial def proofBody? (stx : Syntax) : Option Syntax :=
     let kw := decl[0]
     if kw.isAtom && ["theorem", "lemma", "example"].contains kw.getAtomVal then decl.getArgs.back? else none
 
+/-- Commands whose elaboration cannot observe the proof of an earlier theorem: declarations, the
+file's structure, and syntax extensions. -/
+def proofBlindKinds : Array SyntaxNodeKind := #[
+  ``Lean.Parser.Command.declaration, ``Lean.Parser.Command.«section», ``Lean.Parser.Command.«namespace»,
+  ``Lean.Parser.Command.«end», ``Lean.Parser.Command.«open», ``Lean.Parser.Command.«variable»,
+  ``Lean.Parser.Command.«universe», ``Lean.Parser.Command.«omit», ``Lean.Parser.Command.«include»,
+  ``Lean.Parser.Command.«export», ``Lean.Parser.Command.«set_option»,
+  ``Lean.Parser.Command.moduleDoc, ``Lean.Parser.Command.«mutual», ``Lean.Parser.Command.«attribute»,
+  ``Lean.Parser.Command.«notation», ``Lean.Parser.Command.«mixfix», ``Lean.Parser.Command.«syntax»,
+  ``Lean.Parser.Command.syntaxAbbrev, ``Lean.Parser.Command.syntaxCat, ``Lean.Parser.Command.«macro»,
+  ``Lean.Parser.Command.«macro_rules», ``Lean.Parser.Command.«elab», ``Lean.Parser.Command.«elab_rules»,
+  ``Lean.Parser.Command.grindPattern, ``Lean.Parser.Command.eoi]
+
+/-- Whether elaborating `stx` cannot observe the proof of an earlier theorem, so that an edit inside that
+proof leaves the command's result as it was. Commands not known to be blind are taken to see:
+`#print axioms`, `#guard_msgs`, `#eval`, `run_cmd`, a project's own commands. So is an `attribute` command
+that adds `to_additive` or `to_dual`, which translate an existing theorem's proof. -/
+partial def blindToProofs (stx : Syntax) : Bool :=
+  if stx.getKind == ``Lean.Parser.Command.in then
+    blindToProofs stx[0] && blindToProofs stx[2]
+  else if stx.getKind == ``Lean.Parser.Command.«attribute» then
+    (stx.find? fun s => s.isAtom && ["to_additive", "to_dual"].contains s.getAtomVal).isNone
+  else
+    proofBlindKinds.contains stx.getKind || (stx[1][0].isAtom && stx[1][0].getAtomVal == "lemma")
+
 /-- The text of a proof command before its body: modifiers, `include … in`, name and statement. -/
 def proofHeaderOf (text : String) (stx : Syntax) : Option String := do
   let body ← proofBody? stx
@@ -559,8 +586,9 @@ def matchPrefix (fullText : String) (hdrEndByte : Nat) (cps : Array CmdCheckpoin
 
 /-- After re-elaborating command `k` (`fresh`), the old checkpoints after it still hold when the edit
 stayed inside the body of one `theorem`/`lemma`/`example`: the rest of the file is byte-identical, the
-command's header is unchanged, and it declares the same constants with the same statements. They are
-returned shifted to the new positions. -/
+command's header is unchanged, it declares the same constants with the same statements, and no later
+command can observe a proof (`blindToProofs`; `#print axioms` can). They are returned shifted to the new
+positions. -/
 def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before : Environment)
     (fresh : CmdCheckpoint) : Option (Array CmdCheckpoint) := do
   let oldCp ← old.cps[k]?
@@ -575,6 +603,7 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
   let newHdr ← fresh.proofHeader?
   guard (oldHdr == newHdr)
   guard (sameInterface (addedConstants before fresh.stateAfter.env) (addedConstants before oldCp.stateAfter.env))
+  guard ((old.cps.extract (k + 1) old.cps.size).all (·.blindToProofs))
   let dLine : Int := countNewlines fresh.cmdSlice - countNewlines oldCp.cmdSlice
   return (old.cps.extract (k + 1) old.cps.size).map (·.shift dByte dLine)
 
@@ -606,7 +635,8 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     stateAfter := cleanStateForCache step.stateAfter
     diags := step.diags
     isTerminal := step.isTerm
-    proofHeader? := proofHeaderOf fullText step.stx }
+    proofHeader? := proofHeaderOf fullText step.stx
+    blindToProofs := blindToProofs step.stx }
   return (cp, step.trees)
 
 def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (relPath : String) (prevId : Nat)
