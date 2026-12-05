@@ -81,6 +81,24 @@ class TestCheckCommand(unittest.TestCase):
         self.assertIn("simp only [Nat.add_zero]\n", text)
         self.assertIn("n + 0 = n := newName n", text)
 
+    def test_a_save_during_the_fix_recheck_is_not_rolled_back(self) -> None:
+        from leanboost import check as check_mod
+
+        saved = SOURCE + "\ntheorem extra : False := trivial\n"  # also a new error, so the edits are not kept
+        real, calls = check_mod._check, []
+
+        def save_then_check(sock: Path, file: Path, timeout: float) -> dict[str, Any]:
+            calls.append(file)
+            if len(calls) == 2:  # an editor saves while Lean's edits are re-checked
+                file.write_text(saved, encoding="utf-8")
+            return real(sock, file, timeout)
+
+        with patch.object(check_mod, "_check", save_then_check):
+            rc, out = self.check("--fix")
+        self.assertEqual(len(calls), 2, out)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), saved)
+        self.assertIn("changed on disk while Lean's suggested edits were re-checked", out)
+
     def test_without_fix_the_file_is_left_alone_and_names_are_still_suggested(self) -> None:
         rc, out = self.check()
         self.assertEqual(rc, 1, out)

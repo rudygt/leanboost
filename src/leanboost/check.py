@@ -55,11 +55,15 @@ def autofixed(sock: Path, file: Path, res: dict[str, Any], timeout: float) -> tu
     edits = autofix.plan(text, res["diagnostics"])
     if not edits:
         return res, [], False
-    file.write_bytes(autofix.apply(text, edits).encode("utf-8"))
+    candidate = autofix.apply(text, edits).encode("utf-8")
+    file.write_bytes(candidate)
     again = _check(sock, file, timeout)
     fixed = autofix.fixed_messages(res["diagnostics"], text, edits)
     if "diagnostics" in again and autofix.no_new_diagnostics(res["diagnostics"], fixed, again["diagnostics"]):
         return again, [e.what for e in edits], True
+    # Put the file back only if it still holds the edits: anything else is a save made meanwhile.
+    if file.read_bytes() != candidate:
+        return dict(res, changed_during_fix=True), [e.what for e in edits], False
     file.write_bytes(raw)
     return res, [e.what for e in edits], False
 
@@ -145,6 +149,9 @@ def cli_check(args: argparse.Namespace) -> int:
                 for what in fixes:
                     print(f"leanboost-check: {rel}: fixed: {what}")
                 print(f"leanboost-check: {rel} was edited on disk by these fixes; re-read it before editing those lines")
+            elif fixes and res.get("changed_during_fix"):
+                print(f"leanboost-check: {rel} changed on disk while Lean's suggested edits were re-checked; it was "
+                      "left as saved, and the diagnostics above are from before the edits: check it again")
             elif fixes:
                 print(f"leanboost-check: {rel}: Lean's suggested edits were not kept (the re-check changed other "
                       "diagnostics)")
