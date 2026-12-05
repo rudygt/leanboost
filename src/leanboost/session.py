@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -897,7 +898,8 @@ def serve_daemon(
     srv.listen(64)
     os.replace(staging, sock_path)
     inode = sock_path.stat().st_ino
-    (session_dir / "daemon.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+    pid_file = session_dir / "daemon.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
 
     stop_event = threading.Event()
     last_activity = [time.monotonic()]
@@ -982,42 +984,64 @@ def serve_daemon(
         with contextlib.suppress(OSError):
             if sock_path.exists() and sock_path.stat().st_ino == inode:
                 sock_path.unlink()
+        with contextlib.suppress(OSError, ValueError):
+            if int(pid_file.read_text(encoding="utf-8")) == os.getpid():
+                pid_file.unlink()  # a later process may get this PID; `stop_daemon` must not find it here
         pool.close()
         print(json.dumps({"state": "stopped", "pid": os.getpid()}), flush=True)
     return 0
 
 
-def _running(pid: int) -> bool:
-    """Whether `pid` is a live process. A zombie is not: where PID 1 does not reap orphans (a container
-    started without `--init`), the stopped daemon stays a zombie and `kill(pid, 0)` keeps succeeding."""
+def _serves(pid: int, session_dir: Path) -> bool:
+    """Whether `pid` is a live `leanboost.session serve` for `session_dir`. A process that got the PID of a
+    daemon gone since is not, and neither is a zombie, whose command line is empty: where PID 1 does not
+    reap orphans (a container started without `--init`), a stopped daemon stays one."""
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
     except OSError:
         return False
-    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+    if "leanboost.session" not in args or "serve" not in args or "--session-dir" not in args:
+        return False
+    named = args[args.index("--session-dir") + 1 :][:1]
+    return bool(named) and Path(named[0]).resolve() == session_dir.resolve()
+
+
+def _exited(pidfd: int, seconds: float) -> bool:
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)  # readable once the process has exited
+    return bool(poller.poll(max(0, int(seconds * 1000))))
 
 
 def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
+    """Ask the session's daemon to quit, and signal it if it has not exited within `timeout`.
+
+    Signals go only to the process `daemon.pid` names, and only if it is this session's daemon when the
+    stop starts. They go through a pidfd, which stays bound to that process, so a process that gets its
+    PID afterwards is never hit."""
     sock_path = session_dir / "session.sock"
     pid_file = session_dir / "daemon.pid"
-    pid: int | None = None
-    if pid_file.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            pid = int(pid_file.read_text(encoding="utf-8").strip())
+    pidfd: int | None = None
+    with contextlib.suppress(OSError, ValueError):
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        pidfd = os.pidfd_open(pid)
+        if not _serves(pid, session_dir):
+            os.close(pidfd)
+            pidfd = None
+            pid_file.unlink(missing_ok=True)  # left by a daemon that did not shut down in order
 
     with contextlib.suppress(OSError, ValueError, ConnectionError):
         _rpc(sock_path, {"op": "quit"}, timeout=5.0)
 
-    if pid is not None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not _running(pid):
-                return True
-            time.sleep(0.02)
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
-            time.sleep(0.2)
-            os.kill(pid, signal.SIGKILL)
+    if pidfd is not None:
+        try:
+            if not _exited(pidfd, timeout):
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    with contextlib.suppress(ProcessLookupError):
+                        signal.pidfd_send_signal(pidfd, sig)
+                    if _exited(pidfd, 0.2):
+                        break
+        finally:
+            os.close(pidfd)
     return True
 
 

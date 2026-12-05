@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,7 +17,7 @@ from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
-from leanboost.session import FileSessionPool, stop_daemon
+from leanboost.session import FileSessionPool, ensure_daemon, stop_daemon
 from leanboost.session import main as session_main
 
 
@@ -249,3 +251,45 @@ class TestStopDaemon(unittest.TestCase):
                 self.assertLess(time.monotonic() - t0, 1.0)
         finally:
             zombie.wait()
+
+    def test_a_stale_pid_file_never_signals_the_process_that_got_the_pid(self) -> None:
+        # The daemon is gone and an unrelated process now has its PID.
+        other = subprocess.Popen(["sleep", "30"])
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "daemon.pid").write_text(f"{other.pid}\n")
+                t0 = time.monotonic()
+                self.assertTrue(stop_daemon(Path(d), timeout=5.0))
+                self.assertLess(time.monotonic() - t0, 1.0)
+                self.assertIsNone(other.poll(), "stop_daemon signaled a process that is not the daemon")
+                self.assertFalse((Path(d) / "daemon.pid").exists())
+        finally:
+            other.kill()
+            other.wait()
+
+    def test_a_daemon_that_does_not_quit_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(60)"
+            hung = subprocess.Popen([sys.executable, "-c", code, "leanboost.session", "serve", "--session-dir", d],
+                                    stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(hung.stdout.readline().strip(), "ready")
+                (Path(d) / "daemon.pid").write_text(f"{hung.pid}\n")
+                self.assertTrue(stop_daemon(Path(d), timeout=0.3))
+                self.assertEqual(hung.wait(timeout=5), -signal.SIGKILL)
+            finally:
+                hung.kill()
+                hung.wait()
+                hung.stdout.close()
+
+    def test_a_daemon_that_stops_in_order_removes_its_pid_file(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            sessions = Path(d) / "s"
+            ensure_daemon(sessions, None)
+            pid = int((sessions / "daemon.pid").read_text())
+            self.assertTrue(stop_daemon(sessions, timeout=10.0))
+            deadline = time.monotonic() + 10
+            while (sessions / "daemon.pid").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse((sessions / "daemon.pid").exists())
+            self.assertFalse(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes())
