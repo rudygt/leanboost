@@ -1,5 +1,3 @@
 #!/bin/sh
-# Check exactly what is being committed: the staged files.
-files=$(git diff --cached --name-only --diff-filter=ACMR)
-[ -z "$files" ] && exit 0
-exec python3 scripts/check-public.py $files
+# Check exactly what is being committed: the staged contents, not the working tree.
+exec python3 scripts/check-public.py --staged

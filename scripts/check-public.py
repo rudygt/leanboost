@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Refuse to publish anything private: the gate every commit to this repo passes.
 
-Scans every file git tracks (or the paths given) for what must never reach a public repo:
+Scans every file git tracks (or the paths given, or with `--staged` what is staged for the next commit,
+as the pre-commit hook does) for what must never reach a public repo:
 home-directory paths, AWS account ids and ARNs, cloud and forge credentials, private keys, and
 email addresses other than GitHub no-reply ones. Exit 1 lists each hit as `path:line: kind`.
 
@@ -10,6 +11,7 @@ A line that must keep a match on purpose (a test fixture, say) ends with `public
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -36,8 +38,16 @@ def tracked(root: Path) -> list[Path]:
     return [root / name for name in out.stdout.decode().split("\0") if name]
 
 
-def hits(path: Path) -> list[tuple[int, str]]:
-    raw = path.read_bytes()
+def staged(root: Path) -> list[tuple[str, bytes]]:
+    """The staged version of each file the next commit adds or changes (not the working tree's)."""
+    git = ["git", "-C", str(root)]
+    names = subprocess.run([*git, "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"],
+                           capture_output=True, check=True).stdout
+    return [(name, subprocess.run([*git, "cat-file", "blob", f":{name}"], capture_output=True, check=True).stdout)
+            for name in (os.fsdecode(n) for n in names.split(b"\0")) if name]
+
+
+def hits(raw: bytes) -> list[tuple[int, str]]:
     if b"\0" in raw[:BINARY_SNIFF]:
         return [(0, "binary file (publish text sources only, or review it by hand and waive it here)")]
     found = []
@@ -55,18 +65,22 @@ def hits(path: Path) -> list[tuple[int, str]]:
 def main(argv: list[str]) -> int:
     root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
                                check=True).stdout.strip())
-    paths = [Path(p).resolve() for p in argv] or tracked(root)
+    if argv == ["--staged"]:
+        files = staged(root)
+    else:
+        paths = [Path(p).resolve() for p in argv] or tracked(root)
+        files = [(str(p.relative_to(root)), p.read_bytes()) for p in paths if p.is_file()]
     bad = 0
-    for path in paths:
-        if path.resolve() == Path(__file__).resolve() or not path.is_file():
+    for name, raw in files:
+        if (root / name).resolve() == Path(__file__).resolve():
             continue  # this file spells the patterns out
-        for number, kind in hits(path):
-            print(f"{path.relative_to(root)}:{number}: {kind}")
+        for number, kind in hits(raw):
+            print(f"{name}:{number}: {kind}")
             bad += 1
     if bad:
         print(f"check-public: {bad} finding(s); fix them or mark a deliberate line with `{WAIVER} <reason>`")
         return 1
-    print(f"check-public: {len(paths)} file(s) clean")
+    print(f"check-public: {len(files)} file(s) clean")
     return 0
 
 
