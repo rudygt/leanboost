@@ -304,10 +304,11 @@ class TestFileSession(unittest.TestCase):
             self.assertIn("oops", r["error"])
         self.assertEqual([d["message"] for d in broken_check["diagnostics"]], [broken_check["error"]])
 
-    def test_checkout_trusts_cached_oleans_until_a_source_is_edited(self) -> None:
-        """The build cache restores `.olean`s with their own old times, older than the sources Git wrote at
-        checkout; they are not taken for stale. A source edited after the checkout is, and once Lake has
-        confirmed a module, its old-looking `.olean` is not rebuilt again."""
+    def test_after_a_checkout_lake_confirms_old_oleans_once(self) -> None:
+        """An `.olean` written before the checkout last moved may have been built from other sources, so
+        Lake confirms it before the first check that imports it. The build cache restores `.olean`s with
+        their own old times: once Lake has confirmed a module, its old-looking `.olean` is trusted until a
+        source is edited."""
         proj, path = self._abc_project()
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
         for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"], ["commit", "-qm", "two", "--allow-empty"]):
@@ -320,6 +321,7 @@ class TestFileSession(unittest.TestCase):
             pool = FileSessionPool(root=proj, max_open=2)
             try:
                 checked_out = pool.check(c)
+                confirmed = pool.check(c)
                 a = proj / "Proj/A.lean"
                 a.write_text("def Proj.base : Nat := 2\n")
                 later = time.time() + 5  # past the reflog's whole second
@@ -330,11 +332,36 @@ class TestFileSession(unittest.TestCase):
             finally:
                 pool.close()
         self.assertTrue(checked_out["ok"], checked_out)
-        self.assertNotIn("built_imports", checked_out)
+        self.assertEqual(checked_out["built_imports"], ["Proj.A", "Proj.B"])
+        self.assertTrue(confirmed["ok"], confirmed)
+        self.assertNotIn("built_imports", confirmed)
         self.assertTrue(edited["ok"], edited)
         self.assertEqual(edited["built_imports"], ["Proj.A", "Proj.B"])
         self.assertTrue(again["ok"], again)
         self.assertNotIn("built_imports", again)
+
+    def test_check_rebuilds_imports_a_checkout_changed_under_their_olean(self) -> None:
+        """Git writes the files of the commit it checks out, so a module the checkout changed looks
+        unedited, yet its `.olean` is the previous commit's. (A new Mathlib pin does the same to every
+        module of the package, with no source of it changed.) The check rebuilds such imports instead of
+        answering with the old declarations."""
+        proj, path = self._abc_project()  # built with `Proj.base = 1`
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "one"]):
+            subprocess.run([*git, *args], cwd=proj, check=True, capture_output=True)
+        (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 2\n")
+        (proj / "Proj/C.lean").write_text("import Proj.B\ntheorem t : Proj.top = 3 := rfl\n")
+        for args in (["commit", "-qam", "two"], ["checkout", "-q", "--detach", "HEAD~1"], ["checkout", "-q", "--detach", "HEAD@{1}"]):
+            subprocess.run([*git, *args], cwd=proj, check=True, capture_output=True)
+        self.assertIn("base : Nat := 2", (proj / "Proj/A.lean").read_text())
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            try:
+                r = pool.check(proj / "Proj/C.lean")
+            finally:
+                pool.close()
+        self.assertTrue(r["ok"], r)  # against the old `.olean`s: `Proj.top = 3` does not hold by `rfl`
+        self.assertEqual(r["built_imports"], ["Proj.A", "Proj.B"])
 
     def test_check_builds_imports_when_the_package_has_no_build_outputs(self) -> None:
         """With no outputs under the package's prefix at all, Lean says "unknown module prefix" instead of
@@ -659,8 +686,8 @@ class TestStaleImports(unittest.TestCase):
             stale2, _ = pool._stale_imports(tmp / "Top.lean")
 
         # Both sides of the diamond (Left and Right) must be detected stale.
-        self.assertEqual(stale1, ["Left", "Right"])
-        self.assertEqual(stale2, ["Left", "Right"])
+        self.assertEqual(list(stale1), ["Left", "Right"])
+        self.assertEqual(list(stale2), ["Left", "Right"])
         # Reflog was read only once across both calls because `.git/logs/HEAD` did not change.
         self.assertEqual(git_calls, 1)
 

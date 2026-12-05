@@ -99,8 +99,10 @@ leanboost-session stop
 - `--json` gives machine-readable output.
 - The first command starts a background daemon for the project. It keeps up to two warm
   workers, one for each set of imports, and stops after 15 idle minutes.
-- If the file imports a module of your project that is missing or older than its source, the
-  check runs `lake build` for that module first.
+- If the file imports a module of your project that is missing, older than its source, or
+  built before you last switched commits (checkout, pull, rebase), the check runs `lake build`
+  for it first. Lake rebuilds only what is out of date, so after a switch the first check of
+  each file can take longer.
 - The project's Lean options (`leanOptions`: `autoImplicit`, linters, ...) apply per library,
   as in the editor. Arguments a project passes to command-line builds only (`moreLeanArgs`,
   such as `-Dwarn.sorry=false`) do not, so `check` still reports every `sorry`. A

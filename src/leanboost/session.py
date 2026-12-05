@@ -68,6 +68,12 @@ _IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
 _MISSING_OLEAN_RE = re.compile(r"object file '([^']+)' of module (\S+) does not exist")
 _UNKNOWN_PREFIX_RE = re.compile(r"unknown module prefix '([^']+)'")
+# Reflog subjects of HEAD moves that write no files.
+_RECORDS_ONLY = ("commit:", "commit (amend):", "commit (initial):")
+# Why an imported module of the package is built before a check, as `_stale_imports` reports it.
+_UNBUILT = "has no build outputs in this checkout"
+_EDITED = "changed since its `.olean` was built"
+_MOVED = "was built before the checkout last moved"
 
 
 def _flatten_options(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
@@ -428,9 +434,11 @@ class FileSessionPool:
     def _checked_out_ns(self) -> int:
         """When the checkout last moved to another commit, from Git's reflog; 0 when there is no reflog.
 
-        Git writes the files it checks out, so their sources are newer than `.olean`s the build cache
-        restores with their own, older times; only a source written after this counts as edited.
-        Cached by `.git/logs/HEAD`'s `(mtime_ns, size)` so repeated `goals`/`try` calls avoid spawning `git`."""
+        Any move counts (checkout, reset, merge, pull, rebase, cherry-pick, clone) except a plain commit
+        or amend, which only records what is already on disk. Git writes the files it checks out, so
+        their sources are newer than `.olean`s the build cache restores with their own, older times; only
+        a source written after this counts as edited. Cached by `.git/logs/HEAD`'s `(mtime_ns, size)` so
+        repeated `goals`/`try` calls avoid spawning `git`."""
         reflog = self._reflog_head_path()
         stamp: tuple[int, int] | None = None
         if reflog is not None:
@@ -452,27 +460,30 @@ class FileSessionPool:
         entries = [line.split(" ", 2) for line in out.splitlines() if line.count(" ") >= 2]
         for i, (commit, selector, subject) in enumerate(entries):
             moved = i + 1 == len(entries) or entries[i + 1][0] != commit
-            if moved and subject.startswith(("checkout:", "reset:")) and (m := re.search(r"\{(\d+)\}", selector)):
+            if moved and not subject.startswith(_RECORDS_ONLY) and (m := re.search(r"\{(\d+)\}", selector)):
                 ns = (int(m.group(1)) + 1) * 1_000_000_000  # the reflog keeps whole seconds
                 break
         if reflog is not None:
             self._reflog_cache = (stamp, ns)
         return ns
 
-    def _stale_imports(self, p: Path) -> tuple[list[str], dict[str, tuple[Any, ...]]]:
-        """This package's modules that `p` imports, directly or not, whose `.olean` predates an edit.
+    def _stale_imports(self, p: Path) -> tuple[dict[str, str], dict[str, tuple[Any, ...]]]:
+        """This package's modules that `p` imports, directly or not, whose `.olean` Lake must rebuild or confirm.
 
         Lean loads an import's `.olean` without comparing it with the source, so after an edit to an
         imported module every check of an importer would run against the old declarations. A module is
-        affected when its source was edited since the checkout last moved, or when one of its imports is
-        affected; an affected module is stale when its `.olean` is missing (Lake deletes a module's outputs
-        when its build fails) or older than its edited source or than an affected import's `.olean`. Lake
-        restores cached outputs with old times, so a module Lake has confirmed up to date is not stale
-        again until one of those files changes. Unaffected modules without an `.olean` are left to the
-        restore that follows Lean's own error. Returns the stale modules and the fingerprint of every
-        affected module."""
+        affected when its source was edited since the checkout last moved, when its `.olean` was written
+        before that move, or when one of its imports is affected. An `.olean` from before the move was
+        built against other sources or another version of a dependency: a new Mathlib pin leaves the
+        package's `.olean`s stale while none of its sources is edited. An affected module is stale when
+        its `.olean` is missing (Lake deletes a module's outputs when its build fails), predates the move,
+        or is older than its edited source or than an affected import's `.olean`. Lake restores cached
+        outputs with old times, so a module Lake has confirmed up to date is not stale again until one of
+        those files changes or the checkout moves. Unaffected modules without an `.olean` are left to the
+        restore that follows Lean's own error. Returns why each stale module is stale and the fingerprint
+        of every affected module."""
         if self.root is None:
-            return [], {}
+            return {}, {}
         since = self._checked_out_ns()
         lib = self.root / ".lake" / "build" / "lib" / "lean"
 
@@ -488,7 +499,7 @@ class FileSessionPool:
 
         affected: dict[str, bool] = {}
         visiting: set[str] = set()
-        stale: list[str] = []
+        stale: dict[str, str] = {}
         fingerprints: dict[str, tuple[Any, ...]] = {}
 
         def visit(module: str) -> bool:
@@ -509,19 +520,25 @@ class FileSessionPool:
             src = stamp(source)
             out = stamp(olean(module))
             edited = src is not None and src[0] > since
-            is_affected = edited or bool(dirty)
+            moved = out is not None and out[0] < since
+            is_affected = edited or moved or bool(dirty)
             affected[module] = is_affected
             if is_affected and src is not None:
                 inputs = [src[0] if edited else 0] + [(stamp(olean(m)) or (0, 0))[0] for m in dirty]
-                fingerprints[module] = (src, out, tuple(stamp(olean(m)) for m in dirty))
-                if out is None or (max(inputs) > out[0] and self._confirmed.get(module) != fingerprints[module]):
-                    stale.append(module)
+                fingerprints[module] = (since, src, out, tuple(stamp(olean(m)) for m in dirty))
+                if out is None:
+                    stale[module] = _UNBUILT
+                elif self._confirmed.get(module) != fingerprints[module]:
+                    if max(inputs) > out[0]:
+                        stale[module] = _EDITED
+                    elif moved:
+                        stale[module] = _MOVED
             return is_affected
 
         for m in self._imports_of(p):
             if self._own_source(m) is not None:
                 visit(m)
-        return sorted(stale), fingerprints
+        return dict(sorted(stale.items())), fingerprints
 
     def _lake_build(self, modules: list[str], timeout: float) -> tuple[bool, str]:
         lake = shutil.which("lake") or str(find_lean_sysroot() / "bin" / "lake")
@@ -546,16 +563,17 @@ class FileSessionPool:
     def _restoring_imports(self, p: Path, run: Any, timeout: float, *, diagnostics: bool = False) -> dict[str, Any]:
         """Run `run(force_restart)` against up-to-date imports, or say plainly that they could not be built.
 
-        Imports of this package whose `.olean` predates an edit are rebuilt before the run. Imports that
-        lack their `.olean` show up as Lean's error at the header: they are built (Lake restores them from
-        its cache) and the run is repeated. Either build takes every import of `p` whose source is in this
+        Imports of this package whose `.olean` predates an edit or the checkout's last move are built
+        before the run: Lake rebuilds what is out of date and confirms the rest. Imports that lack their
+        `.olean` show up as Lean's error at the header: they are built (Lake restores them from its cache)
+        and the run is repeated. Either build takes every import of `p` whose source is in this
         checkout, since Lean names only the first `.olean` it cannot load, and Lake restores or rebuilds the
         outputs of those imports and of their own imports in one pass."""
         own = [m for m in self._imports_of(p) if self._own_source(m) is not None]
         built: list[str] = []
         took = 0.0
 
-        def build(modules: list[str], outdated: list[str], unbuilt: list[str], res: dict[str, Any]) -> dict | None:
+        def build(modules: list[str], why: dict[str, str], res: dict[str, Any]) -> dict | None:
             nonlocal took
             started = time.monotonic()
             ok, output = self._lake_build(modules, timeout)
@@ -563,11 +581,8 @@ class FileSessionPool:
             built.extend(modules)
             if ok:
                 return None
-            reasons = []
-            if outdated:
-                reasons.append(f"imported module {', '.join(outdated)} changed since its `.olean` was built")
-            if unbuilt:
-                reasons.append(f"imported module {', '.join(unbuilt)} has no build outputs in this checkout")
+            reasons = [f"imported module {', '.join(m for m in sorted(why) if why[m] == reason)} {reason}"
+                       for reason in (_EDITED, _MOVED, _UNBUILT) if reason in why.values()]
             tail = "\n".join(output.strip().splitlines()[-15:])
             message = f"{'; '.join(reasons)}, and `lake build {' '.join(modules)}` failed:\n{tail}"
             failed = dict(res, ok=False, error=message)
@@ -580,10 +595,8 @@ class FileSessionPool:
         stale, before = self._stale_imports(p)
         force_restart = False
         if stale:
-            unbuilt = [m for m in stale if before[m][1] is None]
-            outdated = [m for m in stale if before[m][1] is not None]
             rel = {"rel_path": extract_header_info(p, self.root)["rel_path"]}
-            if failed := build(sorted({*stale, *own}), outdated, unbuilt, rel):
+            if failed := build(sorted({*stale, *own}), stale, rel):
                 return failed
             _, after = self._stale_imports(p)
             self._confirmed.update(after)
@@ -591,7 +604,7 @@ class FileSessionPool:
             force_restart = after != before
         res = run(force_restart)
         if missing := self._unbuilt_imports(res, own):
-            if failed := build(sorted({*missing, *own}), [], missing, res):
+            if failed := build(sorted({*missing, *own}), dict.fromkeys(missing, _UNBUILT), res):
                 return failed
             res = run(True)
         if built:
