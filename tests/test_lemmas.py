@@ -146,6 +146,20 @@ class TestWithLean(unittest.TestCase):
         self.assertEqual(rc, 2)  # not "0 theorems restate one": nothing of it was looked at
         self.assertIn("Demo.Unbuilt not in the index", out)
 
+    def test_the_scanner_keeps_one_module_in_memory_at_a_time(self) -> None:
+        # Each module's `.olean` files are unmapped once its rows are written. Kept mapped, Lean's own ~2,600
+        # modules took 1.1 GB, and a Mathlib + TauCeti checkout 9.7 GB; now about 0.15 GB either way.
+        sysroot = find_lean_sysroot()
+        lemmas.scan_binary(sysroot)  # built here, so the measurement below sees only the scan
+        code = ("import resource, sys; from pathlib import Path; from leanboost.lemmas import _built, scan; "
+                "s = Path(sys.argv[1]); rows = scan(s, _built('lean4', s / 'lib' / 'lean')); "
+                "print(len(rows), resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)")
+        src = str(Path(lemmas.__file__).resolve().parents[1])
+        out = subprocess.run([sys.executable, "-c", code, str(sysroot)], env=dict(os.environ, PYTHONPATH=src),
+                             capture_output=True, text=True, check=True).stdout.split()
+        self.assertGreater(int(out[0]), 50000)
+        self.assertLess(int(out[1]), 400, "scanner peak RSS in MiB")
+
 
 if __name__ == "__main__":
     unittest.main()

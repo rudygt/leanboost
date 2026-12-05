@@ -8,13 +8,106 @@ open Lean
 
 namespace LeanBoostScan
 
-/-- Force a fresh heap String copy so no reference into a `CompactedRegion` outlives `region.free`. -/
-@[inline] def copyStr (s : String) : String :=
-  String.ofList s.toList
+/-- Writes a row for every theorem of one module (from its `.olean` parts) and a stats row; returns how
+many theorems, or `none` when the module has no data. Rows are fresh strings, so once this returns
+nothing refers into the module's compacted regions. -/
+unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData × CompactedRegion))
+    (thmsHandle statsHandle : IO.FS.Handle) : IO (Option Nat) := do
+  let some (mpub, _) := partsArr[0]?
+    | return none
+  let mpriv? := partsArr[2]?.map (·.1)
+  let mut thmCount : Nat := 0
 
-unsafe def freeParts (parts : Array (ModuleData × CompactedRegion)) : IO Unit := do
-  for (_, r) in parts do
-    r.free
+  let mut pubMap : Std.HashMap Name ConstantInfo := {}
+  for c in mpub.constants do
+    pubMap := pubMap.insert c.name c
+  let mut privMap : Std.HashMap Name ConstantInfo := {}
+  if let some mpriv := mpriv? then
+    for c in mpriv.constants do
+      privMap := privMap.insert c.name c
+
+  let mut hState : NormScan.HashState := {}
+  let mut nThmUserExp : Nat := 0
+  let mut nThmPrivExp : Nat := 0
+  let mut nThmAuxExp : Nat := 0
+  let mut nThmUserOnlyPriv : Nat := 0
+  let mut nThmPrivOnlyPriv : Nat := 0
+  let mut nThmAuxOnlyPriv : Nat := 0
+  let mut nDefExp : Nat := 0
+  let mut nDefHidden : Nat := 0
+  let mut nInd : Nat := 0
+  let mut nCtor : Nat := 0
+  let mut nRec : Nat := 0
+  let mut nAxiomTrue : Nat := 0
+  let mut nOpaque : Nat := 0
+  let mut nQuot : Nat := 0
+
+  let processThm := fun (exported : Bool) (cName : Name) (lvls : List Name) (ty : Expr) (hs : NormScan.HashState) => Id.run do
+    let kind := NormScan.classifyDecl cName
+    let (rawH, hs1) := (NormScan.hashDeclType lvls ty).run hs
+    let (alphaE, _) := (NormScan.alphaExprGo ty).run {}
+    let (alphaH, hs2) := (NormScan.hashDeclType lvls alphaE).run hs1
+    let (lvlMap, canonLvls) := NormScan.mkLevelMap lvls
+    let (normE, (_, flags)) := (NormScan.normExprGo lvlMap ty).run ({}, {})
+    let (normH, hs3) := (NormScan.hashDeclType canonLvls normE).run hs2
+    let lvlsStr := if lvls.isEmpty then "-"
+      else ",".intercalate (lvls.map Name.toString)
+    let expFlag := if exported then "1" else "0"
+    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{rawH}\t{alphaH}\t{normH}\t{lvls.length}\t{lvlsStr}\t{flags.toTag}\n"
+    (kind, row, hs3)
+
+  -- 1. Exported constants from pub.olean
+  for cinfo in mpub.constants do
+    match cinfo with
+    | .thmInfo tv =>
+      let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
+      hState := hsNext
+      thmCount := thmCount + 1
+      match kind with
+      | "user" => nThmUserExp := nThmUserExp + 1
+      | "priv" => nThmPrivExp := nThmPrivExp + 1
+      | _ => nThmAuxExp := nThmAuxExp + 1
+      thmsHandle.putStr row
+    | .axiomInfo _ =>
+      match privMap[cinfo.name]? with
+      | some (.thmInfo tv) =>
+        let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
+        hState := hsNext
+        thmCount := thmCount + 1
+        match kind with
+        | "user" => nThmUserExp := nThmUserExp + 1
+        | "priv" => nThmPrivExp := nThmPrivExp + 1
+        | _ => nThmAuxExp := nThmAuxExp + 1
+        thmsHandle.putStr row
+      | some (.defnInfo _) => nDefHidden := nDefHidden + 1
+      | some (.opaqueInfo _) => nOpaque := nOpaque + 1
+      | _ => nAxiomTrue := nAxiomTrue + 1
+    | .defnInfo _ => nDefExp := nDefExp + 1
+    | .inductInfo _ => nInd := nInd + 1
+    | .ctorInfo _ => nCtor := nCtor + 1
+    | .recInfo _ => nRec := nRec + 1
+    | .opaqueInfo _ => nOpaque := nOpaque + 1
+    | .quotInfo _ => nQuot := nQuot + 1
+
+  -- 2. Private-only theorems from priv.olean.private
+  if let some mpriv := mpriv? then
+    for cinfo in mpriv.constants do
+      if !pubMap.contains cinfo.name then
+        if let .thmInfo tv := cinfo then
+          let (kind, row, hsNext) := processThm false cinfo.name tv.levelParams tv.type hState
+          hState := hsNext
+          thmCount := thmCount + 1
+          match kind with
+          | "user" => nThmUserOnlyPriv := nThmUserOnlyPriv + 1
+          | "priv" => nThmPrivOnlyPriv := nThmPrivOnlyPriv + 1
+          | _ => nThmAuxOnlyPriv := nThmAuxOnlyPriv + 1
+          thmsHandle.putStr row
+
+  let isMod := if mpub.isModule then "1" else "0"
+  let privSize := match mpriv? with | some mp => mp.constants.size | none => 0
+  let statRow := s!"{modName}\t{pkgName}\t{isMod}\t{mpub.imports.size}\t{mpub.constants.size}\t{privSize}\t{nThmUserExp}\t{nThmPrivExp}\t{nThmAuxExp}\t{nThmUserOnlyPriv}\t{nThmPrivOnlyPriv}\t{nThmAuxOnlyPriv}\t{nDefExp}\t{nDefHidden}\t{nInd}\t{nCtor}\t{nRec}\t{nAxiomTrue}\t{nOpaque}\t{nQuot}\n"
+  statsHandle.putStr statRow
+  return some thmCount
 
 unsafe def streamScan (manifestPath thmsOutPath statsOutPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
@@ -52,100 +145,15 @@ unsafe def streamScan (manifestPath thmsOutPath statsOutPath : System.FilePath) 
       errCount := errCount + 1
       IO.eprintln s!"warn: failed reading {modName} ({pubPath}): {err}"
     | .ok partsArr =>
-      let some (mpub, _) := partsArr[0]?
-        | errCount := errCount + 1; freeParts partsArr; continue
-      let mpriv? := partsArr[2]?.map (·.1)
-      modCount := modCount + 1
-
-      let mut pubMap : Std.HashMap Name ConstantInfo := {}
-      for c in mpub.constants do
-        pubMap := pubMap.insert c.name c
-      let mut privMap : Std.HashMap Name ConstantInfo := {}
-      if let some mpriv := mpriv? then
-        for c in mpriv.constants do
-          privMap := privMap.insert c.name c
-
-      let mut hState : NormScan.HashState := {}
-      let mut nThmUserExp : Nat := 0
-      let mut nThmPrivExp : Nat := 0
-      let mut nThmAuxExp : Nat := 0
-      let mut nThmUserOnlyPriv : Nat := 0
-      let mut nThmPrivOnlyPriv : Nat := 0
-      let mut nThmAuxOnlyPriv : Nat := 0
-      let mut nDefExp : Nat := 0
-      let mut nDefHidden : Nat := 0
-      let mut nInd : Nat := 0
-      let mut nCtor : Nat := 0
-      let mut nRec : Nat := 0
-      let mut nAxiomTrue : Nat := 0
-      let mut nOpaque : Nat := 0
-      let mut nQuot : Nat := 0
-
-      let processThm := fun (exported : Bool) (cName : Name) (lvls : List Name) (ty : Expr) (hs : NormScan.HashState) => Id.run do
-        let kind := NormScan.classifyDecl cName
-        let (rawH, hs1) := (NormScan.hashDeclType lvls ty).run hs
-        let (alphaE, _) := (NormScan.alphaExprGo ty).run {}
-        let (alphaH, hs2) := (NormScan.hashDeclType lvls alphaE).run hs1
-        let (lvlMap, canonLvls) := NormScan.mkLevelMap lvls
-        let (normE, (_, flags)) := (NormScan.normExprGo lvlMap ty).run ({}, {})
-        let (normH, hs3) := (NormScan.hashDeclType canonLvls normE).run hs2
-        let lvlsStr := if lvls.isEmpty then "-"
-          else ",".intercalate (lvls.map Name.toString)
-        let expFlag := if exported then "1" else "0"
-        let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{rawH}\t{alphaH}\t{normH}\t{lvls.length}\t{lvlsStr}\t{flags.toTag}\n"
-        (kind, row, hs3)
-
-      -- 1. Exported constants from pub.olean
-      for cinfo in mpub.constants do
-        match cinfo with
-        | .thmInfo tv =>
-          let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
-          hState := hsNext
-          thmCount := thmCount + 1
-          match kind with
-          | "user" => nThmUserExp := nThmUserExp + 1
-          | "priv" => nThmPrivExp := nThmPrivExp + 1
-          | _ => nThmAuxExp := nThmAuxExp + 1
-          thmsHandle.putStr row
-        | .axiomInfo _ =>
-          match privMap[cinfo.name]? with
-          | some (.thmInfo tv) =>
-            let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
-            hState := hsNext
-            thmCount := thmCount + 1
-            match kind with
-            | "user" => nThmUserExp := nThmUserExp + 1
-            | "priv" => nThmPrivExp := nThmPrivExp + 1
-            | _ => nThmAuxExp := nThmAuxExp + 1
-            thmsHandle.putStr row
-          | some (.defnInfo _) => nDefHidden := nDefHidden + 1
-          | some (.opaqueInfo _) => nOpaque := nOpaque + 1
-          | _ => nAxiomTrue := nAxiomTrue + 1
-        | .defnInfo _ => nDefExp := nDefExp + 1
-        | .inductInfo _ => nInd := nInd + 1
-        | .ctorInfo _ => nCtor := nCtor + 1
-        | .recInfo _ => nRec := nRec + 1
-        | .opaqueInfo _ => nOpaque := nOpaque + 1
-        | .quotInfo _ => nQuot := nQuot + 1
-
-      -- 2. Private-only theorems from priv.olean.private
-      if let some mpriv := mpriv? then
-        for cinfo in mpriv.constants do
-          if !pubMap.contains cinfo.name then
-            if let .thmInfo tv := cinfo then
-              let (kind, row, hsNext) := processThm false cinfo.name tv.levelParams tv.type hState
-              hState := hsNext
-              thmCount := thmCount + 1
-              match kind with
-              | "user" => nThmUserOnlyPriv := nThmUserOnlyPriv + 1
-              | "priv" => nThmPrivOnlyPriv := nThmPrivOnlyPriv + 1
-              | _ => nThmAuxOnlyPriv := nThmAuxOnlyPriv + 1
-              thmsHandle.putStr row
-
-      let isMod := if mpub.isModule then "1" else "0"
-      let privSize := match mpriv? with | some mp => mp.constants.size | none => 0
-      let statRow := s!"{modName}\t{pkgName}\t{isMod}\t{mpub.imports.size}\t{mpub.constants.size}\t{privSize}\t{nThmUserExp}\t{nThmPrivExp}\t{nThmAuxExp}\t{nThmUserOnlyPriv}\t{nThmPrivOnlyPriv}\t{nThmAuxOnlyPriv}\t{nDefExp}\t{nDefHidden}\t{nInd}\t{nCtor}\t{nRec}\t{nAxiomTrue}\t{nOpaque}\t{nQuot}\n"
-      statsHandle.putStr statRow
+      let regions := partsArr.map (·.2)
+      match ← scanModule modName pkgName partsArr thmsHandle statsHandle with
+      | some n =>
+        modCount := modCount + 1
+        thmCount := thmCount + n
+      | none => errCount := errCount + 1
+      -- Nothing read from the module is alive any more: unmap its files, or they add up to gigabytes.
+      for r in regions do
+        r.free
 
   thmsHandle.flush
   statsHandle.flush
