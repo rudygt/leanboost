@@ -24,7 +24,7 @@ from typing import Any
 
 from .catalog import Catalog, CatalogRow, ModuleFile
 from .session import _rpc, default_session_dir, ensure_daemon
-from .toolchain import CACHE_ROOT, file_imports, find_checkout, toolchain_sysroot
+from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, find_checkout, toolchain_sysroot
 
 SCAN_DIR = Path(__file__).resolve().parent / "scan"
 
@@ -100,8 +100,8 @@ def built_modules(checkout: Path, *, dependencies: bool = True) -> list[ModuleFi
     """Every module with a built `.olean`: the checkout's own, each Lake dependency's, then the toolchain's."""
     mods = _built(package_name(checkout), checkout / ".lake" / "build" / "lib" / "lean")
     if dependencies:
-        for pkg in sorted((checkout / ".lake" / "packages").glob("*/.lake/build/lib/lean")):
-            mods += _built(pkg.parents[3].name, pkg)
+        for name, pkg in dependency_dirs(checkout):
+            mods += _built(name, pkg / ".lake" / "build" / "lib" / "lean")
         core = toolchain_sysroot(checkout) / "lib" / "lean"
         mods += [m for m in _built("lean4", core) if m.module.split(".")[0] in TOOLCHAIN_ROOTS]
     return mods

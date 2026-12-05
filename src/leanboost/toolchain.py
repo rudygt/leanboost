@@ -198,10 +198,32 @@ def find_checkout(start: Path) -> Path | None:
     return None
 
 
+def dependency_dirs(checkout: Path) -> list[tuple[str, Path]]:
+    """Each Lake dependency of `checkout`, by name: the package directory its `.lake/build` is under.
+
+    `lake-manifest.json` records them: a git dependency is cloned under the packages directory (its
+    package in a subdirectory of the clone when it has a `subDir`), and a path dependency (`require foo
+    from "../foo"`) stays where it is. Without a manifest Lake can read, every directory under
+    `.lake/packages`."""
+    try:
+        manifest = json.loads((checkout / "lake-manifest.json").read_text(encoding="utf-8"))
+        entries = manifest["packages"]
+        packages = checkout / str(manifest.get("packagesDir") or ".lake/packages")
+        out = []
+        for e in entries:
+            if e["type"] == "path":
+                out.append((e["name"], Path(os.path.normpath(checkout / e["dir"]))))
+            else:
+                out.append((e["name"], packages / e["name"] / (e.get("subDir") or "")))
+        return sorted(out)
+    except (OSError, ValueError, KeyError, TypeError):
+        return [(d.name, d) for d in sorted((checkout / ".lake" / "packages").glob("*")) if d.is_dir()]
+
+
 def checkout_context(checkout: Path, imports: tuple[str, ...]) -> LeanContext:
     """The checkout's own build outputs, then its dependencies' (no `lake env` call)."""
     path = [checkout / ".lake" / "build" / "lib" / "lean"]
-    path += sorted((checkout / ".lake" / "packages").glob("*/.lake/build/lib/lean"))
+    path += [d / ".lake" / "build" / "lib" / "lean" for _, d in dependency_dirs(checkout)]
     return LeanContext(toolchain_sysroot(checkout), tuple(str(p) for p in path if p.is_dir()), imports)
 
 

@@ -18,6 +18,7 @@ from leanboost.session import (
     stop_daemon,
 )
 from leanboost.session import main as session_cli
+from leanboost.lemmas import built_modules
 from leanboost.toolchain import find_lean_sysroot
 
 
@@ -362,6 +363,32 @@ class TestFileSession(unittest.TestCase):
                 pool.close()
         self.assertTrue(r["ok"], r)  # against the old `.olean`s: `Proj.top = 3` does not hold by `rfl`
         self.assertEqual(r["built_imports"], ["Proj.A", "Proj.B"])
+
+    def test_check_and_index_find_a_path_dependency(self) -> None:
+        """`require dep from "../dep"`: Lake builds such a dependency where it is, not under `.lake/packages`."""
+        sysroot = find_lean_sysroot()
+        name = sysroot.name.replace("---", ":").replace("--", "/")
+        dep, proj = self.tmp / "dep", self.tmp / "proj"
+        (dep / "Dep").mkdir(parents=True)
+        (proj / "Proj").mkdir(parents=True)
+        for d in (dep, proj):
+            (d / "lean-toolchain").write_text(name + "\n")
+        (dep / "lakefile.toml").write_text('name = "dep"\n[[lean_lib]]\nname = "Dep"\n')
+        (dep / "Dep/Basic.lean").write_text("theorem Dep.two : 1 + 1 = 2 := rfl\n")
+        (proj / "lakefile.toml").write_text(
+            'name = "proj"\n\n[[require]]\nname = "dep"\npath = "../dep"\n\n[[lean_lib]]\nname = "Proj"\n')
+        (proj / "Proj/Use.lean").write_text("import Dep.Basic\ntheorem Proj.use : 1 + 1 = 2 := Dep.two\n")
+        path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
+        subprocess.run(["lake", "build", "Proj.Use"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
+        self.assertFalse((proj / ".lake/packages/dep").exists())
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=1)
+            try:
+                r = pool.check(proj / "Proj/Use.lean")
+            finally:
+                pool.close()
+        self.assertTrue(r["ok"], r)
+        self.assertIn(("Dep.Basic", "dep"), {(m.module, m.package) for m in built_modules(proj)})
 
     def test_check_builds_imports_when_the_package_has_no_build_outputs(self) -> None:
         """With no outputs under the package's prefix at all, Lean says "unknown module prefix" instead of
