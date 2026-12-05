@@ -2,7 +2,8 @@
 """Refuse to publish anything private: the gate every commit to this repo passes.
 
 Scans every file git tracks (or the paths given, or with `--staged` what is staged for the next commit,
-as the pre-commit hook does) for what must never reach a public repo:
+as the pre-commit hook does, or with `--history` every version of every file, commit message, author,
+committer and tag message that a clone of the repository holds) for what must never reach a public repo:
 home-directory paths, AWS account ids and ARNs, cloud and forge credentials, private keys, and
 email addresses other than GitHub no-reply ones. Exit 1 lists each hit as `path:line: kind`.
 
@@ -47,6 +48,40 @@ def staged(root: Path) -> list[tuple[str, bytes]]:
             for name in (os.fsdecode(n) for n in names.split(b"\0")) if name]
 
 
+def history(root: Path) -> list[tuple[str, bytes]]:
+    """What a clone holds: every file version in a commit any ref reaches, each commit's author,
+    committer and message, and each tag's message."""
+    git = ["git", "-C", str(root)]
+    listing = subprocess.run([*git, "rev-list", "--objects", "--all", "--filter=object:type=blob"],
+                             capture_output=True, check=True).stdout.decode("utf-8", "surrogateescape")
+    blobs: dict[str, str] = {}
+    for line in listing.splitlines():
+        sha, _, path = line.partition(" ")
+        if path:
+            blobs.setdefault(sha, path)
+    batch = subprocess.run([*git, "cat-file", "--batch"], input="".join(f"{sha}\n" for sha in blobs).encode(),
+                           capture_output=True, check=True).stdout
+    out, pos = [], 0
+    for sha, path in blobs.items():
+        newline = batch.index(b"\n", pos)
+        start = newline + 1
+        end = start + int(batch[pos:newline].split()[2])
+        out.append((path, batch[start:end]))
+        pos = end + 1
+    log = subprocess.run([*git, "log", "--all", "--format=%x01%H%x00%an <%ae>%n%cn <%ce>%n%B"],
+                         capture_output=True, check=True).stdout
+    for entry in log.split(b"\x01")[1:]:
+        sha, _, text = entry.partition(b"\0")
+        out.append((f"commit {sha.decode()[:10]}", text))
+    tags = subprocess.run([*git, "for-each-ref", "refs/tags", "--format=%(refname:short)%00%(taggeremail)%0a%(contents)%01"],
+                          capture_output=True, check=True).stdout
+    for entry in tags.split(b"\x01"):
+        name, _, text = entry.strip(b"\n").partition(b"\0")
+        if name:
+            out.append((f"tag {name.decode()}", text))
+    return out
+
+
 def hits(raw: bytes) -> list[tuple[int, str]]:
     if b"\0" in raw[:BINARY_SNIFF]:
         return [(0, "binary file (publish text sources only, or review it by hand and waive it here)")]
@@ -67,13 +102,15 @@ def main(argv: list[str]) -> int:
                                check=True).stdout.strip())
     if argv == ["--staged"]:
         files = staged(root)
+    elif argv == ["--history"]:
+        files = history(root)
     else:
         paths = [Path(p).resolve() for p in argv] or tracked(root)
         files = [(str(p.relative_to(root)), p.read_bytes()) for p in paths if p.is_file()]
     bad = 0
     for name, raw in files:
         if (root / name).resolve() == Path(__file__).resolve():
-            continue  # this file spells the patterns out
+            continue  # this file spells the patterns out (in every version)
         for number, kind in hits(raw):
             print(f"{name}:{number}: {kind}")
             bad += 1
