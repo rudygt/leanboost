@@ -293,3 +293,14 @@ class TestStopDaemon(unittest.TestCase):
                 time.sleep(0.02)
             self.assertFalse((sessions / "daemon.pid").exists())
             self.assertFalse(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes())
+
+
+class TestStopDaemonWithoutPidfd(TestStopDaemon):
+    """The same cases on a Python built without pidfd support, as uv's standalone builds are."""
+
+    def setUp(self) -> None:
+        for module, name in ((os, "pidfd_open"), (signal, "pidfd_send_signal")):
+            patcher = patch.dict(module.__dict__)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+            module.__dict__.pop(name, None)

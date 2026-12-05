@@ -1012,10 +1012,25 @@ def _serves(pid: int, session_dir: Path) -> bool:
     return bool(named) and Path(named[0]).resolve() == session_dir.resolve()
 
 
-def _exited(pidfd: int, seconds: float) -> bool:
-    poller = select.poll()
-    poller.register(pidfd, select.POLLIN)  # readable once the process has exited
-    return bool(poller.poll(max(0, int(seconds * 1000))))
+def _exited(pid: int, pidfd: int | None, session_dir: Path, seconds: float) -> bool:
+    if pidfd is not None:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)  # readable once the process has exited
+        return bool(poller.poll(max(0, int(seconds * 1000))))
+    deadline = time.monotonic() + seconds
+    while _serves(pid, session_dir):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def _signal(pid: int, pidfd: int | None, session_dir: Path, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        if pidfd is not None:
+            signal.pidfd_send_signal(pidfd, sig)
+        elif _serves(pid, session_dir):
+            os.kill(pid, sig)
 
 
 def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
@@ -1023,31 +1038,37 @@ def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
 
     Signals go only to the process `daemon.pid` names, and only if it is this session's daemon when the
     stop starts. They go through a pidfd, which stays bound to that process, so a process that gets its
-    PID afterwards is never hit."""
+    PID afterwards is never hit. Pythons without pidfd support (uv's standalone builds) check the PID
+    again right before each signal instead."""
     sock_path = session_dir / "session.sock"
     pid_file = session_dir / "daemon.pid"
+    daemon: int | None = None
     pidfd: int | None = None
     with contextlib.suppress(OSError, ValueError):
         pid = int(pid_file.read_text(encoding="utf-8").strip())
-        pidfd = os.pidfd_open(pid)
-        if not _serves(pid, session_dir):
-            os.close(pidfd)
-            pidfd = None
+        if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+            pidfd = os.pidfd_open(pid)
+        if _serves(pid, session_dir):
+            daemon = pid
+        else:
+            if pidfd is not None:
+                os.close(pidfd)
+                pidfd = None
             pid_file.unlink(missing_ok=True)  # left by a daemon that did not shut down in order
 
     with contextlib.suppress(OSError, ValueError, ConnectionError):
         _rpc(sock_path, {"op": "quit"}, timeout=5.0)
 
-    if pidfd is not None:
+    if daemon is not None:
         try:
-            if not _exited(pidfd, timeout):
+            if not _exited(daemon, pidfd, session_dir, timeout):
                 for sig in (signal.SIGTERM, signal.SIGKILL):
-                    with contextlib.suppress(ProcessLookupError):
-                        signal.pidfd_send_signal(pidfd, sig)
-                    if _exited(pidfd, 0.2):
+                    _signal(daemon, pidfd, session_dir, sig)
+                    if _exited(daemon, pidfd, session_dir, 0.2):
                         break
         finally:
-            os.close(pidfd)
+            if pidfd is not None:
+                os.close(pidfd)
     return True
 
 
