@@ -1033,10 +1033,11 @@ def runTryTactic (snap : REPL.ProofSnapshot) (tacticSrc : String) (startCol : Na
     | .ok stx => chosen := some (src, pre, stx); break
     | .error e => if firstErr.isNone then firstErr := some e
   let some (src, prefixed, stx) := chosen | throw (IO.userError (firstErr.getD "empty tactic"))
-  let ctx := { snap.coreContext with fileName := "<try>", fileMap := FileMap.ofString src }
-  let tryOpts := ctx.options |>.setBool `warningAsError false |>.setBool `linter.all false
-  let snap := { snap with coreContext := ctx.setOptions tryOpts }
-  let (failed, snap') ← snap.runTacticM <|
+  let snap := { snap with coreContext := { snap.coreContext with fileName := "<try>", fileMap := FileMap.ofString src } }
+  -- `withOptions`, not a new context: it keeps the context's option-derived fields in step on every Lean version
+  -- leanboost supports (4.36 added fields that `{ ctx with options }` leaves stale).
+  let tryOpts (o : Options) := o.setBool `warningAsError false |>.setBool `linter.all false
+  let (failed, snap') ← snap.runTacticM <| withOptions tryOpts <|
     Tactic.tryCatch (do Term.withoutErrToSorry (Tactic.evalTactic stx); pure false) fun ex => do
       unless isAbortTacticException ex do
         logException ex

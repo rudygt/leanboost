@@ -65,6 +65,7 @@ file, the median of 18 checks was 0.59 s.
 
 - Linux. The worker uses `fork()`.
 - Python 3.11 or later.
+- Lean 4.34 to 4.37. The tests run on 4.34.1, 4.36.0 and 4.37.0-rc1.
 - [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
 - git and a C compiler (`cc`), to build the worker the first time.
 - A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
@@ -129,9 +130,11 @@ leanboost-session stop
 
 The worker links against the [Lean REPL](https://github.com/leanprover-community/repl) built
 for your toolchain. On the first run, leanboost clones the REPL at the tag that matches your
-Lean version (for example `v4.37.0-rc1`), builds it, and links the worker. All of this goes
-under `~/.cache/leanboost` and happens once per toolchain. If the REPL has no tag for your
-version, build a matching REPL yourself and set `LEANBOOST_REPL_DIR` to its directory.
+Lean version (for example `v4.37.0-rc1`), builds it with your toolchain, and links the worker.
+For a patch release that the REPL does not tag, such as 4.34.1, it uses the first release of
+the same minor version (`v4.34.0`). All of this goes under `~/.cache/leanboost` and happens
+once per toolchain. If the REPL has no tag for your version, build a matching REPL yourself
+and set `LEANBOOST_REPL_DIR` to its directory.
 
 ## Find lemmas: `leanboost-lemmas`
 

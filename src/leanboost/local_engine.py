@@ -37,25 +37,39 @@ RUNTIME_C = WORKER_DIR / "runtime.c"
 REPL_URL = "https://github.com/leanprover-community/repl"
 
 
+def repl_tags(version: str) -> list[str]:
+    """The REPL tags to build for a Lean version: its own, then for a patch release (`4.34.1`), which the REPL
+    may not tag, the first release of the same minor version (`v4.34.0`)."""
+    tags = [f"v{version}"]
+    if (m := re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)) and int(m[3]) > 0:
+        tags.append(f"v{m[1]}.{m[2]}.0")
+    return tags
+
+
 def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
     """A build of the Lean REPL for this toolchain: `LEANBOOST_REPL_DIR`, or the REPL's tag for the toolchain's
-    Lean version (`v4.37.0-rc1`), cloned and built once under the cache."""
+    Lean version (`v4.37.0-rc1`, see `repl_tags`), cloned and built with the toolchain once under the cache."""
     if explicit := os.environ.get("LEANBOOST_REPL_DIR"):
         return Path(explicit)
-    tag = f"v{lean_version(sysroot)}"
-    repl_dir = (cache_dir or CACHE_ROOT / "repl") / tag
+    tags = repl_tags(lean_version(sysroot))
+    repl_dir = (cache_dir or CACHE_ROOT / "repl") / tags[0]
     if (repl_dir / ".lake" / "build" / "ir" / "REPL").is_dir():
         return repl_dir
     repl_dir.parent.mkdir(parents=True, exist_ok=True)
-    with open(repl_dir.parent / f"{tag}.lock", "w") as lock:
+    with open(repl_dir.parent / f"{tags[0]}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (repl_dir / "lakefile.toml").is_file() and not (repl_dir / "lakefile.lean").is_file():
-            shutil.rmtree(repl_dir, ignore_errors=True)
-            clone = subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", tag, REPL_URL, str(repl_dir)],
-                                   capture_output=True, text=True)
-            if clone.returncode != 0:
+            errors = []
+            for tag in tags:
+                shutil.rmtree(repl_dir, ignore_errors=True)
+                clone = subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", tag, REPL_URL,
+                                        str(repl_dir)], capture_output=True, text=True)
+                if clone.returncode == 0:
+                    break
+                errors.append(clone.stderr.strip())
+            else:
                 raise RuntimeError(
-                    f"the Lean REPL has no tag {tag} for this toolchain ({clone.stderr.strip()}); "
+                    f"the Lean REPL has no tag {' or '.join(tags)} for this toolchain ({'; '.join(errors)}); "
                     "build a matching REPL and point LEANBOOST_REPL_DIR at it"
                 )
         _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
