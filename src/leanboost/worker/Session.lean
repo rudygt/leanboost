@@ -1141,24 +1141,10 @@ private def elabLookupOnce (env : Environment) (src : String) :
             ]
   return (!hasErr && !thms.isEmpty, thms, diags)
 
-def runLookupChild
-    (baseEnv : Environment)
-    (fileEnv? : Option Environment)
-    (src : String)
-    (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
+/-- Elaborate the lookup statement `src` in `env` and write the answer. -/
+def answerLookup (env : Environment) (usedFileEnv : Bool) (src : String) (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
-  let (ok0, thms0, diags0) ← elabLookupOnce baseEnv src
-  let (ok, thms, diags, usedFileEnv) ←
-    if ok0 then
-      pure (ok0, thms0, diags0, false)
-    else match fileEnv? with
-      | some fEnv =>
-        let (ok1, thms1, diags1) ← elabLookupOnce fEnv src
-        if ok1 then pure (ok1, thms1, diags1, true)
-        else pure (ok0, thms0, diags0, false)
-      | none =>
-        pure (ok0, thms0, diags0, false)
+  let (ok, thms, diags) ← elabLookupOnce env src
   let hasErr := diags.any (fun d => d.severity == "error")
   let t1 ← IO.monoNanosNow
   let out := Json.mkObj [
@@ -1171,6 +1157,26 @@ def runLookupChild
   ]
   writeResponse respPath out
   leanboostExitNow 0
+
+/-- A lookup against the worker's imports alone. -/
+def runLookupChild (baseEnv : Environment) (src : String) (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  answerLookup baseEnv false src respPath
+
+/-- A lookup against the file as it is on disk: the parent has brought its checkpoints up to date, and the
+commands after the last one are elaborated here, so the statement sees every declaration of the file. -/
+def runLookupInFileChild (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState)
+    (cstate0 : Command.State) (src : String) (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  let mut pstate := pstate0
+  let mut cstate := cstate0
+  while true do
+    let step ← stepOneCommand ictx pstate cstate (enableInfo := false)
+    pstate := step.parserAfter
+    cstate := step.stateAfter
+    if step.isTerm then
+      break
+  answerLookup cstate.env true src respPath
 
 private partial def cloneName : Name → Name
   | .anonymous => .anonymous
@@ -1466,14 +1472,11 @@ unsafe def main (_ : List String) : IO Unit := do
     let op := str "op"
     let respPath := System.FilePath.mk (str "resp_path")
 
-    if op == "lookup" then
-      let lkRel := str "rel_path"
-      let fileEnv? : Option Environment :=
-        if lkRel.isEmpty then none
-        else ((fileCaches[lkRel]?.getD #[])[0]?.bind (·.cps.back?)).map (·.stateAfter.env)
+    -- With a `file_path`, a lookup goes through the file's sync below, as a check does.
+    if op == "lookup" && (str "file_path").isEmpty then
       let cpid ← leanboostFork
       if cpid == 0 then
-        runLookupChild baseEnv fileEnv? (str "src") respPath
+        runLookupChild baseEnv (str "src") respPath
       reply (Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)])
       continue
 
@@ -1578,5 +1581,12 @@ unsafe def main (_ : List String) : IO Unit := do
           runTryChild target lineNo colNo? (str "tactic") respPath
       reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat),
         ("target_cached", Json.bool targetHit)] ++ counts))
+    | "lookup", _ =>
+      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+      let cpid ← leanboostFork
+      if cpid == 0 then
+        runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath
+      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
     | _, _ =>
       reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"bad request op={op}")])

@@ -691,8 +691,10 @@ class FileSessionPool:
         """The `NormStmtExpr` key of `statement` elaborated against `imports`, in the shape of
         `ForkEngine.compute_norm_key`. Reuses any warm worker already holding the exact same import set;
         when `file_path` is a `module` file, boots a module worker so `importArts` omits `.olean.private`
-        and subsequent `check` calls share the same parent. Falls back to `file_path`'s cached local
-        environment if the statement mentions declarations defined in `file_path` itself."""
+        and subsequent `check` calls share the same parent. When the imports alone do not elaborate the
+        statement (it mentions a declaration of `file_path` itself), it is elaborated again after the
+        whole of `file_path` as it is on disk: the worker brings its checkpoints of the file up to date,
+        as a check would, first."""
         p = file_path.resolve() if file_path is not None and file_path.is_file() else None
         info = extract_header_info(p, self.root) if p is not None else None
         sysroot, lean_path = self._resolve_context(imports)
@@ -724,10 +726,14 @@ class FileSessionPool:
             header_errors = list(w.ready_info.get("header_errors") or [])
             errors: list[str] = []
             for src in statement_sources(strip_covered_imports(statement, list(imports)), opens):
-                payload: dict[str, Any] = {"op": "lookup", "src": src}
-                if rel_path:
-                    payload["rel_path"] = rel_path
-                res = w.execute(payload, timeout=timeout)
+                res = w.execute({"op": "lookup", "src": src}, timeout=timeout)
+                parse_error = any(str(d.get("message", "")).startswith(("unexpected token", "expected"))
+                                  for d in res.get("diagnostics") or [])
+                if not res.get("ok") and p is not None and info is not None and not parse_error:
+                    # The file's own worker, as a check uses: another with the same imports may differ in header.
+                    in_file = self._execute(p, {"op": "lookup", "src": src, "file_path": str(p)}, timeout, force_restart)
+                    if in_file.get("ok"):
+                        res = in_file
                 thms = [t for t in res.get("theorems") or [] if t.get("decl_name") == QUERY_NAME]
                 if res.get("ok") and thms:
                     return {

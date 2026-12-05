@@ -457,6 +457,22 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual(res["status"], "proved", res)
         self.assertEqual(res["proof_status"], "Completed", res)
 
+    def test_lookup_sees_the_files_declarations_as_they_are_on_disk(self) -> None:
+        """No check needed first, and never a declaration the file no longer has."""
+        for name, header in (("LocalMod.lean", "module\n\npublic import Init\n\n@[expose] public "),
+                             ("LocalPlain.lean", "import Init\n\n")):
+            f = self.tmp / name
+            f.write_text(f"{header}def myPlusSeven (n : Nat) : Nat := n + 7\n\ntheorem extra : True := trivial\n",
+                         encoding="utf-8")
+            first = self.pool.statement_key("(n : Nat) : myPlusSeven n = n + 7", imports=("Init",), file_path=f)
+            self.assertTrue(first["ok"], (name, first))
+            self.assertTrue(first["used_file_env"], (name, first))
+            f.write_text(f.read_text(encoding="utf-8").replace("myPlusSeven", "yourPlusSeven"), encoding="utf-8")
+            old = self.pool.statement_key("(n : Nat) : myPlusSeven n = n + 7", imports=("Init",), file_path=f)
+            new = self.pool.statement_key("(n : Nat) : yourPlusSeven n = n + 7", imports=("Init",), file_path=f)
+            self.assertFalse(old["ok"], (name, old))
+            self.assertTrue(new["ok"], (name, new))
+
     def test_lookup_first_boots_module_worker_and_sees_local_defs(self) -> None:
         mod_file = self.tmp / "LocalDef.lean"
         mod_file.write_text(
