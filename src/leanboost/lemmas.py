@@ -196,21 +196,39 @@ def cmd_index(args: argparse.Namespace) -> int:
     return 0
 
 
+def _merged(per_catalog: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The checkout's rows, then each extra catalog's rows for declarations not listed yet."""
+    seen: set[str] = set()
+    out = []
+    for rows in per_catalog:
+        for r in rows:
+            if r["decl_name"] not in seen:
+                seen.add(r["decl_name"])
+                out.append(r)
+    return out
+
+
 def cmd_lookup(args: argparse.Namespace) -> int:
     checkout = _checkout(args)
-    catalog = open_catalog(checkout)
-    if catalog.counts()["modules"] == 0:
+    if missing := [str(p) for p in args.catalogs if not p.is_file()]:
+        print(f"leanboost-lemmas lookup: no catalog at {', '.join(missing)}", file=sys.stderr)
+        return 2
+    home = package_name(checkout)
+    catalogs = [open_catalog(checkout), *(Catalog(p, home_package=home, read_only=True) for p in args.catalogs)]
+    if all(c.empty() for c in catalogs):
         print("leanboost-lemmas: the catalog is empty; run `leanboost-lemmas index` first", file=sys.stderr)
         return 2
     if args.name is not None:
-        rows = catalog.by_name(args.name, args.limit)
+        found = [c.by_name(args.name, args.limit) for c in catalogs]
+        rows = _merged(found)[: args.limit]
+        more = sum(f[0]["total"] - len(f) for f in found if f)
         if args.json:
-            print(json.dumps({"name": args.name, "total": rows[0]["total"] if rows else 0, "matches": rows}))
+            print(json.dumps({"name": args.name, "total": len(rows) + more, "matches": rows}))
             return 0 if rows else 1
         for r in rows:
             print(describe(r))
-        if rows and rows[0]["total"] > len(rows):
-            print(f"({rows[0]['total'] - len(rows)} more; --limit raises the cap)")
+        if more:
+            print(f"(up to {more} more; --limit raises the cap)")
         return 0 if rows else 1
     if not args.statement:
         print("leanboost-lemmas lookup: give a STATEMENT or --name", file=sys.stderr)
@@ -225,7 +243,8 @@ def cmd_lookup(args: argparse.Namespace) -> int:
         print(json.dumps(key) if args.json else f"leanboost-lemmas lookup: {key.get('error')}")
         return 2
     wall = time.monotonic() - t
-    rows = catalog.by_keys(key.get("norm_keys_any_level_order") or [key["norm_key"]])
+    keys = key.get("norm_keys_any_level_order") or [key["norm_key"]]
+    rows = _merged([c.by_keys(keys) for c in catalogs])
     shown = [r for r in rows if args.all or r["kind"] != "aux"]
     if args.json:
         print(json.dumps({**key, "wall_ms": round(wall * 1000, 1), "matches": shown}))
@@ -275,6 +294,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--import", dest="imports", action="append", default=[])
     p.add_argument("--open", dest="opens", action="append", default=[])
     p.add_argument("--checkout", type=Path)
+    p.add_argument("--catalog", dest="catalogs", type=Path, action="append", default=[],
+                   help="also search this catalog, read-only, after the checkout's (repeatable)")
     p.add_argument("--timeout", type=float, default=60.0)
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--all", action="store_true", help="include internal declarations")

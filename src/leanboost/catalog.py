@@ -52,12 +52,17 @@ class ModuleFile(NamedTuple):
 
 
 class Catalog:
-    def __init__(self, db_path: Path, home_package: str = "") -> None:
-        """`home_package`'s theorems are listed after its dependencies' ones: reuse comes first."""
+    def __init__(self, db_path: Path, home_package: str = "", *, read_only: bool = False) -> None:
+        """`home_package`'s theorems are listed after its dependencies' ones: reuse comes first. A read-only
+        catalog is one built elsewhere (another checkout's, a shared one) with the same `catalog` table."""
         self.db_path = db_path
         self.home_package = home_package
-        db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        if read_only:
+            self._conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            return
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -166,6 +171,10 @@ class Catalog:
         """Theorems whose name contains `substring` (ASCII case-insensitive); each row carries `total`."""
         escaped = substring.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         return self._query("decl_name LIKE ? ESCAPE '\\'", (f"%{escaped}%",), limit)
+
+    def empty(self) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM catalog LIMIT 1").fetchone() is None
 
     def counts(self) -> dict[str, int]:
         with self._lock:

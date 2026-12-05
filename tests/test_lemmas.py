@@ -146,6 +146,32 @@ class TestWithLean(unittest.TestCase):
         self.assertEqual(rc, 2)  # not "0 theorems restate one": nothing of it was looked at
         self.assertIn("Demo.Unbuilt not in the index", out)
 
+    def test_lookup_also_searches_other_catalogs_after_the_checkouts_own(self) -> None:
+        self.lemmas("index")
+        rc, out = self.lemmas("lookup", "(x y : Nat) : x + y = y + x", "--import", "Init", "--json")
+        key = json.loads(out)["norm_key"]
+        other = self.tmp / "other.sqlite"
+        (self.tmp / "x.olean").write_bytes(b"x")
+        shared = Catalog(other, home_package="other")
+        shared.replace_modules([ModuleFile("Other.Basic", "other", self.tmp / "x.olean")], [
+            CatalogRow("Other.Basic", "Other.add_swap", key, "other", "user", True),
+            CatalogRow("Other.Basic", "Nat.add_comm", key, "lean4", "user", True),  # also in the checkout's
+        ])
+        shared.close()
+
+        rc, out = self.lemmas("lookup", "(x y : Nat) : x + y = y + x", "--import", "Init", "--catalog", str(other))
+        self.assertEqual(rc, 0, out)
+        lines = out.splitlines()
+        self.assertIn("other\tOther.add_swap\tOther.Basic", lines)
+        self.assertEqual(sum("\tNat.add_comm\t" in line for line in lines), 1)  # the checkout's row only
+        self.assertLess(lines.index("lean4\tNat.add_comm\tInit.Data.Nat.Basic"),
+                        lines.index("other\tOther.add_swap\tOther.Basic"))
+
+        rc, out = self.lemmas("lookup", "--name", "add_swap", "--catalog", str(other))
+        self.assertIn("other\tOther.add_swap\tOther.Basic", out)
+        rc, out = self.lemmas("lookup", "--name", "add_swap", "--catalog", str(self.tmp / "none.sqlite"))
+        self.assertEqual(rc, 2)
+
     def test_the_scanner_keeps_one_module_in_memory_at_a_time(self) -> None:
         # Each module's `.olean` files are unmapped once its rows are written. Kept mapped, Lean's own ~2,600
         # modules took 1.1 GB, and a Mathlib + TauCeti checkout 9.7 GB; now about 0.15 GB either way.

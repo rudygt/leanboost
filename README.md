@@ -148,6 +148,9 @@ semiring.
 - **What the index reads.** `index` reads the compiled `.olean` files directly; it imports and
   elaborates nothing.
 - **Where the index lives.** The index is at `.lake/leanboost/lemmas.sqlite` in your project.
+  `lookup --catalog OTHER.sqlite` also searches an index built elsewhere, read-only, such as one
+  that covers modules your checkout has not built. It lists only declarations your own index
+  does not have, after your own index's matches.
 - **What `dups` is for.** Run `dups` before you submit a module. It shows each new theorem
   that restates one already in Mathlib or in your project.
 
