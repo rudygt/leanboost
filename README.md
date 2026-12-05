@@ -45,6 +45,22 @@ theorems):
 | Index again when nothing was rebuilt | 0.6 s |
 | Look up a statement, session warm | about 0.15 s |
 
+### In an agent loop
+
+leanboost checks files for an agent worker on [Tau Ceti](https://github.com/TauCetiProject/TauCeti),
+a Lean library downstream of Mathlib that AI agents write: Codex and Claude address review
+comments and open pull requests. The table gives the wall time of the agents' check commands,
+taken from their own session logs, on one machine:
+
+| Codex rounds on Tau Ceti | Checks | Median | 90th percentile | Under 1 s | Over 10 s |
+|---|---|---|---|---|---|
+| `lake build <Module>` or `lake env lean` (23 rounds, without leanboost) | 134 | 3.1 s | 6.8 s | 1 | 11 |
+| `leanboost-session check` (6 rounds) | 41 | 2.2 s | 5.9 s | 10 | 1 |
+
+These rounds edit several files each. The first check of a file starts a worker that loads its
+imports: Mathlib and up to a few hundred Tau Ceti modules. In a Claude round that wrote one new
+file, the median of 18 checks was 0.59 s.
+
 ## Requirements
 
 - Linux. The worker uses `fork()`.
@@ -56,8 +72,8 @@ theorems):
 ## Install
 
 ```sh
-git clone https://github.com/rudygt/leanboost
-uv tool install ./leanboost     # or: pip install ./leanboost
+uv tool install git+https://github.com/rudygt/leanboost@v0.1.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.1.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`.
@@ -156,6 +172,43 @@ semiring.
 - **What `dups` is for.** Run `dups` before you submit a module. It shows each new theorem
   that restates one already in Mathlib or in your project.
 
+## Use with an agent
+
+Each command is one tool call for the agent. Diagnostics come in Lean's own `file:line:col`
+form, and the exit codes tell a script what to do next. Put the commands in the agent's
+instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for example:
+
+```markdown
+## Checking Lean
+- Check a file with `leanboost-session check --fix FILE.lean`, not `lake build` or
+  `lake env lean`. Exit 0: no errors. Exit 1: errors, listed as file:line:col.
+  Exit 3: the file was not checked; run `lake build` instead.
+- When `check` lists fixes, it has edited the file. Read the file again before you edit it.
+- See the goals at a line: `leanboost-session goals FILE.lean LINE`.
+- Try a tactic without editing the file: `leanboost-session try FILE.lean LINE "TACTIC"`.
+  It prints PROVED, or the goals that remain.
+- Before you prove a lemma, look for it: `leanboost-lemmas lookup --file FILE.lean "STATEMENT"`
+  (write every variable as a binder), or by name: `leanboost-lemmas lookup --name SUBSTRING`.
+- Before you finish, build the module, run `leanboost-lemmas index`, then
+  `leanboost-lemmas dups My.Module`. It lists the module's theorems that are already proved
+  elsewhere.
+```
+
+- Run `leanboost-lemmas index` after each build. When nothing was rebuilt it takes about a
+  second (1.1 s for Tau Ceti's 37,000 built modules), so the agent can run it at the start of
+  each task.
+- Add `--json` to any command for structured output, for a harness that wraps the commands
+  as tools.
+- The first check of a file starts a worker for its imports, which takes a few seconds with
+  Mathlib. Later checks of files with the same imports reuse it. `leanboost-session native`
+  makes each new worker start faster.
+- If the agent's sandbox does not allow background processes, start the daemon outside the
+  sandbox, and set `LEANBOOST_SESSION_DIR` in the agent's environment to the same directory:
+  ```sh
+  leanboost-session serve --root . --session-dir /tmp/leanboost-myproject --idle 0 &
+  ```
+  `check --no-start` then uses only that daemon, and exits 3 if it is not running.
+
 ## Apply Lean's fixes
 
 `leanboost-session check --fix` does this from the command line. The same steps from Python:
@@ -215,6 +268,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 |---|---|
 | `LEANBOOST_REPL_DIR` | use this REPL build instead of cloning one |
 | `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
+| `LEANBOOST_SESSION_DIR` | the daemon's directory (its socket and log); default: one per project under the cache |
 | `LEANBOOST_MAX_OPEN` | warm workers per project (default 2) |
 | `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
 | `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, the least recently used worker is closed first (also `leanboost-session serve --memory-percent`) |
@@ -228,9 +282,9 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 
 ## Status
 
-Pre-release. leanboost is being extracted from a private research codebase, where it runs in
-an agent loop that writes and submits Mathlib-style proofs. Expect the commands and options to
-change.
+0.1.0 is the first release. leanboost runs the checks, goal queries, tactic tries and lemma
+lookups of the Tau Ceti agent worker described above. The commands and options may still
+change before 1.0.
 
 ## Development
 

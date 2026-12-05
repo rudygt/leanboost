@@ -1,11 +1,15 @@
 [project]
 name = "leanboost"
-version = "0.0.0"
+version = "0.1.0"
 description = "A fast Lean 4 verification loop for AI agents: warm file sessions, Lean's own fixes applied, and Mathlib names on hand."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
+
+[project.urls]
+Repository = "https://github.com/rudygt/leanboost"
+Issues = "https://github.com/rudygt/leanboost/issues"
 
 [project.scripts]
 leanboost-session = "leanboost.session:main"
