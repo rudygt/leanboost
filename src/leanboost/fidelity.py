@@ -86,11 +86,12 @@ def compare_interface(
             })
 
     # Never allow `sorryAx` in any declaration (public or private) unless baseline already had it on that decl.
+    base_all = {d["name"]: d for d in baseline.get("declarations") or []}
     for d in candidate.get("declarations") or []:
         name = d["name"]
         cand_ax = set(d.get("axioms") or [])
         if "sorryAx" in cand_ax:
-            base_d = base_pub.get(name)
+            base_d = base_all.get(name)
             if base_d is None or "sorryAx" not in set(base_d.get("axioms") or []):
                 if not any(v["kind"] == "new_axioms" and v["decl"] == name for v in violations):
                     violations.append({
