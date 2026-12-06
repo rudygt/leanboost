@@ -52,6 +52,19 @@ DEFAULT_IDLE_SECONDS = float(os.environ.get("LEANBOOST_SESSION_IDLE", "900"))
 DEFAULT_MEMORY_PERCENT = float(os.environ.get("LEANBOOST_MEMORY_PERCENT", "50"))
 
 
+def _build_id() -> str:
+    pkg = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for p in sorted(pkg.rglob("*")):
+        if p.suffix in (".py", ".lean", ".c") and "__pycache__" not in p.parts:
+            h.update(p.relative_to(pkg).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+# Taken at import, so a daemon reports the code it runs even after the files change under it.
+BUILD_ID = _build_id()
+
+
 def machine_memory_kib() -> int:
     """Physical memory (`MemTotal`), or the cgroup's memory limit when this runs in a smaller container."""
     total = 0
@@ -846,19 +859,31 @@ def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[
     return _rpc(session_dir / "session.sock", req, timeout)
 
 
+def _daemon_build(sock_path: Path) -> str | None:
+    """The build of the daemon answering on `sock_path` ("" from one that predates builds), or None."""
+    with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
+        res = _rpc(sock_path, {"op": "ping"}, 3.0)
+        if res.get("ok"):
+            return str(res.get("build", ""))
+    return None
+
+
 def ensure_daemon(session_dir: Path, root: Path | None, *, max_open: int = DEFAULT_MAX_OPEN) -> Path:
+    """The socket of a daemon running this build for `session_dir`. A daemon from other code is stopped first:
+    it would answer the ops it lacks with `Unknown op`."""
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sock_path = session_dir / "session.sock"
-    with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
-        if _rpc(sock_path, {"op": "ping"}, 3.0).get("ok"):
-            return sock_path
+    if _daemon_build(sock_path) == BUILD_ID:
+        return sock_path
 
     lock_path = session_dir / "session.lock"
     with lock_path.open("a+") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
-            if _rpc(sock_path, {"op": "ping"}, 3.0).get("ok"):
-                return sock_path
+        build = _daemon_build(sock_path)
+        if build == BUILD_ID:
+            return sock_path
+        if build is not None:
+            stop_daemon(session_dir)
 
         sock_path.unlink(missing_ok=True)
         log_path = session_dir / "daemon.log"
@@ -936,7 +961,7 @@ def serve_daemon(
                 req = json.loads(raw.decode("utf-8"))
                 op = req.get("op")
                 if op == "ping":
-                    res: dict[str, Any] = {"ok": True, "pid": os.getpid()}
+                    res: dict[str, Any] = {"ok": True, "pid": os.getpid(), "build": BUILD_ID}
                 elif op == "status":
                     res = pool.status()
                 elif op == "quit":
