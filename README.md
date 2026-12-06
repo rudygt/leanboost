@@ -76,8 +76,8 @@ file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.1.1
-# or: pip install git+https://github.com/rudygt/leanboost@v0.1.1
+uv tool install git+https://github.com/rudygt/leanboost@v0.2.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.2.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`.
@@ -352,7 +352,7 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 
 ## Status
 
-0.1.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.2.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. The commands and options may still
 change before 1.0.
 
