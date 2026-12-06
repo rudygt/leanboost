@@ -15,8 +15,9 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 - **Lean's own fixes, applied.** Unused simp arguments, deprecated names and Lean's
   "did you mean" hints are turned into exact source edits. You keep an edit only when a
   re-check shows no new problems.
-- **Profiling and semantic fidelity.** Measure each command's cost, and check that a proof
-  rewrite kept every public statement, definition, attribute and axiom.
+- **Profiling, semantic fidelity and an optimization loop.** Measure each command's cost,
+  check that a proof rewrite kept every public statement, definition, attribute and axiom, and
+  let `leanboost-discover` propose, measure and keep or revert rewrites automatically.
 
 ## Measured
 
@@ -67,8 +68,8 @@ uv tool install git+https://github.com/rudygt/leanboost@v0.5.1
 # or: pip install git+https://github.com/rudygt/leanboost@v0.5.1
 ```
 
-This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
-worker for your toolchain, once ([details](docs/sessions.md#the-first-run)).
+This installs three commands: `leanboost-session`, `leanboost-lemmas` and `leanboost-discover`.
+The first run builds the worker for your toolchain, once ([details](docs/sessions.md#the-first-run)).
 
 ## Quick start
 
@@ -113,7 +114,7 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
   elsewhere.
 - To optimize or simplify a file, snapshot `leanboost-session fidelity FILE.lean --save base.json`
   and `leanboost-session profile FILE.lean --save prof.json`, edit the top hotspot, then verify
-  both `--baseline` gates pass.
+  both `--baseline` gates pass (or run `leanboost-discover`).
 ```
 
 - Run `leanboost-lemmas index` after each build. When nothing was rebuilt it takes about a
@@ -154,8 +155,9 @@ This release ships the detector as a library API; wiring it into the build is in
   can skip the importer closure.
 - [Finding lemmas](docs/lemmas.md): `leanboost-lemmas index`, `lookup` and `dups`, and what a
   statement key ignores.
-- [Profiling and fidelity](docs/profile-and-fidelity.md): per-command cost, and the checks that
-  a rewrite changed no statement, definition, attribute or axiom.
+- [Profiling and fidelity](docs/profile-and-fidelity.md): per-command cost, the checks that
+  a rewrite changed no statement, definition, attribute or axiom, and the `leanboost-discover`
+  optimization loop.
 - [Engines](docs/engines.md): running workers on another machine over SSH, or in Firecracker
   microVMs, and the Kimina-compatible API.
 - [How it works](docs/how-it-works.md): sessions, native tactics, the lemma index.

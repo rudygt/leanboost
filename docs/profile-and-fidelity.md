@@ -58,3 +58,74 @@ public declarations. Exit code is `0` on `PASS` and `1` on `FAIL`.
 Both `profile` and `fidelity` also accept `--content` and `--edits`
 ([Dry-run overlays](sessions.md#dry-run-overlays---content-and---edits)) to evaluate a candidate
 against `--baseline` without modifying the file on disk.
+
+## Iterative optimization loop: `leanboost-discover`
+
+`leanboost-discover` wraps `profile` and `fidelity` into an iterative propose → measure →
+verify → keep/revert loop (workflow inspired by ideas in DuoDiscover, `arXiv:2610.17184`):
+
+```sh
+# Inspect auto-selected mode and top hotspot targets without editing
+leanboost-discover --dry-run MyProject/Foo.lean
+
+# Run an external LLM/agent proposer against a copy, with cold ground-truth verification
+leanboost-discover MyProject/Foo.lean \
+  --output MyProject/Foo.opt.lean \
+  --mode auto \
+  --proposer-cmd "python3 my_proposer.py" \
+  --max-iters 15 \
+  --cold-verify 3 \
+  --log run.jsonl
+
+# Zero-LLM built-in cleanup pass
+leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer builtin
+```
+
+- **Modes (`--mode`):**
+  - `speed`: accepts edits that pass fidelity, add no warnings, and reduce heartbeats by at
+    least `--min-hb-gain` (default `1%`).
+  - `simplify`: accepts edits that pass fidelity and the `pareto-simpler` check.
+  - `pareto`: requires non-regressing improvement across heartbeats, tactics, and tokens.
+  - `auto` (default): chooses `speed` when the top 5 proof commands account for `≥ 30%` of
+    total heartbeats (with `≥ 10M` total heartbeats), and `simplify` on flat-runtime files.
+- **Proposer contract (`--proposer-cmd`):** receives a `TargetContext` JSON object on stdin
+  (`mode`, `target_decl`, `start_line`, `end_line`, `target_source`, `file_header`,
+  `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, and a
+  ready-to-use `prompt`). Stdout may be raw/fenced replacement Lean code for the target
+  command, or JSON `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`).
+- **Safety:** edits are reverted immediately on compile error, objective failure, or fidelity
+  violation against the immutable baseline interface. Use `--output` to leave the source file
+  untouched, and `--cold-verify N` to confirm real wall-clock speedups with `N` cold
+  `lake env lean` trials.
+
+From Python:
+
+```python
+from pathlib import Path
+from leanboost.discover import BuiltinProposer, PoolBackend, run_discover
+from leanboost.session import FileSessionPool
+
+with FileSessionPool(root=Path(".")) as pool:
+    report = run_discover(
+        Path("MyProject/Foo.lean"),
+        PoolBackend(pool),
+        BuiltinProposer(),  # or any callable (TargetContext) -> Proposal | str | None
+        mode="auto",
+        output_path=Path("MyProject/Foo.opt.lean"),
+        max_iters=10,
+    )
+```
+
+## Measured optimizations
+
+Real before/after runs verified with `leanboost-session fidelity` (`0` violations) and
+3-trial median cold `lake env lean` on one Linux machine:
+
+| File (domain) | Mode | Cold `lake env lean` | Heartbeats | Complexity delta | Fidelity |
+|---|---|---|---|---|---|
+| `PFR/BoundingMutual.lean` (info theory) | `speed` | 7.45 s → 3.12 s (**2.38×**) | 69.8M → 47.8M | — | PASS (4/4) |
+| `PFR/MoreRuzsaDist.lean` (info theory) | `speed` | 13.76 s → 8.11 s (**1.70×**) | -48.8M on hotspot | — | PASS (54/54) |
+| `PFR/MoreRuzsaDist.lean` (`multidist_ruzsa_IV`) | `simplify` | — | 37.4M → 29.9M (-20%) | **-119 tac (-49%)**, -814 tok, -101 lines | PASS (54/54) |
+| `arXiv:2407.14091` `TechnicalInequality.lean` (combinatorics) | `speed`+`simplify` | 6.50 s → 2.05 s (**3.18×**) | 174.3M → 58.1M (**3.00×**) | **-149 tac (-26%)**, -2,939 tok, -187 lines | PASS (21/21) |
+| `arXiv:2603.09735` `CentralizedMWF.lean` (matrix linalg) | `speed`+`simplify` | 2.65 s → 2.22 s (**1.20×**) | 64.5M → 48.8M (top hotspots 4.6–8.5×) | **-26 tac**, -449 tok, -45 lines | PASS (210/210) |
+| `arXiv:2603.01463` `Checker.lean` (PL metatheory) | `simplify` | 2.36 s → 2.36 s (import-bound) | -1.25M (edited lemmas 7–10.7×) | **-116 tac** (-50% to -87% on targets), -65 lines | PASS (781/781) |
