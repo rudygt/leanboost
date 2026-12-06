@@ -15,6 +15,9 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 - **Lean's own fixes, applied.** Unused simp arguments, deprecated names and Lean's
   "did you mean" hints are turned into exact source edits. You keep an edit only when a
   re-check shows no new problems.
+- **Profiling and semantic fidelity.** Measure per-command elaboration time, deterministic
+  heartbeats, tactic steps, and syntax tokens, and verify that proof rewrites preserve every
+  public type, definition body, and kernel axiom.
 
 ## Measured
 
@@ -88,6 +91,9 @@ leanboost-session check MyProject/Foo.lean          # errors and warnings, as fi
 leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
+leanboost-session profile MyProject/Foo.lean        # per-command time, heartbeats, tactics, tokens
+leanboost-session fidelity MyProject/Foo.lean --save base.json
+leanboost-session fidelity MyProject/Foo.lean --baseline base.json
 leanboost-session native                            # once: Mathlib's tactics as native code
 leanboost-session status                            # the warm workers
 leanboost-session stop
@@ -175,6 +181,54 @@ semiring.
 - **What `dups` is for.** Run `dups` before you submit a module. It shows each new theorem
   that restates one already in Mathlib or in your project.
 
+## Profile and verify fidelity
+
+When optimizing slow proofs or simplifying verbose ones, you need both a fast deterministic
+yardstick and a strict check that statements, definitions, and axioms did not drift.
+
+### Per-command profiling: `leanboost-session profile`
+
+```sh
+leanboost-session profile MyProject/Foo.lean --save base.json
+leanboost-session profile MyProject/Foo.lean --sort heartbeats --top 10
+leanboost-session profile MyProject/Foo.lean --sort tokens --baseline base.json
+leanboost-session profile MyProject/Foo.lean --fresh --baseline base.json
+```
+
+Each command reports elaboration time (`elab_ms`), deterministic `heartbeats`
+(`IO.getNumHeartbeats`), substantive `InfoTree` `tactics`, syntax `tokens`, and line span.
+
+- `--sort` ranks commands by `heartbeats` (default), `time`, `tactics`, or `tokens`.
+- `--fresh` re-elaborates every command from a clean state with warm imports; without it,
+  unchanged prefix commands are reused from the warm session.
+- With `--baseline base.json`, `profile` reports total and per-declaration deltas plus an
+  anti-golf **`pareto-simpler`** verdict: the candidate must compile with no new warnings,
+  use strictly fewer tactics or syntax tokens (with neither increasing), and stay within
+  `+5%` of baseline heartbeats. Packing tactics onto one line with `;` does not reduce
+  `tactics` or `tokens`, and replacing explicit proofs with slow search tactics fails the
+  heartbeat guard.
+
+### Exact semantic fidelity: `leanboost-session fidelity`
+
+```sh
+leanboost-session fidelity MyProject/Foo.lean --save base_iface.json
+leanboost-session fidelity MyProject/Foo.lean --baseline base_iface.json
+```
+
+`fidelity` extracts every non-auxiliary declaration's visibility, kind, universe parameters,
+type hashes, non-theorem (`def`) body hash, and transitive kernel axioms (handling Lean's
+`module` exports cleanly), and verifies against `--baseline` that:
+
+- no public declaration was removed or changed kind or universe parameters;
+- every public declaration's type is alpha-equivalent with the same binder info
+  (`--strict-binder-names` also rejects binder renames);
+- no non-theorem (`def`) body changed (private helper prefixes from `deriving DecidableEq`
+  are normalized so comparisons remain invariant across scratch copies);
+- no declaration gained new axioms, and `sorryAx` was never introduced.
+
+Adding or removing `private` helper lemmas passes; `--forbid-added-public` also rejects new
+public declarations. Exit code is `0` on `PASS` and `1` on `FAIL`.
+
 ## Use with an agent
 
 Each command is one tool call for the agent. Diagnostics come in Lean's own `file:line:col`
@@ -195,6 +249,9 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 - Before you finish, build the module, run `leanboost-lemmas index`, then
   `leanboost-lemmas dups My.Module`. It lists the module's theorems that are already proved
   elsewhere.
+- To optimize or simplify a file, snapshot `leanboost-session fidelity FILE.lean --save base.json`
+  and `leanboost-session profile FILE.lean --save prof.json`, edit the top hotspot, then verify
+  both `--baseline` gates pass.
 ```
 
 - Run `leanboost-lemmas index` after each build. When nothing was rebuilt it takes about a
@@ -264,6 +321,11 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 - **Index.** A small Lean program reads each module's `.olean` files and writes, for every
   theorem, a 128-bit hash of its normalized statement. The session worker computes the same
   hash for a statement you type.
+- **Profiling & fidelity.** `profile` records wall time, `IO.getNumHeartbeats`, unique
+  substantive `InfoTree` tactic spans, and syntax-tree token counts per command inside the
+  same forked worker. `interface` walks the file's kernel environment (skipping spliced
+  `staleProofs` checkpoints so axiom checks never read stale proofs) to hash alpha-normalized
+  types, non-theorem bodies, and transitive axioms.
 
 ## Configuration
 
