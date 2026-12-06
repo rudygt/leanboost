@@ -361,14 +361,17 @@ class CommandProposer:
         self.timeout = timeout
 
     def __call__(self, ctx: TargetContext) -> Proposal | None:
-        proc = subprocess.run(
-            self.command,
-            shell=True,
-            input=json.dumps(ctx.to_dict(), ensure_ascii=False),
-            text=True,
-            capture_output=True,
-            timeout=self.timeout,
-        )
+        try:
+            proc = subprocess.run(
+                self.command,
+                shell=True,
+                input=json.dumps(ctx.to_dict(), ensure_ascii=False),
+                text=True,
+                capture_output=True,
+                timeout=self.timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return Proposal(replacement=None, note=f"proposer timed out after {self.timeout:g}s")
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip().splitlines()[:2]
             return Proposal(replacement=None, note=f"proposer exited {proc.returncode}: {' '.join(err)}")
@@ -462,13 +465,18 @@ def cold_verify(
             times: list[float] = []
             for _ in range(trials):
                 t0 = time.perf_counter()
-                proc = subprocess.run(
-                    ["lake", "env", "lean", *extra, str(p)],
-                    cwd=str(root),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
+                try:
+                    proc = subprocess.run(
+                        ["lake", "env", "lean", *extra, str(p)],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    results["ok"] = False
+                    results["error"] = f"cold {label} timed out after {timeout:g}s"
+                    return results
                 dt = time.perf_counter() - t0
                 if proc.returncode != 0:
                     results["ok"] = False
