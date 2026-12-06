@@ -17,7 +17,7 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
   re-check shows no new problems.
 - **Profiling and semantic fidelity.** Measure per-command elaboration time, deterministic
   heartbeats, tactic steps, and syntax tokens, and verify that proof rewrites preserve every
-  public type, definition body, and kernel axiom.
+  public type, definition body, attribute, and kernel axiom.
 
 ## Measured
 
@@ -121,7 +121,8 @@ leanboost-session stop
   goals that remain, and the file is not changed.
 - `--json` gives machine-readable output.
 - The first command starts a background daemon for the project. It keeps up to two warm
-  workers, one for each set of imports, and stops after 15 idle minutes.
+  workers, one for each set of imports, and stops after 15 idle minutes. A daemon started by
+  other leanboost code, before an upgrade or a branch switch, is stopped and replaced.
 - If the file imports a module of your project that is missing, older than its source, or
   built before you last switched commits (checkout, pull, rebase), the check runs `lake build`
   for it first. Lake rebuilds only what is out of date, so after a switch the first check of
@@ -216,15 +217,18 @@ leanboost-session fidelity MyProject/Foo.lean --baseline base_iface.json
 ```
 
 `fidelity` extracts every non-auxiliary declaration's visibility, kind, universe parameters,
-type hashes, non-theorem (`def`) body hash, and transitive kernel axioms (handling Lean's
-`module` exports cleanly), and verifies against `--baseline` that:
+type hashes, non-theorem (`def`) body hash, attributes, and transitive kernel axioms (as
+`#print axioms` reports them, also in `module` files), and verifies against `--baseline` that:
 
 - no public declaration was removed or changed kind or universe parameters;
 - every public declaration's type is alpha-equivalent with the same binder info
   (`--strict-binder-names` also rejects binder renames);
 - no non-theorem (`def`) body changed (private helper prefixes from `deriving DecidableEq`
   are normalized so comparisons remain invariant across scratch copies);
-- no declaration gained new axioms, and `sorryAx` was never introduced.
+- every public declaration has the same attributes (`@[simp]`, `@[irreducible]`, ...), and the
+  file's `attribute [...]` commands are unchanged. Attributes are compared as written, so moving
+  one between `@[...]` and an `attribute` command counts as a change;
+- no declaration gained new axioms, and `sorryAx` appears only where the baseline had it.
 
 Adding or removing `private` helper lemmas passes; `--forbid-added-public` also rejects new
 public declarations. Exit code is `0` on `PASS` and `1` on `FAIL`.
@@ -325,7 +329,8 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
   substantive `InfoTree` tactic spans, and syntax-tree token counts per command inside the
   same forked worker. `interface` walks the file's kernel environment (skipping spliced
   `staleProofs` checkpoints so axiom checks never read stale proofs) to hash alpha-normalized
-  types, non-theorem bodies, and transitive axioms.
+  types and non-theorem bodies, and records each declaration's attributes and its axioms from
+  Lean's `collectAxioms`.
 
 ## Configuration
 
