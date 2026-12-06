@@ -386,6 +386,9 @@ structure CmdCheckpoint where
   proofHeader? : Option String
   /-- The command cannot observe the proof of an earlier theorem (`blindToProofs`). -/
   blindToProofs : Bool
+  /-- `stateAfter.env` may hold an outdated proof of an earlier theorem: the checkpoint was spliced after
+  a proof edit, or elaborated on such a state. Only commands with `blindToProofs` may run on it. -/
+  staleProofs : Bool
 
 /-- The text a file had when its checkpoints were taken, and the checkpoints. -/
 structure FileCache where
@@ -592,7 +595,7 @@ def matchPrefix (fullText : String) (hdrEndByte : Nat) (cps : Array CmdCheckpoin
 stayed inside the body of one `theorem`/`lemma`/`example`: the rest of the file is byte-identical, the
 command's header is unchanged, it declares the same constants with the same statements, and no later
 command can observe a proof (`blindToProofs`; `#print axioms` can). They are returned shifted to the new
-positions. -/
+positions and with `staleProofs`: their environments hold the proof as it was before the edit. -/
 def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before : Environment)
     (fresh : CmdCheckpoint) : Option (Array CmdCheckpoint) := do
   let oldCp ← old.cps[k]?
@@ -609,7 +612,7 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
   guard (sameInterface (addedConstants before fresh.stateAfter.env) (addedConstants before oldCp.stateAfter.env))
   guard ((old.cps.extract (k + 1) old.cps.size).all (·.blindToProofs))
   let dLine : Int := countNewlines fresh.cmdSlice - countNewlines oldCp.cmdSlice
-  return (old.cps.extract (k + 1) old.cps.size).map (·.shift dByte dLine)
+  return (old.cps.extract (k + 1) old.cps.size).map fun cp => { cp.shift dByte dLine with staleProofs := true }
 
 /-- The command holding a `goals`/`try` target, elaborated in the parent with info trees. Requests
 at any line of the same unchanged command, from the same checkpoint, reuse it. -/
@@ -624,9 +627,10 @@ structure TargetElab where
   startLine : Nat
   endLine   : Nat
 
-/-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees. -/
+/-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
+`staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
 def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Parser.ModuleParserState)
-    (cstate : Command.State) (nextId : IO.Ref Nat) : IO (CmdCheckpoint × List InfoTree) := do
+    (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) : IO (CmdCheckpoint × List InfoTree) := do
   let startB := pstate.pos.byteIdx
   let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
   let endB := step.parserAfter.pos.byteIdx
@@ -640,7 +644,8 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     diags := step.diags
     isTerminal := step.isTerm
     proofHeader? := proofHeaderOf fullText step.stx
-    blindToProofs := blindToProofs step.stx }
+    blindToProofs := blindToProofs step.stx
+    staleProofs }
   return (cp, step.trees)
 
 def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (relPath : String) (prevId : Nat)
@@ -653,7 +658,7 @@ structure SyncResult where
   prefixKept : Nat
   added      : Nat
   reused     : Nat
-  /-- `cps` starts with every checkpoint of the version its prefix came from. -/
+  /-- `cps` has a checkpoint for every command of the version its prefix came from. -/
   extendsBase : Bool
   /-- The first new command with an error, else the first new command, with its info trees. -/
   target?    : Option TargetElab
@@ -662,7 +667,11 @@ structure SyncResult where
 cached version, splice a version's old suffix after a proof-only edit, and elaborate the rest in the
 parent. With `stopBeforeLine? = some L` it stops before the command holding line `L` (the first whose
 successor starts after `L`); otherwise before the last command, so edits there run in a forked child
-without growing the parent. -/
+without growing the parent.
+
+No command that can observe a proof runs on a state with `staleProofs`, here or in what the caller runs
+from the result (its child, the tail job, a `goals`/`try` target): before one would, the checkpoints from
+the first such state on are dropped and elaborated again. -/
 def syncCheckpoints
     (ictx : Parser.InputContext)
     (fullText relPath : String)
@@ -677,17 +686,39 @@ def syncCheckpoints
   let base := ((matched.find? (·.2 == k)).map (·.1)).getD { text := "", cps := #[] }
   let mut cps := base.cps.extract 0 k
   let anchor := cps.back?.map (·.id)
-  let spliceFrom := matched.filterMap fun (v, kv) =>
+  let mut spliceFrom := matched.filterMap fun (v, kv) =>
     if kv == k && (k == 0 || (v.cps[k - 1]?.map (·.id)) == anchor) then some v else none
   let mut pstate := (cps.back?.map (·.parserAfter)).getD hdrParser
   let mut cstate := (cps.back?.map (·.stateAfter)).getD baseCmdState
+  let mut kept := k
   let mut added := 0
   let mut reused := 0
   let mut target? : Option TargetElab := none
   let mut targetHasErr := false
   while true do
+    if let some targetL := stopBeforeLine? then
+      -- The target is one of `cps` already, so no later command runs.
+      if cps.back?.any (·.endLine > targetL) then
+        break
     let (stx, pNext, parseMsgs) := peekNextCommand ictx pstate cstate
-    if Parser.isTerminalCommand stx || parseMsgs.hasErrors then
+    if Parser.isTerminalCommand stx then
+      break
+    let stale := cps.back?.any (·.staleProofs)
+    -- `stx` runs on this state, here or once the caller has the result. After a parse error, the child
+    -- of a check or lookup runs every later command on it too.
+    if stale && (!blindToProofs stx || (parseMsgs.hasErrors && stopBeforeLine?.isNone)) then
+      cps := cps.extract 0 ((cps.findIdx? (·.staleProofs)).getD cps.size)
+      pstate := (cps.back?.map (·.parserAfter)).getD hdrParser
+      cstate := (cps.back?.map (·.stateAfter)).getD baseCmdState
+      kept := min kept cps.size
+      added := cps.size - kept
+      reused := 0
+      spliceFrom := #[]
+      if added == 0 then
+        target? := none
+        targetHasErr := false
+      continue
+    if parseMsgs.hasErrors then
       break
     match stopBeforeLine? with
     | some targetL =>
@@ -698,7 +729,7 @@ def syncCheckpoints
       if Parser.isTerminalCommand stx2 then
         break
     let prevId := (cps.back?.map (·.id)).getD 0
-    let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate nextId
+    let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate stale nextId
     let hasErr := cp.diags.any (·.severity == "error")
     if target?.isNone || (hasErr && !targetHasErr) then
       target? := some (TargetElab.ofCheckpoint ictx relPath prevId cstate.env cp trees)
@@ -716,7 +747,7 @@ def syncCheckpoints
     cstate := last.stateAfter
     if last.isTerminal then
       break
-  return { cps, prefixKept := k, added, reused, extendsBase := k == base.cps.size, target? }
+  return { cps, prefixKept := kept, added, reused, extendsBase := k == base.cps.size, target? }
 
 /-- The last command of a checked file, which the check child elaborated. After that child exits
 normally, the parent elaborates the command as well while the agent reads the result: the next check
@@ -730,6 +761,8 @@ structure TailJob where
   pstate   : Parser.ModuleParserState
   cstate   : Command.State
   prevId   : Nat
+  /-- That of the checkpoint `cstate` comes from. -/
+  staleProofs : Bool
 
 /-- Elaborate a tail job's command, if exactly one command is left before the end of the file. -/
 def elabTail (job : TailJob) (nextId : IO.Ref Nat) : IO (Option (CmdCheckpoint × List InfoTree)) := do
@@ -739,7 +772,7 @@ def elabTail (job : TailJob) (nextId : IO.Ref Nat) : IO (Option (CmdCheckpoint �
   let (stx2, _, _) := peekNextCommand job.ictx pNext job.cstate
   unless Parser.isTerminalCommand stx2 do
     return none
-  return some (← elabCheckpoint job.ictx job.text job.pstate job.cstate nextId)
+  return some (← elabCheckpoint job.ictx job.text job.pstate job.cstate job.staleProofs nextId)
 
 /-! ## Tactic & Goal Extraction for `GOALS` and `TRY` -/
 
@@ -954,12 +987,12 @@ def runCheckChild
   leanboostExitNow 0
 
 def elaborateTarget (ictx : Parser.InputContext) (fullText relPath : String) (prevId : Nat)
-    (pstate : Parser.ModuleParserState) (cstate : Command.State) (nextId : IO.Ref Nat) :
+    (pstate : Parser.ModuleParserState) (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) :
     IO (Option TargetElab) := do
   let (stx, _, _) := peekNextCommand ictx pstate cstate
   if Parser.isTerminalCommand stx then
     return none
-  let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate nextId
+  let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate staleProofs nextId
   return some (TargetElab.ofCheckpoint ictx relPath prevId cstate.env cp trees)
 
 def runGoalsChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
@@ -1547,7 +1580,8 @@ unsafe def main (_ : List String) : IO Unit := do
         runCheckChild ictx pstateStart cstateStart prefDiags respPath
       if stored then
         tailJob? := some { pid := cpid, forkedAt := tFork, relPath, text := fullText, ictx
-                           pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0) }
+                           pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
+                           staleProofs := cps.back?.any (·.staleProofs) }
       reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
     | "goals", some lineNo | "try", some lineNo =>
       -- The target is the first command that ends after `lineNo` (its successor starts later).
@@ -1564,7 +1598,7 @@ unsafe def main (_ : List String) : IO Unit := do
       let targetHit := cached?.isSome
       let found? ← match cached? with
         | some t => pure (some t)
-        | none => elaborateTarget ictx fullText relPath prevId pstate cstate nextId
+        | none => elaborateTarget ictx fullText relPath prevId pstate cstate (prev?.any (·.staleProofs)) nextId
       let some target := found?
         | let hint := match cps.back? with
             | some lastCp =>

@@ -635,6 +635,97 @@ class TestFileSession(unittest.TestCase):
         key = lambda r: sorted((d["line"], d["severity"], d["message"]) for d in r["diagnostics"])  # noqa: E731
         self.assertEqual(key(warm), key(fresh))
 
+    def _reused_after_proof_edit(self, name: str) -> tuple[Path, str, int]:
+        """Check three theorems, then edit the first proof: the check reuses the later commands, whose
+        states still hold the old proof. Returns the file, its text and the number of reused commands."""
+        f = self.tmp / f"{name}.lean"
+        base = (
+            "theorem r1 : True := True.intro\n\n"
+            "theorem r2 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem r3 : True := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+        edited = base.replace(":= True.intro", ":= Classical.choice ⟨True.intro⟩")
+        f.write_text(edited, encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertGreaterEqual(res.get("reused_cmds", 0), 1, res)
+        return f, edited, res["reused_cmds"]
+
+    def test_commands_that_see_proofs_do_not_run_on_states_reused_after_a_proof_edit(self) -> None:
+        no_axioms = "\n/-- info: 'r1' does not depend on any axioms -/\n#guard_msgs in\n#print axioms r1\n"
+        r4 = "\ntheorem r4 : True := trivial\n"
+        r5 = "\ntheorem r5 : True := trivial\n"
+        later_edits = {
+            "Appended": lambda text: [text + no_axioms],
+            "AppendedAfterBlind": lambda text: [text + r4, text + r4 + no_axioms],
+            "AppendedAfterTwoBlind": lambda text: [text + r4 + r5, text + r4 + r5 + no_axioms],
+            "AppendedAfterParseError": lambda text: [text + "\ntheorem r4 : True := (\n" + no_axioms],
+            "Replaced": lambda text: [text.replace("theorem r3 : True := trivial\n", no_axioms.lstrip("\n"))],
+        }
+        for name, texts in later_edits.items():
+            with self.subTest(name):
+                f, edited, _ = self._reused_after_proof_edit(name)
+                for text in texts(edited):
+                    f.write_text(text, encoding="utf-8")
+                    lean = self._lean(f)
+                    self.assertEqual(self._diags(self.pool.check(f)), lean)
+                self.assertIn("'r1' depends on axioms: [Classical.choice]", [msg for _, _, msg in lean], lean)
+
+    def test_blind_command_added_after_a_proof_edit_keeps_the_reused_commands(self) -> None:
+        f, edited, reused = self._reused_after_proof_edit("StillReused")
+        f.write_text(edited + "\ntheorem r4 : True := trivial\n", encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(res["cached_cmds"], 1 + reused, res)
+
+    def test_goals_runs_a_command_that_sees_proofs_on_an_up_to_date_state(self) -> None:
+        f, edited, _ = self._reused_after_proof_edit("GoalsSeesProofs")
+        f.write_text(edited + "\n#print axioms r1\n", encoding="utf-8")
+        lean = self._lean(f)
+        self.assertEqual([msg for _, _, msg in lean], ["'r1' depends on axioms: [Classical.choice]"])
+        self.assertEqual(self._diags(self.pool.goals(f, 7)), lean)
+        again = self.pool.goals(f, 7)
+        self.assertEqual((again["added_cmds"], again["target_cached"]), (0, True), again)
+
+    def test_goals_on_a_failing_command_is_cached_when_the_check_elaborated_it_again(self) -> None:
+        f, edited, _ = self._reused_after_proof_edit("TargetKept")
+        # r4 is elaborated on the reused states, then again once the unfinished r5 needs up-to-date ones.
+        later = edited + "\ntheorem r4 (n : Nat) : n = n + 1 := by\n  simp\n\ntheorem r5 : True := (\n"
+        f.write_text(later, encoding="utf-8")
+        self.assertEqual(self._diags(self.pool.check(f)), self._lean(f))
+        goals = self.pool.goals(f, 8)
+        self.assertEqual((goals["ok"], goals["target_cached"]), (True, True), goals)
+
+    def _proof_edit_above_a_command_without_checkpoint(self, name: str) -> Path:
+        """`goals` at the last command, which sees proofs, leaves it without a checkpoint. The first proof
+        is then edited: every command that has a checkpoint is blind, so they can be reused."""
+        f = self.tmp / f"{name}.lean"
+        base = (
+            "theorem g1 : True := True.intro\n\n"
+            "theorem g2 (n : Nat) : 0 + n = n := by\n  simp\n\n"
+            "theorem g3 : True := trivial\n\n"
+            "#print axioms g1\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        self.pool.goals(f, 8)
+        f.write_text(base.replace(":= True.intro", ":= Classical.choice ⟨True.intro⟩"), encoding="utf-8")
+        return f
+
+    def test_check_elaborates_reused_commands_again_before_a_command_that_sees_proofs(self) -> None:
+        f = self._proof_edit_above_a_command_without_checkpoint("CheckFirst")
+        res = self.pool.check(f)
+        self.assertEqual(self._diags(res), self._lean(f))
+        self.assertEqual((res["cached_cmds"], res["added_cmds"], res["reused_cmds"]), (0, 3, 0), res)
+
+    def test_goals_below_a_proof_edit_reuses_commands_above_one_that_sees_proofs(self) -> None:
+        f = self._proof_edit_above_a_command_without_checkpoint("GoalsFirst")
+        goals = self.pool.goals(f, 4)
+        self.assertEqual((goals["ok"], goals["reused_cmds"]), (True, 2), goals)
+        res = self.pool.check(f)
+        self.assertEqual(self._diags(res), self._lean(f))
+        self.assertEqual((res["cached_cmds"], res["added_cmds"], res["reused_cmds"]), (1, 2, 0), res)
+
     def test_proof_edit_that_adds_or_drops_aux_lemmas_reuses_later_commands(self) -> None:
         f = self.tmp / "SpliceAux.lean"
         base = (
