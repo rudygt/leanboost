@@ -818,6 +818,15 @@ class TestFileSession(unittest.TestCase):
         f.write_text("theorem s1 : True := trivial\n\ntheorem s2 : True := trivial\n", encoding="utf-8")
         self.assertTrue(self.pool.check(f)["ok"])
 
+    def test_a_fifth_file_evicts_only_the_least_recently_checked(self) -> None:
+        files = [self.tmp / f"Lru{i}.lean" for i in range(1, 6)]
+        for i, f in enumerate(files, 1):
+            f.write_text(f"theorem l{i}a : True := trivial\n\ntheorem l{i}b : True := trivial\n", encoding="utf-8")
+            self.pool.check(f)
+        cached = {f.stem: self.pool.check(f).get("cached_cmds") for f in [*files[1:4], files[0]]}
+        self.assertEqual({k: v > 0 for k, v in cached.items()},
+                         {"Lru2": True, "Lru3": True, "Lru4": True, "Lru1": False}, cached)
+
     def test_unix_socket_daemon_cli_lifecycle(self) -> None:
         sdir = self.tmp / "sess"
         f = self.tmp / "CliMod.lean"

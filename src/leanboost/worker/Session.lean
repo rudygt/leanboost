@@ -1084,6 +1084,16 @@ unsafe def buildImportArts (hdr : HeaderSyntax) : IO (NameMap ImportArtifacts) :
     arts := arts.insert mod (.ofArrays #[oleanArr, irArr])
   return arts
 
+/-- The cached versions of `relPath` in per-file caches ordered least recently checked first. -/
+def cachedVersions (caches : Array (String × Array FileCache)) (relPath : String) : Array FileCache :=
+  ((caches.find? (·.1 == relPath)).map (·.2)).getD #[]
+
+/-- Store `relPath`'s versions as the most recently checked file, keeping the last `maxFiles` files. -/
+def storeVersions (caches : Array (String × Array FileCache)) (maxFiles : Nat) (relPath : String)
+    (vs : Array FileCache) : Array (String × Array FileCache) :=
+  let caches := (caches.filter (·.1 != relPath)).push (relPath, vs)
+  caches.extract (caches.size - maxFiles) caches.size
+
 end LeanBoostSession
 
 open LeanBoostSession
@@ -1159,10 +1169,11 @@ unsafe def main (_ : List String) : IO Unit := do
     else { baseCmdState with env := baseCmdState.env.setMainModule modName }
   let allowSplice := (← IO.getEnv "LEANBOOST_CHECK_EXACT") != some "1"
   let nextId ← IO.mkRef 1
-  -- Per-file checkpoints, for up to 4 files sharing this import header
-  -- Per file, the checkpoints of its last few versions, newest first; up to 4 files share this header.
+  -- Per file, the checkpoints of its last few versions, newest first, for the `maxFiles` files sharing
+  -- this import header that were checked last.
   let maxVersions := 3
-  let mut fileCaches : Std.HashMap String (Array FileCache) := {}
+  let maxFiles := 4
+  let mut fileCaches : Array (String × Array FileCache) := #[]
   let mut target? : Option TargetElab := none
   let mut tailJob? : Option TailJob := none
   -- A tail the check child took longer than this for is not elaborated again in the parent, which
@@ -1196,11 +1207,11 @@ unsafe def main (_ : List String) : IO Unit := do
           tailJob? := none
           let ranNs := (← IO.monoNanosNow) - job.forkedAt
           if st == 0 && ranNs ≤ tailBudgetNs && !(← leanboostStdinReady) then
-            let vs := fileCaches[job.relPath]?.getD #[]
+            let vs := cachedVersions fileCaches job.relPath
             if let some v := vs[0]? then
               if v.text == job.text && ((v.cps.back?.map (·.id)).getD 0) == job.prevId then
                 if let some (cp, trees) ← elabTail job nextId then
-                  fileCaches := fileCaches.insert job.relPath (vs.set! 0 { v with cps := v.cps.push cp })
+                  fileCaches := storeVersions fileCaches maxFiles job.relPath (vs.set! 0 { v with cps := v.cps.push cp })
                   target? := some (TargetElab.ofCheckpoint job.ictx job.relPath job.prevId job.cstate.env cp trees)
                   toMark := toMark.push cp.stateAfter.env
                   unsealedAdvances := unsealedAdvances + 1
@@ -1259,7 +1270,7 @@ unsafe def main (_ : List String) : IO Unit := do
       continue
 
     let fileBase := fileBaseState (str "module_name").toName
-    let versions := fileCaches[relPath]?.getD #[]
+    let versions := cachedVersions fileCaches relPath
     let targetLine? : Option Nat :=
       if op == "goals" || op == "try" then (reqJson.getObjValAs? Nat "line").toOption else none
     let tSync ← IO.monoNanosNow
@@ -1269,10 +1280,8 @@ unsafe def main (_ : List String) : IO Unit := do
     -- would push out a version whose suffix the next check can still splice.
     let stored := targetLine?.isNone || res.reused > 0 || res.extendsBase
     if stored then
-      if fileCaches.size >= 4 && !fileCaches.contains relPath then
-        fileCaches := {}
       let older := (versions.filter (·.text != fullText)).extract 0 (maxVersions - 1)
-      fileCaches := fileCaches.insert relPath (#[{ text := fullText, cps := res.cps }] ++ older)
+      fileCaches := storeVersions fileCaches maxFiles relPath (#[{ text := fullText, cps := res.cps }] ++ older)
     if res.added > 0 then
       if let some lastCp := res.cps.back? then
         toMark := toMark.push lastCp.stateAfter.env
