@@ -833,36 +833,16 @@ def constantKindName : ConstantInfo → String
   | .recInfo _ => "rec"
   | .quotInfo _ => "quot"
 
-def knownKernelAxioms : Array Name := #[
-  `propext, `Classical.choice, `Quot.sound, `sorryAx, `Lean.ofReduceBool, `Lean.trustCompiler
-]
+instance : MonadEnv (StateM Environment) where
+  getEnv := get
+  modifyEnv := modify
 
-def collectDeclAxioms (kenv : Kernel.Environment) (isModule : Bool) (root : Name) : Array String := Id.run do
-  let mut visited : Std.HashSet Name := {}
-  let mut axioms : Array String := #[]
-  let mut stack : Array Name := #[root]
-  while !stack.isEmpty do
-    let n := stack.back!
-    stack := stack.pop
-    if visited.contains n then
-      continue
-    visited := visited.insert n
-    match kenv.find? n with
-    | some (.axiomInfo _) =>
-      -- In a `module` worker (`.exported` level), imported theorems appear as `.axiomInfo` stubs.
-      if !isModule || kenv.constants.map₂.contains n || knownKernelAxioms.contains n then
-        axioms := axioms.push n.toString
-    | some (.quotInfo _) =>
-      if n == ``Quot.sound then
-        axioms := axioms.push n.toString
-    | some ci =>
-      for c in ci.getUsedConstantsAsSet do
-        if !visited.contains c then
-          stack := stack.push c
-    | none => pure ()
-  return axioms.qsort (· < ·)
+/-- `collectAxioms` takes an imported declaration's axioms from what its module recorded, so it also sees
+through the statement-only stubs that a `module` file imports theorems as. -/
+def declAxioms (env : Environment) (n : Name) : Array String :=
+  (Id.run ((collectAxioms n : StateM Environment (Array Name)).run' env)).map toString |>.qsort (· < ·)
 
-def extractInterface (baseEnv finalEnv : Environment) (isModule : Bool) : Array Json := Id.run do
+def extractInterface (baseEnv finalEnv : Environment) : Array Json := Id.run do
   let kenv := finalEnv.toKernelEnv
   let mut items : Array (String × Json) := #[]
   for (n, ci) in kenv.constants.map₂.toList do
@@ -885,7 +865,7 @@ def extractInterface (baseEnv finalEnv : Environment) (isModule : Bool) : Array 
           let av := (NormScan.alphaExprGo vNorm).run {} |>.1
           Json.str (toString ((NormScan.hashExpr128 av).run {}).1)
         | none => Json.null
-    let axioms := collectDeclAxioms kenv isModule n
+    let axioms := declAxioms finalEnv n
     let nameStr := ((privateToUserName? n).getD n).toString
     let obj := Json.mkObj [
       ("name", Json.str nameStr),
@@ -908,7 +888,6 @@ def runInterfaceChild
     (pstate0 : Parser.ModuleParserState)
     (cstate0 : Command.State)
     (baseEnv : Environment)
-    (isModule : Bool)
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
   leanboostResetTaskManager
@@ -925,7 +904,7 @@ def runInterfaceChild
     steps := steps + 1
     if step.isTerm then
       break
-  let decls := extractInterface baseEnv cstate.env isModule
+  let decls := extractInterface baseEnv cstate.env
   let t1 ← IO.monoNanosNow
   let hasErr := allDiags.any (fun d => d.severity == "error")
   writeResponse respPath <| Json.mkObj [
@@ -1617,7 +1596,7 @@ unsafe def main (_ : List String) : IO Unit := do
       let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
       let cpid ← leanboostFork
       if cpid == 0 then
-        runInterfaceChild ictx pstateStart cstateStart fileBase.env hdrStx.isModule prefDiags respPath
+        runInterfaceChild ictx pstateStart cstateStart fileBase.env prefDiags respPath
       reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
     | "goals", some lineNo | "try", some lineNo =>
       -- The target is the first command that ends after `lineNo` (its successor starts later).
