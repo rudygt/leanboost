@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from leanboost.discover import (
     BuiltinProposer,
@@ -16,6 +18,7 @@ from leanboost.discover import (
     Proposal,
     TargetContext,
     choose_mode,
+    cold_verify,
     evaluate_objective,
     extract_lines,
     run_discover,
@@ -32,6 +35,39 @@ def _has_lean() -> bool:
         return True
     except RuntimeError:
         return False
+
+
+class OneProofBackend:
+    """Profiles every file as one proof command and every interface as empty, so the loop runs without Lean."""
+
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+        cmd = {"decls": ["t"], "start_line": 1, "end_line": 2, "elab_ms": 1.0, "heartbeats": 10, "tactics": 2, "tokens": 9}
+        return {"ok": True, "total_heartbeats": 10, "total_tactics": 2, "total_tokens": 9, "commands": [cmd]}
+
+    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict:
+        return {"ok": True, "declarations": []}
+
+
+class TestDiscoverTimeouts(unittest.TestCase):
+    def test_a_proposer_that_times_out_is_a_rejected_attempt_and_the_run_still_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            src = "theorem t : True := by\n  trivial\n"
+            f.write_text(src, encoding="utf-8")
+            report = run_discover(f, OneProofBackend(), CommandProposer("sleep 5", timeout=0.2), mode="simplify", max_iters=1)
+            self.assertTrue(report["ok"], report)
+            self.assertIn("timed out", report["history"][0]["reason"])
+            self.assertEqual(f.read_text(encoding="utf-8"), src)
+
+    def test_cold_verify_reports_a_lean_run_that_times_out(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            lake = Path(d) / "lake"
+            lake.write_text("#!/bin/sh\nexec sleep 5\n", encoding="utf-8")
+            lake.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": f"{d}{os.pathsep}{os.environ['PATH']}"}):
+                res = cold_verify(Path(d), "theorem a : True := trivial\n", "theorem a : True := trivial\n", trials=1, timeout=0.2)
+            self.assertFalse(res["ok"], res)
+            self.assertIn("timed out", res["error"])
 
 
 class TestDiscoverHelpers(unittest.TestCase):
