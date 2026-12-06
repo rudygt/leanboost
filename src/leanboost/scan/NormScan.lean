@@ -1,5 +1,8 @@
 import Lean
 
+/-! The `NormStmtExpr` key. The `.olean` scanner (`Scan.lean`) and the session worker (`Session.lean`)
+both link this module, so a statement looked up gets the key of the theorems indexed with it. -/
+
 open Lean
 
 namespace NormScan
@@ -306,9 +309,6 @@ partial def normExprGo (lvlMap : Std.HashMap Name Level) (e : Expr) :
   modify fun (m, fl) => (m.insert (ExprStructEq.mk e) res, fl)
   return res
 
-def mkCanonLevelParams (n : Nat) : List Name :=
-  (List.range n).map fun i => Name.mkSimple s!"_u{i}"
-
 def mkLevelMap (lvls : List Name) : Std.HashMap Name Level × List Name := Id.run do
   let mut m : Std.HashMap Name Level := {}
   let mut canon : List Name := []
@@ -319,6 +319,23 @@ def mkLevelMap (lvls : List Name) : Std.HashMap Name Level × List Name := Id.ru
     canon := canon ++ [cn]
     i := i + 1
   return (m, canon)
+
+/-- The session's key for a statement it looks up: the `normH` that `Scan.lean` writes for a theorem. -/
+def computeNormKey (levelParams : List Name) (type : Expr) : String :=
+  let (lvlMap, canonLvls) := mkLevelMap levelParams
+  let (normE, _) := (normExprGo lvlMap type).run ({}, {})
+  let (normH, _) := (hashDeclType canonLvls normE).run {}
+  toString normH
+
+partial def orders : List Name → List (List Name)
+  | [] => [[]]
+  | ns => ns.flatMap fun n => (orders (ns.erase n)).map (n :: ·)
+
+def computeNormKeysAnyLevelOrder (levelParams : List Name) (type : Expr) : Array String :=
+  let candidates := if levelParams.length ≤ 6 then orders levelParams else [levelParams]
+  candidates.foldl (init := #[]) fun keys ls =>
+    let k := computeNormKey ls type
+    if keys.contains k then keys else keys.push k
 
 def classifyDecl (name : Name) : String :=
   let userName := privateToUserName name
@@ -331,112 +348,6 @@ def classifyDecl (name : Name) : String :=
     "priv"
   else
     "user"
-
-def moduleOfConst (env : Environment) (name : Name) : String :=
-  match env.getModuleIdxFor? name with
-  | some idx => (env.header.moduleNames[idx.toNat]?.getD .anonymous).toString
-  | none => "<unknown>"
-
-def verifyBucket {α : Type} [Inhabited α] (eqFn : α → α → Bool) (repMap : Std.HashMap Hash128 (Array α))
-    (h : Hash128) (item : α) : (Nat × Bool × Std.HashMap Hash128 (Array α)) :=
-  match repMap[h]? with
-  | none => (0, false, repMap.insert h #[item])
-  | some arr => Id.run do
-    for i in [0:arr.size] do
-      if eqFn arr[i]! item then
-        return (i, false, repMap)
-    -- Hash collision between structurally distinct items! Split into sub-bucket.
-    return (arr.size, true, repMap.insert h (arr.push item))
-
-def runScan (outPath : System.FilePath) (modNames : List String) : IO Unit := do
-  let t0 ← IO.monoNanosNow
-  let mods : Array Import := modNames.toArray.map fun s => ({ module := s.toName } : Import)
-  let env ← importModules mods {} (leakEnv := true) (loadExts := false)
-  let t1 ← IO.monoNanosNow
-
-  let handle ← IO.FS.Handle.mk outPath .write
-  let mut hState : HashState := {}
-  let mut rawBuckets : Std.HashMap Hash128 (Array (List Name × Expr)) := {}
-  let mut normBuckets : Std.HashMap Hash128 (Array (Nat × Expr)) := {}
-  let mut rawHashCollisions : Nat := 0
-  let mut normHashCollisions : Nat := 0
-  let mut thmCount : Nat := 0
-
-  for (name, cinfo) in env.constants do
-    if let .thmInfo tv := cinfo then
-      thmCount := thmCount + 1
-      let modStr := moduleOfConst env name
-      let kind := classifyDecl name
-
-      -- 1. Raw key (exact levelParams, binderNames, BinderInfo, mdata)
-      let (rawH, hs1) := (hashDeclType tv.levelParams tv.type).run hState
-      let (rawSub, rawCol, rawB') := verifyBucket
-        (fun a b => a.1 == b.1 && Expr.equal a.2 b.2)
-        rawBuckets rawH (tv.levelParams, tv.type)
-      rawBuckets := rawB'
-      if rawCol then rawHashCollisions := rawHashCollisions + 1
-      let rawKeyStr := if rawSub == 0 then toString rawH else s!"{rawH}-{rawSub}"
-
-      -- 2. Alpha key (erased binderNames & mdata; preserves levelParams, BinderInfo, GT/GE/Ne)
-      let (alphaE, _) := (alphaExprGo tv.type).run {}
-      let (alphaH, hs2) := (hashDeclType tv.levelParams alphaE).run hs1
-      let alphaKeyStr := toString alphaH
-
-      -- 3. Norm key (`NormStmtExpr`)
-      let (lvlMap, canonLvls) := mkLevelMap tv.levelParams
-      let (normE, (_, flags)) := (normExprGo lvlMap tv.type).run ({}, {})
-      let (normH, hs3) := (hashDeclType canonLvls normE).run hs2
-      hState := hs3
-      let (normSub, normCol, normB') := verifyBucket
-        (fun a b => a.1 == b.1 && Expr.equal a.2 b.2)
-        normBuckets normH (tv.levelParams.length, normE)
-      normBuckets := normB'
-      if normCol then normHashCollisions := normHashCollisions + 1
-      let normKeyStr := if normSub == 0 then toString normH else s!"{normH}-{normSub}"
-
-      let lvlsStr := if tv.levelParams.isEmpty then "-"
-        else ",".intercalate (tv.levelParams.map Name.toString)
-      let line := s!"{name}\t{modStr}\t{kind}\t{rawKeyStr}\t{alphaKeyStr}\t{normKeyStr}\t{tv.levelParams.length}\t{lvlsStr}\t{flags.toTag}\n"
-      handle.putStr line
-
-  handle.flush
-  let t2 ← IO.monoNanosNow
-  IO.eprintln s!"normscan: modules={env.header.moduleNames.size} thms={thmCount} import_ms={(t1 - t0) / 1000000} scan_ms={(t2 - t1) / 1000000} raw_hash_collisions={rawHashCollisions} norm_hash_collisions={normHashCollisions}"
-
-def jsonEscape (s : String) : String :=
-  s.replace "\\" "\\\\" |>.replace "\"" "\\\"" |>.replace "\n" "\\n" |>.replace "\r" "\\r" |>.replace "\t" "\\t"
-
-unsafe def runPP (namesPath : System.FilePath) (outPath : System.FilePath) (modNames : List String) : IO Unit := do
-  enableInitializersExecution
-  let mods : Array Import := modNames.toArray.map fun s => ({ module := s.toName } : Import)
-  let env ← importModules mods {} (leakEnv := true) (loadExts := true)
-  let rawNames ← IO.FS.readFile namesPath
-  let names := rawNames.splitOn "\n" |>.map (fun s => s.replace "\r" "" |>.trimAscii.toString) |>.filter (· ≠ "")
-  let handle ← IO.FS.Handle.mk outPath .write
-  let opts := Options.empty
-    |>.setBool `pp.unicode.fun true
-    |>.setBool `pp.proofs false
-    |>.setBool `pp.all false
-  let ctx : Core.Context := {
-    fileName := "<normscan-pp>"
-    fileMap := FileMap.ofString ""
-    options := opts
-  }
-  let state : Core.State := { env := env }
-  let ((), _) ← (Core.CoreM.toIO · ctx state) do
-    for nStr in names do
-      let n := nStr.toName
-      if let some (.thmInfo tv) := env.find? n then
-        let modStr := moduleOfConst env n
-        let (fmt, _) ← (Meta.ppExpr tv.type).run {} {}
-        let ppStr := fmt.pretty 120
-        let lvlsJson := "[" ++ ", ".intercalate (tv.levelParams.map fun p => s!"\"{jsonEscape p.toString}\"") ++ "]"
-        let line := s!"\{\"name\":\"{jsonEscape nStr}\",\"module\":\"{jsonEscape modStr}\",\"level_params\":{lvlsJson},\"pp\":\"{jsonEscape ppStr}\"}\n"
-        handle.putStr line
-      else
-        let line := s!"\{\"name\":\"{jsonEscape nStr}\",\"error\":\"not_found\"}\n"
-        handle.putStr line
-  handle.flush
 
 end NormScan
 

@@ -1,7 +1,8 @@
 """The `local` engine: session workers as child processes, each request in a `fork()` of the warm parent.
 
-The worker binary links `worker/Session.lean` and `worker/runtime.c` with the Lean REPL's compiled objects
-against the toolchain's `libleanshared`. It is built once per toolchain under `~/.cache/leanboost`.
+The worker binary links `worker/Session.lean`, `scan/NormScan.lean` (the statement key, shared with the lemma
+store's scanner) and `worker/runtime.c` with the Lean REPL's compiled objects against the toolchain's
+`libleanshared`. It is built once per toolchain under `~/.cache/leanboost`.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from typing import Any
 from .engine import WorkerSpec
 from .toolchain import (
     CACHE_ROOT,
+    compile_module,
     discover_native_preload,
     find_lean_sysroot,
     lean_version,
@@ -33,6 +35,7 @@ from .toolchain import (
 
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
 SESSION_LEAN = WORKER_DIR / "Session.lean"
+NORM_SCAN_LEAN = WORKER_DIR.parent / "scan" / "NormScan.lean"
 RUNTIME_C = WORKER_DIR / "runtime.c"
 REPL_URL = "https://github.com/leanprover-community/repl"
 
@@ -79,8 +82,8 @@ def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
 
 
 def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None = None) -> Path:
-    """Compile `worker/Session.lean` and `worker/runtime.c`, link them with the REPL's objects against
-    `libleanshared`, and keep the result under a key of every input."""
+    """Compile `worker/Session.lean`, the `scan/NormScan.lean` it imports and `worker/runtime.c`, link them with
+    the REPL's objects against `libleanshared`, and keep the result under a key of every input."""
     resolved_sysroot = sysroot or find_lean_sysroot()
     cache_dir = cache_dir or CACHE_ROOT / "bin"
     repl_dir = ensure_repl(resolved_sysroot)
@@ -97,6 +100,7 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     cache_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256(b"leanboost-session-v1\0")
     h.update(SESSION_LEAN.read_bytes())
+    h.update(NORM_SCAN_LEAN.read_bytes())
     h.update(RUNTIME_C.read_bytes())
     h.update(str(resolved_sysroot).encode("utf-8"))
     for obj in repl_objs:
@@ -108,17 +112,17 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     if bin_path.is_file():
         return bin_path
 
-    _, env = resolve_project_env(project_dir=None, sysroot=resolved_sysroot)
-    env["LEAN_PATH"] = f"{repl_lib}:{resolved_sysroot / 'lib' / 'lean'}"
-
     build_dir = cache_dir / f"build-session-{key}"
     build_dir.mkdir(parents=True, exist_ok=True)
+    _, env = resolve_project_env(project_dir=None, sysroot=resolved_sysroot)
+    env["LEAN_PATH"] = f"{build_dir}:{repl_lib}:{resolved_sysroot / 'lib' / 'lean'}"
     lean_copy = build_dir / "Session.lean"
     c_path = build_dir / "Session.c"
     o_path = build_dir / "Session.o"
     runtime_o = build_dir / "runtime.o"
     tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
 
+    norm_scan_o = compile_module(resolved_sysroot, NORM_SCAN_LEAN, build_dir, env)
     shutil.copy2(SESSION_LEAN, lean_copy)
     cc = shutil.which("cc") or shutil.which("gcc") or "cc"
     subprocess.run(
@@ -139,7 +143,7 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
         env=env,
         check=True,
     )
-    link_lean_dynamic(resolved_sysroot, [o_path, *repl_objs, runtime_o], tmp_bin, env=env)
+    link_lean_dynamic(resolved_sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o], tmp_bin, env=env)
     os.replace(tmp_bin, bin_path)
     return bin_path
 

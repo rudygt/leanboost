@@ -95,6 +95,18 @@ def _leanshared_parts(lib_lean: Path) -> list[str]:
     return [f"-lleanshared_{n}" for n in parts]
 
 
+def compile_module(sysroot: Path, source: Path, build_dir: Path, env: dict[str, str]) -> Path:
+    """Compile the module `source` in `build_dir`: the `.olean` that files compiled with `build_dir` on
+    `LEAN_PATH` import, and the object file to link them with, which is returned."""
+    mod = source.stem
+    shutil.copy2(source, build_dir / source.name)
+    subprocess.run([sysroot / "bin" / "lean", "-o", f"{mod}.olean", "-c", f"{mod}.c", source.name], cwd=build_dir,
+                   env=env, check=True)
+    subprocess.run([sysroot / "bin" / "leanc", "-O2", "-c", f"{mod}.c", "-o", f"{mod}.o"], cwd=build_dir, env=env,
+                   check=True)
+    return build_dir / f"{mod}.o"
+
+
 def link_lean_dynamic(
     sysroot: Path,
     objects: list[Path | str],

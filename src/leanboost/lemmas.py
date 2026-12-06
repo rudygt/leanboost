@@ -24,7 +24,7 @@ from typing import Any
 
 from .catalog import Catalog, CatalogRow, ModuleFile
 from .session import _rpc, default_session_dir, ensure_daemon
-from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, find_checkout, toolchain_sysroot
+from .toolchain import CACHE_ROOT, compile_module, dependency_dirs, file_imports, find_checkout, toolchain_sysroot
 
 SCAN_DIR = Path(__file__).resolve().parent / "scan"
 
@@ -37,10 +37,10 @@ def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str
 
 def scan_binary(sysroot: Path) -> Path:
     """`scan/Scan.lean` linked with `scan/NormScan.lean`, built once per toolchain and source."""
-    libs = [("NormScan", (SCAN_DIR / "NormScan.lean").read_text(encoding="utf-8"))]
+    norm_scan = SCAN_DIR / "NormScan.lean"
     main_src = (SCAN_DIR / "Scan.lean").read_text(encoding="utf-8")
     h = hashlib.sha256(str(sysroot).encode())
-    for mod, src in [*libs, ("Main", main_src)]:
+    for mod, src in [("NormScan", norm_scan.read_text(encoding="utf-8")), ("Main", main_src)]:
         h.update(f"\0{mod}\0{src}".encode())
     out = CACHE_ROOT / "bin" / f"scan-{h.hexdigest()[:16]}"
     exe = out / "leanboost-scan"
@@ -48,16 +48,10 @@ def scan_binary(sysroot: Path) -> Path:
         return exe
     out.mkdir(parents=True, exist_ok=True)
     bin_dir, env = sysroot / "bin", lean_tool_env(sysroot, [str(out)])
-    objs = []
-    for mod, src in libs:
-        (out / f"{mod}.lean").write_text(src, encoding="utf-8")
-        subprocess.run([bin_dir / "lean", "-o", f"{mod}.olean", "-c", f"{mod}.c", f"{mod}.lean"], cwd=out, env=env,
-                       check=True)
-        subprocess.run([bin_dir / "leanc", "-O2", "-c", f"{mod}.c", "-o", f"{mod}.o"], cwd=out, env=env, check=True)
-        objs.append(f"{mod}.o")
+    norm_scan_o = compile_module(sysroot, norm_scan, out, env)
     (out / "Main.lean").write_text(main_src, encoding="utf-8")
     subprocess.run([bin_dir / "lean", "-c", "Main.c", "Main.lean"], cwd=out, env=env, check=True)
-    subprocess.run([bin_dir / "leanc", "-O2", *objs, "Main.c", "-o", "leanboost-scan.tmp", "-lleanshared",
+    subprocess.run([bin_dir / "leanc", "-O2", norm_scan_o, "Main.c", "-o", "leanboost-scan.tmp", "-lleanshared",
                     f"-Wl,-rpath,{sysroot / 'lib' / 'lean'}"], cwd=out, env=env, check=True)
     os.replace(out / "leanboost-scan.tmp", exe)
     return exe

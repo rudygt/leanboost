@@ -688,8 +688,9 @@ class FileSessionPool:
         file_path: Path | None = None,
         timeout: float = 60.0,
     ) -> dict[str, Any]:
-        """The `NormStmtExpr` key of `statement` elaborated against `imports`, in the shape of
-        `ForkEngine.compute_norm_key`. Reuses any warm worker already holding the exact same import set;
+        """The `NormStmtExpr` key of `statement` elaborated against `imports` (`norm_key`, the key the lemma
+        store gives a theorem) and its keys under every order of its universe parameters
+        (`norm_keys_any_level_order`). Reuses any warm worker already holding the exact same import set;
         when `file_path` is a `module` file, boots a module worker so `importArts` omits `.olean.private`
         and subsequent `check` calls share the same parent. When the imports alone do not elaborate the
         statement (it mentions a declaration of `file_path` itself), it is elaborated again after the
