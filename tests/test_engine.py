@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import signal
@@ -18,8 +19,9 @@ from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
 from leanboost.local_engine import repl_tags
-from leanboost.session import FileSessionPool, ensure_daemon, stop_daemon
+from leanboost.session import NATIVE_HINT, FileSessionPool, ensure_daemon, native_hint, stop_daemon
 from leanboost.session import main as session_main
+from leanboost.toolchain import discover_native_preload
 
 
 GIB = 1024 * 1024  # in KiB
@@ -63,6 +65,38 @@ class FakeEngine:
         w = FakeWorker(spec, self)
         self.started.append(w)
         return w
+
+
+def lake_manifest(root: Path, packages_dir: str, *packages: dict[str, Any]) -> None:
+    """`lake-manifest.json` as Lake writes it (manifest version 1.2.0)."""
+    common = {"scope": "", "manifestFile": "lake-manifest.json", "inherited": False, "configFile": "lakefile.lean"}
+    root.mkdir(parents=True)
+    (root / "lake-manifest.json").write_text(json.dumps({
+        "version": "1.2.0", "packagesDir": packages_dir, "packages": [{**common, **p} for p in packages],
+        "name": "proj", "lakeDir": ".lake", "fixedToolchain": False}))
+
+
+def git_package(name: str) -> dict[str, Any]:
+    return {"type": "git", "name": name, "url": f"https://example.invalid/{name}", "subDir": None,
+            "rev": "0" * 40, "inputRev": "main"}
+
+
+def mathlib_elsewhere(tmp: Path) -> list[tuple[str, Path, dict[str, Path]]]:
+    """Checkouts whose Mathlib is not at `.lake/packages/mathlib`, as (layout, root, each package's directory)."""
+    custom, path = tmp / "custom" / "proj", tmp / "path" / "proj"
+    lake_manifest(custom, "vendor/.lake/packages", git_package("mathlib"), git_package("proofwidgets"))
+    lake_manifest(path, ".lake/packages", {"type": "path", "name": "mathlib", "dir": "../mathlib4"},
+                  git_package("proofwidgets"))
+    layouts = [
+        ("custom packagesDir", custom, {"mathlib": custom / "vendor/.lake/packages/mathlib",
+                                        "proofwidgets": custom / "vendor/.lake/packages/proofwidgets"}),
+        ("path dependency", path, {"mathlib": tmp / "path" / "mathlib4",
+                                   "proofwidgets": path / ".lake/packages/proofwidgets"}),
+    ]
+    for _, _, dirs in layouts:
+        for d in dirs.values():
+            d.mkdir(parents=True)
+    return layouts
 
 
 class TestPoolOverAnEngine(unittest.TestCase):
@@ -196,7 +230,7 @@ class TestNativeCommand(unittest.TestCase):
         lake.write_text(
             "#!/bin/sh\n"
             'echo "$@" >> "$LAKE_LOG"\n'
-            "lib=.lake/packages/mathlib/.lake/build/lib\n"
+            "lib=${MATHLIB_DIR:-.lake/packages/mathlib}/.lake/build/lib\n"
             'mkdir -p "$lib" && head -c 1000000 /dev/zero > "$lib/libmathlib_Mathlib.so"\n'
         )
         lake.chmod(0o755)
@@ -206,10 +240,10 @@ class TestNativeCommand(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
-    def run_cli(self) -> tuple[int, str]:
+    def run_cli(self, root: Path | None = None) -> tuple[int, str]:
         err = io.StringIO()
         with redirect_stderr(err), redirect_stdout(err):
-            rc = session_main(["native", "--root", str(self.root)])
+            rc = session_main(["native", "--root", str(root or self.root)])
         return rc, err.getvalue()
 
     def test_builds_mathlib_shared_and_reports_the_libraries(self) -> None:
@@ -224,6 +258,45 @@ class TestNativeCommand(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("does not depend on Mathlib", out)
         self.assertFalse((self.tmp / "lake.log").exists())
+
+    def test_builds_mathlib_where_the_lake_manifest_puts_it(self) -> None:
+        for layout, root, dirs in mathlib_elsewhere(self.tmp):
+            env = {"MATHLIB_DIR": str(dirs["mathlib"]), "LAKE_LOG": str(root / "lake.log")}
+            with self.subTest(layout), patch.dict(os.environ, env):
+                rc, out = self.run_cli(root)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual((root / "lake.log").read_text().split(), ["build", "Mathlib:shared"])
+                self.assertIn("1 libraries, 1 MB; new workers load them", out)
+
+    def test_mathlib_in_the_manifest_but_not_fetched_yet_is_refused_before_building(self) -> None:
+        lake_manifest(self.tmp / "unfetched", ".lake/packages", git_package("mathlib"))
+        rc, out = self.run_cli(self.tmp / "unfetched")
+        self.assertEqual(rc, 2)
+        self.assertIn("does not depend on Mathlib", out)
+        self.assertFalse((self.tmp / "lake.log").exists())
+
+
+class TestMathlibWhereTheManifestPutsIt(unittest.TestCase):
+    """Under a custom `packagesDir` or as a path dependency, Mathlib is not at `.lake/packages/mathlib`."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-manifest-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_workers_load_each_library_from_its_packages_own_directory_in_load_order(self) -> None:
+        for layout, root, dirs in mathlib_elsewhere(self.tmp):
+            with self.subTest(layout):
+                libs = [dirs["proofwidgets"] / ".lake/build/lib/libproofwidgets_ProofWidgets.so",
+                        dirs["mathlib"] / ".lake/build/lib/libmathlib_Mathlib.so"]
+                for lib in libs:
+                    lib.parent.mkdir(parents=True)
+                    lib.touch()
+                self.assertEqual(discover_native_preload(project_dir=root, env={}), ":".join(map(str, libs)))
+
+    def test_a_mathlib_worker_without_native_code_gets_the_hint(self) -> None:
+        for layout, root, _ in mathlib_elsewhere(self.tmp):
+            with self.subTest(layout):
+                self.assertEqual(native_hint(root, ("Mathlib.Tactic",), False), NATIVE_HINT)
 
 
 class TestDefaultEngine(unittest.TestCase):

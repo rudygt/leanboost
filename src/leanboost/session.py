@@ -37,6 +37,7 @@ from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
     CACHE_ROOT,
     checkout_context,
+    dependency_dir,
     discover_native_preload,
     find_checkout,
     find_lean_sysroot,
@@ -195,7 +196,7 @@ NATIVE_HINT = (
 
 
 def _has_mathlib(root: Path | None) -> bool:
-    return root is not None and (root / ".lake" / "packages" / "mathlib").is_dir()
+    return root is not None and dependency_dir(root, "mathlib") is not None
 
 
 def native_hint(root: Path | None, imports: tuple[str, ...], native: bool) -> str | None:
@@ -1090,8 +1091,8 @@ def cli_native(args: argparse.Namespace) -> int:
     """Build Mathlib's tactics as native code (`lake build Mathlib:shared`) for new workers to load."""
     root = _resolve_root(args.root)
     if not _has_mathlib(root):
-        print("leanboost-session native: this project does not depend on Mathlib (no .lake/packages/mathlib)",
-              file=sys.stderr)
+        print("leanboost-session native: this project does not depend on Mathlib (no `mathlib` among the Lake "
+              "dependencies it has on disk)", file=sys.stderr)
         return 2
     lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
     print("building Mathlib:shared (about 2 minutes on 16 cores) ...", file=sys.stderr, flush=True)

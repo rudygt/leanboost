@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 from leanboost import lemmas
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
@@ -66,6 +68,51 @@ class TestCatalog(unittest.TestCase):
         self.catalog.replace_modules([self.built("A")], [row("A", "add_comm", "k1"), row("A", "addXcomm", "k2")])
         self.assertEqual([r["decl_name"] for r in self.catalog.by_name("d_c")], ["add_comm"])
         self.assertEqual(self.catalog.by_name("ADD_COMM")[0]["total"], 1)
+
+
+class TestLookupDefaultImports(unittest.TestCase):
+    """With no `--import` or `--file`, a statement elaborates against Mathlib when the checkout depends on it."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-lookup-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "proj"
+        (self.root / ".lake").mkdir(parents=True)
+        (self.root / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n")
+        (self.tmp / "x.olean").write_bytes(b"x")
+        catalog = lemmas.open_catalog(self.root)  # `lookup` refuses an empty one before it elaborates
+        catalog.replace_modules([ModuleFile("Dep.Basic", "Dep", self.tmp / "x.olean")], [row("Dep.Basic", "t", "k")])
+        catalog.close()
+
+    def default_imports(self, packages_dir: str, *packages: dict[str, Any]) -> tuple[str, ...]:
+        """What `lookup` has the daemon elaborate against, under a manifest as Lake writes it (version 1.2.0)."""
+        common = {"scope": "", "manifestFile": "lake-manifest.json", "inherited": False, "configFile": "lakefile.lean"}
+        (self.root / "lake-manifest.json").write_text(json.dumps({
+            "version": "1.2.0", "packagesDir": packages_dir, "packages": [{**common, **p} for p in packages],
+            "name": "proj", "lakeDir": ".lake", "fixedToolchain": False}))
+        asked: list[tuple[str, ...]] = []
+
+        def key(checkout: Path, statement: str, imports: tuple[str, ...], opens: tuple[str, ...], **_: Any) -> dict:
+            asked.append(imports)
+            return {"ok": True, "norm_key": "k"}
+
+        with patch.object(lemmas, "statement_key", key), redirect_stdout(io.StringIO()):
+            lemmas.main(["lookup", "(x : Nat) : x = x", "--checkout", str(self.root)])
+        return asked[0]
+
+    def test_mathlib_under_the_manifests_packages_directory(self) -> None:
+        (self.root / "vendor/.lake/packages/mathlib").mkdir(parents=True)
+        mathlib = {"type": "git", "name": "mathlib", "url": "https://example.invalid/mathlib4", "subDir": None,
+                   "rev": "0" * 40, "inputRev": "main"}
+        self.assertEqual(self.default_imports("vendor/.lake/packages", mathlib), ("Mathlib",))
+
+    def test_mathlib_as_a_path_dependency(self) -> None:
+        (self.tmp / "mathlib4").mkdir()
+        mathlib = {"type": "path", "name": "mathlib", "dir": "../mathlib4"}
+        self.assertEqual(self.default_imports(".lake/packages", mathlib), ("Mathlib",))
+
+    def test_init_when_the_checkout_has_no_mathlib(self) -> None:
+        self.assertEqual(self.default_imports(".lake/packages"), ("Init",))
 
 
 def _has_lean() -> bool:

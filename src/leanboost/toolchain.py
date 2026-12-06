@@ -134,16 +134,16 @@ def link_lean_dynamic(
     subprocess.run(cmd, env=env, check=True)
 
 
-# Lake's `Mathlib:shared` facet output and its dependencies' libraries, in load order.
+# Lake's `Mathlib:shared` facet output and its dependencies' libraries, in load order: (package, library).
 _MATHLIB_SHARED = (
-    "batteries/.lake/build/lib/libbatteries_Batteries.so",
-    "Qq/.lake/build/lib/libQq_Qq.so",
-    "aesop/.lake/build/lib/libaesop_Aesop.so",
-    "plausible/.lake/build/lib/libplausible_Plausible.so",
-    "proofwidgets/.lake/build/lib/libproofwidgets_ProofWidgets.so",
-    "importGraph/.lake/build/lib/libimportGraph_ImportGraph.so",
-    "LeanSearchClient/.lake/build/lib/libLeanSearchClient_LeanSearchClient.so",
-    "mathlib/.lake/build/lib/libmathlib_Mathlib.so",
+    ("batteries", "Batteries"),
+    ("Qq", "Qq"),
+    ("aesop", "Aesop"),
+    ("plausible", "Plausible"),
+    ("proofwidgets", "ProofWidgets"),
+    ("importGraph", "ImportGraph"),
+    ("LeanSearchClient", "LeanSearchClient"),
+    ("mathlib", "Mathlib"),
 )
 
 
@@ -155,7 +155,7 @@ def discover_native_preload(
     """The native Mathlib libraries to `LD_PRELOAD` into a worker, so tactics run compiled code, if built.
 
     `LEANBOOST_NATIVE_PRELOAD` names them explicitly (colon separated); `LEANBOOST_NO_NATIVE=1` turns this off.
-    Otherwise they come from a `lake build Mathlib:shared` under the project's `.lake/packages`.
+    Otherwise they come from a `lake build Mathlib:shared`, which leaves each in its package's own directory.
     """
     e = os.environ if env is None else env
     if e.get("LEANBOOST_NO_NATIVE") == "1":
@@ -164,10 +164,12 @@ def discover_native_preload(
         return explicit.strip() or None
     if project_dir is None:
         return None
-    pkgs = Path(project_dir) / ".lake" / "packages"
-    if not (pkgs / _MATHLIB_SHARED[-1]).is_file():
-        return None
-    return ":".join(str(pkgs / r) for r in _MATHLIB_SHARED if (pkgs / r).is_file())
+    built = {}
+    for pkg, lib in _MATHLIB_SHARED:
+        d = dependency_dir(Path(project_dir), pkg)
+        if d is not None and (so := d / ".lake" / "build" / "lib" / f"lib{pkg}_{lib}.so").is_file():
+            built[pkg] = str(so)
+    return ":".join(built.values()) if "mathlib" in built else None
 
 
 @dataclass(frozen=True)
@@ -230,6 +232,12 @@ def dependency_dirs(checkout: Path) -> list[tuple[str, Path]]:
         return sorted(out)
     except (OSError, ValueError, KeyError, TypeError):
         return [(d.name, d) for d in sorted((checkout / ".lake" / "packages").glob("*")) if d.is_dir()]
+
+
+def dependency_dir(checkout: Path, name: str) -> Path | None:
+    """The directory of `checkout`'s Lake dependency `name`, if it is there: the manifest lists a dependency
+    before Lake has fetched it."""
+    return next((d for n, d in dependency_dirs(checkout) if n == name and d.is_dir()), None)
 
 
 def checkout_context(checkout: Path, imports: tuple[str, ...]) -> LeanContext:
