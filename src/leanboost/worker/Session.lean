@@ -99,6 +99,8 @@ structure CmdCheckpoint where
   tactics      : Nat
   tokens       : Nat
   decls        : Array String
+  /-- The attributes the command applies, as `commandAttrs` spells them. -/
+  attrs        : Array String
   preview      : String
   cmdSlice    : String
   parserAfter : Parser.ModuleParserState
@@ -370,8 +372,6 @@ structure TargetElab where
   startLine : Nat
   endLine   : Nat
 
-/-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
-`staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
 partial def countSyntaxTokens : Syntax → Nat
   | .missing => 0
   | .atom _ val => if val.trimAscii.isEmpty then 0 else 1
@@ -387,6 +387,39 @@ def countTacticSteps (trees : List InfoTree) : Nat := Id.run do
         seen := seen.insert (p0.line, p0.column, p1.line, p1.column)
   return seen.size
 
+def collapseWhitespace (s : String) : String := Id.run do
+  let mut out := ""
+  let mut gap := false
+  for c in s.toList do
+    if c.isWhitespace then
+      gap := true
+    else
+      if gap && !out.isEmpty then
+        out := out.push ' '
+      gap := false
+      out := out.push c
+  return out
+
+/-- The attributes a command applies, as written: each `@[...]` instance among the modifiers of a declaration
+it declares (`theorem`, or a command that reuses its modifiers, such as Mathlib's `lemma`), and each
+`attribute [...] ids` command whole, since that names its targets. -/
+partial def commandAttrs (src : String) (stx : Syntax) : Array String :=
+  go stx #[]
+where
+  text (s : Syntax) : String :=
+    match s.getPos?, s.getTailPos? with
+    | some p, some q => collapseWhitespace (sliceBytes src p.byteIdx q.byteIdx)
+    | _, _ => ""
+  instances (s : Syntax) (acc : Array String) : Array String :=
+    if s.isOfKind ``Lean.Parser.Term.attrInstance then acc.push (text s)
+    else s.getArgs.foldl (fun a c => instances c a) acc
+  go (s : Syntax) (acc : Array String) : Array String :=
+    if s.isOfKind ``Lean.Parser.Command.attribute then acc.push (text s)
+    else if s.isOfKind ``Lean.Parser.Command.declModifiers then instances s acc
+    else s.getArgs.foldl (fun a c => go c a) acc
+
+/-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
+`staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
 def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Parser.ModuleParserState)
     (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) : IO (CmdCheckpoint × List InfoTree) := do
   let startB := pstate.pos.byteIdx
@@ -404,6 +437,7 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     tactics := countTacticSteps step.trees
     tokens := countSyntaxTokens step.stx
     decls := declNamesAdded cstate.env step.stateAfter.env
+    attrs := commandAttrs fullText step.stx
     preview := previewLine slice
     cmdSlice := slice
     parserAfter := step.parserAfter
@@ -842,7 +876,8 @@ through the statement-only stubs that a `module` file imports theorems as. -/
 def declAxioms (env : Environment) (n : Name) : Array String :=
   (Id.run ((collectAxioms n : StateM Environment (Array Name)).run' env)).map toString |>.qsort (· < ·)
 
-def extractInterface (baseEnv finalEnv : Environment) : Array Json := Id.run do
+def extractInterface (baseEnv finalEnv : Environment) (attrsOf : Std.HashMap String (Array String)) :
+    Array Json := Id.run do
   let kenv := finalEnv.toKernelEnv
   let mut items : Array (String × Json) := #[]
   for (n, ci) in kenv.constants.map₂.toList do
@@ -877,6 +912,7 @@ def extractInterface (baseEnv finalEnv : Environment) : Array Json := Id.run do
       ("alpha_type_hash", Json.str alphaH),
       ("norm_type_hash", Json.str normH),
       ("value_hash", valHashJson),
+      ("attrs", Json.arr (((attrsOf.getD nameStr #[]).qsort (· < ·)).map Json.str)),
       ("axioms", Json.arr (axioms.map Json.str))
     ]
     items := items.push (nameStr, obj)
@@ -888,6 +924,7 @@ def runInterfaceChild
     (pstate0 : Parser.ModuleParserState)
     (cstate0 : Command.State)
     (baseEnv : Environment)
+    (prefixAttrs : Array (Array String × Array String))
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
   leanboostResetTaskManager
@@ -895,16 +932,27 @@ def runInterfaceChild
   let mut pstate := pstate0
   let mut cstate := cstate0
   let mut allDiags := prefixDiags
+  let mut cmdAttrs := prefixAttrs
   let mut steps := 0
   while true do
     let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+    cmdAttrs := cmdAttrs.push (declNamesAdded cstate.env step.stateAfter.env, commandAttrs ictx.input step.stx)
     allDiags := allDiags ++ step.diags
     pstate := step.parserAfter
     cstate := cleanStateForCache step.stateAfter
     steps := steps + 1
     if step.isTerm then
       break
-  let decls := extractInterface baseEnv cstate.env
+  -- A command that declares nothing (an `attribute` command) applies its attributes at file level.
+  let mut attrsOf : Std.HashMap String (Array String) := {}
+  let mut attrCmds : Array String := #[]
+  for (names, attrs) in cmdAttrs do
+    if names.isEmpty then
+      attrCmds := attrCmds ++ attrs
+    else
+      for n in names do
+        attrsOf := attrsOf.insert n (attrsOf.getD n #[] ++ attrs)
+  let decls := extractInterface baseEnv cstate.env attrsOf
   let t1 ← IO.monoNanosNow
   let hasErr := allDiags.any (fun d => d.severity == "error")
   writeResponse respPath <| Json.mkObj [
@@ -913,6 +961,7 @@ def runInterfaceChild
     ("child_steps", toJson steps),
     ("child_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
     ("declarations", Json.arr decls),
+    ("attribute_commands", Json.arr ((attrCmds.qsort (· < ·)).map Json.str)),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
   leanboostExitNow 0
@@ -1596,7 +1645,8 @@ unsafe def main (_ : List String) : IO Unit := do
       let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
       let cpid ← leanboostFork
       if cpid == 0 then
-        runInterfaceChild ictx pstateStart cstateStart fileBase.env prefDiags respPath
+        runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs)) prefDiags
+          respPath
       reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
     | "goals", some lineNo | "try", some lineNo =>
       -- The target is the first command that ends after `lineNo` (its successor starts later).

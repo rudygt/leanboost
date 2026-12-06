@@ -2,8 +2,8 @@
 
 - `compare_interface(baseline, candidate)` checks that every public (`visibility == "user"`)
   declaration in `baseline` still exists in `candidate` with the same kind, universe parameters,
-  alpha-equivalent type (preserving `BinderInfo`), non-theorem value hash, and no newly added
-  axioms (and never `sorryAx`).
+  alpha-equivalent type (preserving `BinderInfo`), non-theorem value hash, attributes, and no newly
+  added axioms (and never `sorryAx`), and that the file's `attribute [...]` commands are unchanged.
 - `compare_profile(baseline, candidate)` reports total and per-declaration elaboration time and
   deterministic heartbeat deltas.
 """
@@ -75,6 +75,13 @@ def compare_interface(
                 "detail": f"non-theorem ({b.get('kind')}) body changed",
             })
 
+        if c.get("attrs") != b.get("attrs"):
+            violations.append({
+                "kind": "attrs_changed",
+                "decl": name,
+                "detail": f"{b.get('attrs')} -> {c.get('attrs')}",
+            })
+
         base_ax = set(b.get("axioms") or [])
         cand_ax = set(c.get("axioms") or [])
         new_ax = sorted(cand_ax - base_ax)
@@ -84,6 +91,13 @@ def compare_interface(
                 "decl": name,
                 "detail": f"added axiom(s): {', '.join(new_ax)}",
             })
+
+    if candidate.get("attribute_commands") != baseline.get("attribute_commands"):
+        violations.append({
+            "kind": "attribute_commands_changed",
+            "decl": None,
+            "detail": f"{baseline.get('attribute_commands')} -> {candidate.get('attribute_commands')}",
+        })
 
     # Never allow `sorryAx` in any declaration (public or private) unless baseline already had it on that decl.
     base_all = {d["name"]: d for d in baseline.get("declarations") or []}
