@@ -680,6 +680,20 @@ class FileSessionPool:
             payload["col"] = int(col)
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
 
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 300.0) -> dict[str, Any]:
+        p = file_path.resolve()
+        payload: dict[str, Any] = {"op": "profile", "file_path": str(p), "fresh": bool(fresh)}
+        return self._restoring_imports(
+            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True
+        )
+
+    def interface(self, file_path: Path, *, timeout: float = 300.0) -> dict[str, Any]:
+        p = file_path.resolve()
+        payload: dict[str, Any] = {"op": "interface", "file_path": str(p)}
+        return self._restoring_imports(
+            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True
+        )
+
     def statement_key(
         self,
         statement: str,
@@ -946,6 +960,17 @@ def serve_daemon(
                         str(req["tactic"]),
                         col=int(req["col"]) if req.get("col") is not None else None,
                         timeout=float(req.get("timeout", 10.0)),
+                    )
+                elif op == "profile":
+                    res = pool.profile(
+                        Path(req["file_path"]),
+                        fresh=bool(req.get("fresh", False)),
+                        timeout=float(req.get("timeout", 300.0)),
+                    )
+                elif op == "interface":
+                    res = pool.interface(
+                        Path(req["file_path"]),
+                        timeout=float(req.get("timeout", 300.0)),
                     )
                 elif op == "statement_key":
                     fp = Path(req["file_path"]) if req.get("file_path") else None
@@ -1261,6 +1286,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_try.add_argument("--session-dir", default=None)
     p_try.add_argument("--json", action="store_true")
 
+    p_profile = sub.add_parser("profile", help="Per-command elaboration time and deterministic heartbeats")
+    p_profile.add_argument("file")
+    p_profile.add_argument("--top", type=int, default=15)
+    p_profile.add_argument("--sort", choices=("heartbeats", "time", "tactics", "tokens"), default="heartbeats")
+    p_profile.add_argument("--fresh", action="store_true",
+                           help="re-elaborate every command from scratch in a forked child (warm imports)")
+    p_profile.add_argument("--baseline", default=None, help="compare against a saved profile JSON")
+    p_profile.add_argument("--save", default=None, help="write the raw profile JSON to this path")
+    p_profile.add_argument("--timeout", type=float, default=300.0)
+    p_profile.add_argument("--root", default=None)
+    p_profile.add_argument("--session-dir", default=None)
+    p_profile.add_argument("--json", action="store_true")
+
+    p_fidelity = sub.add_parser("fidelity", help="Snapshot or verify a file's public semantic interface and axioms")
+    p_fidelity.add_argument("file")
+    p_fidelity.add_argument("--save", default=None, help="save the interface snapshot JSON to this path")
+    p_fidelity.add_argument("--baseline", default=None, help="verify against a saved baseline interface JSON")
+    p_fidelity.add_argument("--strict-binder-names", action="store_true")
+    p_fidelity.add_argument("--forbid-added-public", action="store_true")
+    p_fidelity.add_argument("--timeout", type=float, default=300.0)
+    p_fidelity.add_argument("--root", default=None)
+    p_fidelity.add_argument("--session-dir", default=None)
+    p_fidelity.add_argument("--json", action="store_true")
+
     return ap
 
 
@@ -1298,6 +1347,14 @@ def main(argv: list[str] | None = None) -> int:
         return cli_goals(args)
     if args.cmd == "try":
         return cli_try(args)
+    if args.cmd == "profile":
+        from .fidelity import cli_profile
+
+        return cli_profile(args)
+    if args.cmd == "fidelity":
+        from .fidelity import cli_fidelity
+
+        return cli_fidelity(args)
     return 2
 
 

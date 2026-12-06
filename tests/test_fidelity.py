@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from leanboost.fidelity import compare_interface, compare_profile
+from leanboost.session import FileSessionPool
+from leanboost.toolchain import find_lean_sysroot
+
+
+def _has_lean() -> bool:
+    try:
+        find_lean_sysroot()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _decl(
+    name: str,
+    *,
+    kind: str = "theorem",
+    visibility: str = "user",
+    level_params: list[str] | None = None,
+    raw_type_hash: str = "r1",
+    alpha_type_hash: str = "a1",
+    norm_type_hash: str = "n1",
+    value_hash: str | None = None,
+    axioms: list[str] | None = None,
+) -> dict:
+    return {
+        "name": name,
+        "raw_name": name,
+        "visibility": visibility,
+        "kind": kind,
+        "level_params": level_params or [],
+        "raw_type_hash": raw_type_hash,
+        "alpha_type_hash": alpha_type_hash,
+        "norm_type_hash": norm_type_hash,
+        "value_hash": value_hash,
+        "axioms": axioms or [],
+    }
+
+
+class TestCompareInterface(unittest.TestCase):
+    def test_identical_interface_and_private_helper_addition_pass(self) -> None:
+        base = {"ok": True, "declarations": [_decl("foo", axioms=["propext"]), _decl("bar", kind="def", value_hash="v1")]}
+        cand = {
+            "ok": True,
+            "declarations": [
+                _decl("foo", axioms=[]),  # dropping an axiom is allowed
+                _decl("bar", kind="def", value_hash="v1"),
+                _decl("helper", visibility="priv", axioms=["propext"]),
+            ],
+        }
+        v = compare_interface(base, cand)
+        self.assertTrue(v["ok"], v)
+        self.assertEqual(v["violations"], [])
+
+    def test_rejects_type_change_missing_decl_def_value_change_and_new_axioms(self) -> None:
+        base = {
+            "ok": True,
+            "declarations": [
+                _decl("t1", alpha_type_hash="a1", norm_type_hash="n1"),
+                _decl("t2"),
+                _decl("d1", kind="def", value_hash="v1"),
+                _decl("t3", axioms=[]),
+            ],
+        }
+        cand = {
+            "ok": True,
+            "declarations": [
+                _decl("t1", alpha_type_hash="a2", norm_type_hash="n1"),
+                # t2 missing
+                _decl("d1", kind="def", value_hash="v2"),
+                _decl("t3", axioms=["Classical.choice"]),
+                _decl("priv_sorry", visibility="priv", axioms=["sorryAx"]),
+            ],
+        }
+        v = compare_interface(base, cand)
+        self.assertFalse(v["ok"])
+        kinds = {(x["kind"], x["decl"]) for x in v["violations"]}
+        self.assertIn(("type_changed", "t1"), kinds)
+        self.assertIn(("missing_decl", "t2"), kinds)
+        self.assertIn(("value_changed", "d1"), kinds)
+        self.assertIn(("new_axioms", "t3"), kinds)
+        self.assertIn(("sorry_introduced", "priv_sorry"), kinds)
+
+
+class TestCompareProfile(unittest.TestCase):
+    def test_computes_speedups_and_decl_deltas(self) -> None:
+        base = {
+            "ok": True,
+            "total_elab_ms": 200.0,
+            "total_heartbeats": 10000,
+            "total_tactics": 20,
+            "total_tokens": 120,
+            "total_lines": 15,
+            "commands": [
+                {"start_line": 1, "end_line": 3, "decls": ["a"], "elab_ms": 150.0, "heartbeats": 8000, "tactics": 15, "tokens": 90},
+                {"start_line": 5, "end_line": 7, "decls": ["b"], "elab_ms": 50.0, "heartbeats": 2000, "tactics": 5, "tokens": 30},
+            ],
+        }
+        cand = {
+            "ok": True,
+            "total_elab_ms": 100.0,
+            "total_heartbeats": 5000,
+            "total_tactics": 10,
+            "total_tokens": 70,
+            "total_lines": 9,
+            "commands": [
+                {"start_line": 1, "end_line": 3, "decls": ["a"], "elab_ms": 50.0, "heartbeats": 3000, "tactics": 5, "tokens": 40},
+                {"start_line": 5, "end_line": 7, "decls": ["b"], "elab_ms": 50.0, "heartbeats": 2000, "tactics": 5, "tokens": 30},
+            ],
+        }
+        diff = compare_profile(base, cand)
+        self.assertEqual(diff["speedup_ms"], 2.0)
+        self.assertEqual(diff["speedup_heartbeats"], 2.0)
+        self.assertEqual(diff["delta_heartbeats"], -5000)
+        self.assertEqual(diff["delta_tactics"], -10)
+        self.assertEqual(diff["delta_tokens"], -50)
+        self.assertTrue(diff["pareto_simpler"])
+        self.assertEqual(len(diff["decl_deltas"]), 1)
+        self.assertEqual(diff["decl_deltas"][0]["decl"], "a")
+
+        # Anti-golf guardrail: fewer tactics but >5% heartbeat regression is NOT pareto_simpler.
+        slow_golf = dict(cand, total_heartbeats=12000)
+        self.assertFalse(compare_profile(base, slow_golf)["pareto_simpler"])
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestProfileAndFidelityWithLean(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="leanboost-fidelity-"))
+        cls.pool = FileSessionPool(root=cls.tmp, max_open=2, lean_options={})
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.pool.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_profile_warm_and_fresh_report_heartbeats_and_decls(self) -> None:
+        f = self.tmp / "Prof.lean"
+        src = (
+            "def myVal : Nat := 2 + 2\n\n"
+            "theorem slowOne (n : Nat) : n + 0 + 0 = n := by\n  simp\n\n"
+            "theorem tailOne : True := trivial\n"
+        )
+        f.write_text(src, encoding="utf-8")
+        p1 = self.pool.profile(f)
+        self.assertTrue(p1["ok"], p1)
+        self.assertGreater(p1["total_heartbeats"], 0)
+        decls = [d for c in p1["commands"] for d in c["decls"]]
+        self.assertEqual(decls, ["myVal", "slowOne", "tailOne"])
+
+        # Edit slowOne's proof: warm profile re-times slowOne (cached=False) and keeps myVal cached.
+        f.write_text(src.replace("  simp\n", "  omega\n"), encoding="utf-8")
+        p2 = self.pool.profile(f)
+        self.assertTrue(p2["ok"], p2)
+        by_decl = {c["decls"][0]: c for c in p2["commands"] if c["decls"]}
+        self.assertTrue(by_decl["myVal"]["cached"])
+        self.assertFalse(by_decl["slowOne"]["cached"])
+
+        # Fresh profile elaborates all commands from scratch with virtually identical heartbeats.
+        pf = self.pool.profile(f, fresh=True)
+        self.assertTrue(pf["ok"], pf)
+        self.assertTrue(all(not c["cached"] for c in pf["commands"]))
+        self.assertAlmostEqual(pf["total_heartbeats"], p2["total_heartbeats"], delta=max(50, int(0.01 * pf["total_heartbeats"])))
+
+    def test_semicolon_golfing_does_not_cheat_tactics_or_tokens(self) -> None:
+        f = self.tmp / "Simplify.lean"
+        verbose = (
+            "theorem addComm (a b : Nat) : a + b = b + a := by\n"
+            "  have h1 : a + b = a + b := rfl\n"
+            "  rw [h1]\n"
+            "  exact Nat.add_comm a b\n"
+        )
+        golfed = (
+            "theorem addComm (a b : Nat) : a + b = b + a := by"
+            " have h1 : a + b = a + b := rfl; rw [h1]; exact Nat.add_comm a b\n"
+        )
+        simpler = "theorem addComm (a b : Nat) : a + b = b + a := Nat.add_comm a b\n"
+
+        f.write_text(verbose, encoding="utf-8")
+        p_base = self.pool.profile(f, fresh=True)
+        self.assertTrue(p_base["ok"], p_base)
+        self.assertGreaterEqual(p_base["total_tactics"], 3)
+
+        # Semicolon-packing onto 1 line cuts lines, NOT tactics or tokens!
+        f.write_text(golfed, encoding="utf-8")
+        p_golf = self.pool.profile(f, fresh=True)
+        d_golf = compare_profile(p_base, p_golf)
+        self.assertLess(d_golf["delta_lines"], 0)
+        self.assertGreaterEqual(d_golf["delta_tactics"], 0)
+        self.assertGreaterEqual(d_golf["delta_tokens"], 0)
+        self.assertFalse(d_golf["pareto_simpler"])
+
+        # True simplification cuts tactics, tokens, and heartbeats.
+        f.write_text(simpler, encoding="utf-8")
+        p_simp = self.pool.profile(f, fresh=True)
+        d_simp = compare_profile(p_base, p_simp)
+        self.assertLess(d_simp["delta_tactics"], 0)
+        self.assertLess(d_simp["delta_tokens"], 0)
+        self.assertTrue(d_simp["pareto_simpler"], d_simp)
+
+    def test_interface_fidelity_accepts_proof_refactor_and_rejects_sorry_and_axiom_after_splice(self) -> None:
+        f = self.tmp / "Fidelity.lean"
+        base_src = (
+            "def f (n : Nat) : Nat := n + 1\n\n"
+            "theorem t1 (n : Nat) : f n = 1 + n := by\n  simp [f, Nat.add_comm]\n\n"
+            "theorem t2 : True := trivial\n"
+        )
+        f.write_text(base_src, encoding="utf-8")
+        base_iface = self.pool.interface(f)
+        self.assertTrue(base_iface["ok"], base_iface)
+
+        # Equivalent proof optimization + private helper: PASS.
+        opt_src = (
+            "def f (n : Nat) : Nat := n + 1\n\n"
+            "private theorem helper (n : Nat) : n + 1 = 1 + n := Nat.add_comm n 1\n\n"
+            "theorem t1 (n : Nat) : f n = 1 + n := helper n\n\n"
+            "theorem t2 : True := trivial\n"
+        )
+        f.write_text(opt_src, encoding="utf-8")
+        opt_iface = self.pool.interface(f)
+        self.assertTrue(compare_interface(base_iface, opt_iface)["ok"], opt_iface)
+
+        # Introduce Classical.choice into t1 after warming with a proof edit that splices t2: FAIL.
+        ax_src = base_src.replace("  simp [f, Nat.add_comm]\n", "  exact Classical.choice ⟨Nat.add_comm n 1⟩\n")
+        f.write_text(ax_src, encoding="utf-8")
+        self.pool.check(f)  # may splice t2 with staleProofs
+        ax_iface = self.pool.interface(f)
+        self.assertTrue(ax_iface["ok"], ax_iface)
+        v_ax = compare_interface(base_iface, ax_iface)
+        self.assertFalse(v_ax["ok"], v_ax)
+        self.assertEqual({x["kind"] for x in v_ax["violations"]}, {"new_axioms"})
+
+        # Introduce sorry: FAIL.
+        f.write_text(base_src.replace("  simp [f, Nat.add_comm]\n", "  sorry\n"), encoding="utf-8")
+        v_sorry = compare_interface(base_iface, self.pool.interface(f))
+        self.assertFalse(v_sorry["ok"], v_sorry)
+        self.assertTrue(any(x["kind"] in ("new_axioms", "sorry_introduced") for x in v_sorry["violations"]))
+
+        # Change def body: FAIL.
+        f.write_text(base_src.replace("n + 1", "1 + n"), encoding="utf-8")
+        v_def = compare_interface(base_iface, self.pool.interface(f))
+        self.assertFalse(v_def["ok"], v_def)
+        self.assertTrue(any(x["kind"] == "value_changed" and x["decl"] == "f" for x in v_def["violations"]))

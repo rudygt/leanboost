@@ -92,6 +92,14 @@ structure CmdCheckpoint where
   startByte   : Nat
   endByte     : Nat
   endLine     : Nat
+  cmdStartLine : Nat
+  cmdEndLine   : Nat
+  elabMs       : Float
+  heartbeats   : Nat
+  tactics      : Nat
+  tokens       : Nat
+  decls        : Array String
+  preview      : String
   cmdSlice    : String
   parserAfter : Parser.ModuleParserState
   stateAfter  : Command.State
@@ -176,6 +184,8 @@ structure StepResult where
   stateAfter  : Command.State
   diags       : Array DiagEntry
   trees       : List InfoTree
+  elabMs      : Float
+  heartbeats  : Nat
 
 /-- Elaborate exactly one command starting from `(pstate, cmdState)`. Linters such as
 `unusedVariables` read the command's info trees, so a check that should match `lean` enables them;
@@ -188,6 +198,8 @@ def stepOneCommand
     (pstate : Parser.ModuleParserState)
     (cmdState : Command.State)
     (enableInfo : Bool := false) : IO StepResult := do
+  let t0 ← IO.monoNanosNow
+  let hb0 ← IO.getNumHeartbeats
   let (stx, parserAfter, parseMsgs) := peekNextCommand ictx pstate cmdState
   let initState := { cmdState with
     messages := {}
@@ -201,13 +213,17 @@ def stepOneCommand
     commands := #[stx]
   }
   let (_, fst') ← ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
+  let hb1 ← IO.getNumHeartbeats
+  let t1 ← IO.monoNanosNow
   let stAfter := fst'.commandState
   let mut diags : Array DiagEntry := #[]
   for m in (parseMsgs ++ stAfter.messages).toList do
     diags := diags.push (← messageToDiag m)
   return {
     isTerm := Parser.isTerminalCommand stx, stx, parserAfter
-    stateAfter := stAfter, diags, trees := stAfter.infoState.trees.toList }
+    stateAfter := stAfter, diags, trees := stAfter.infoState.trees.toList
+    elabMs := (t1 - t0).toFloat / 1000000.0
+    heartbeats := hb1 - hb0 }
 
 /-! ## Checkpoints: prefix reuse, proof-only edits, advancement -/
 
@@ -281,11 +297,23 @@ def countNewlines (s : String) : Nat := s.foldl (fun n c => if c == '\n' then n 
 def shiftDiag (dLine : Int) (d : DiagEntry) : DiagEntry :=
   { d with line := (d.line + dLine).toNat, endLine := (d.endLine + dLine).toNat }
 
+def previewLine (slice : String) : String := Id.run do
+  for line in slice.splitOn "\n" do
+    let s := line.trimAscii.toString
+    if !s.isEmpty && !s.startsWith "--" then
+      return String.ofList (s.toList.take 80)
+  return ""
+
+def declNamesAdded (before after : Environment) : Array String :=
+  (addedConstants before after).map fun (n, _) => ((privateToUserName? n).getD n).toString
+
 def CmdCheckpoint.shift (cp : CmdCheckpoint) (dByte dLine : Int) : CmdCheckpoint :=
   { cp with
     startByte := (cp.startByte + dByte).toNat
     endByte := (cp.endByte + dByte).toNat
     endLine := (cp.endLine + dLine).toNat
+    cmdStartLine := (cp.cmdStartLine + dLine).toNat
+    cmdEndLine := (cp.cmdEndLine + dLine).toNat
     parserAfter := { cp.parserAfter with pos := ⟨(cp.parserAfter.pos.byteIdx + dByte).toNat⟩ }
     diags := cp.diags.map (shiftDiag dLine) }
 
@@ -344,16 +372,40 @@ structure TargetElab where
 
 /-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
 `staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
+partial def countSyntaxTokens : Syntax → Nat
+  | .missing => 0
+  | .atom _ val => if val.trimAscii.isEmpty then 0 else 1
+  | .ident .. => 1
+  | .node _ _ args => args.foldl (fun acc a => acc + countSyntaxTokens a) 0
+
+def countTacticSteps (trees : List InfoTree) : Nat := Id.run do
+  let mut seen : Std.HashSet (Nat × Nat × Nat × Nat) := {}
+  for t in trees do
+    for (i, ctx, _) in t.findTacticNodes do
+      if i.isSubstantive then
+        let (p0, p1) := ctx.fileMap.stxRange i.stx
+        seen := seen.insert (p0.line, p0.column, p1.line, p1.column)
+  return seen.size
+
 def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Parser.ModuleParserState)
     (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) : IO (CmdCheckpoint × List InfoTree) := do
   let startB := pstate.pos.byteIdx
   let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
   let endB := step.parserAfter.pos.byteIdx
+  let slice := sliceBytes fullText startB endB
   let id ← nextId.modifyGet fun n => (n, n + 1)
   let cp : CmdCheckpoint := {
     id, startByte := startB, endByte := endB
     endLine := (ictx.fileMap.toPosition step.parserAfter.pos).line
-    cmdSlice := sliceBytes fullText startB endB
+    cmdStartLine := (ictx.fileMap.toPosition (step.stx.getPos?.getD pstate.pos)).line
+    cmdEndLine := (ictx.fileMap.toPosition (step.stx.getTailPos?.getD step.parserAfter.pos)).line
+    elabMs := step.elabMs
+    heartbeats := step.heartbeats
+    tactics := countTacticSteps step.trees
+    tokens := countSyntaxTokens step.stx
+    decls := declNamesAdded cstate.env step.stateAfter.env
+    preview := previewLine slice
+    cmdSlice := slice
     parserAfter := step.parserAfter
     stateAfter := cleanStateForCache step.stateAfter
     diags := step.diags
@@ -669,6 +721,219 @@ def writeResponse (respPath : System.FilePath) (out : Json) : IO Unit := do
   let tmp := respPath.withExtension "tmp"
   IO.FS.writeFile tmp (toString out ++ "\n")
   IO.FS.rename tmp respPath
+
+structure CmdProfile where
+  startLine  : Nat
+  endLine    : Nat
+  decls      : Array String
+  preview    : String
+  elabMs     : Float
+  heartbeats : Nat
+  tactics    : Nat
+  tokens     : Nat
+  hasErrors  : Bool
+  cached     : Bool
+
+def CmdProfile.encodeJson (p : CmdProfile) : Json :=
+  let lines := if p.endLine >= p.startLine then p.endLine - p.startLine + 1 else 0
+  Json.mkObj [
+    ("start_line", toJson p.startLine),
+    ("end_line", toJson p.endLine),
+    ("lines", toJson lines),
+    ("decls", Json.arr (p.decls.map Json.str)),
+    ("preview", Json.str p.preview),
+    ("elab_ms", toJson p.elabMs),
+    ("heartbeats", toJson p.heartbeats),
+    ("tactics", toJson p.tactics),
+    ("tokens", toJson p.tokens),
+    ("has_errors", Json.bool p.hasErrors),
+    ("cached", Json.bool p.cached)
+  ]
+
+def CmdCheckpoint.toProfile (cp : CmdCheckpoint) (cached : Bool) : CmdProfile :=
+  { startLine := cp.cmdStartLine
+    endLine := cp.cmdEndLine
+    decls := cp.decls
+    preview := cp.preview
+    elabMs := cp.elabMs
+    heartbeats := cp.heartbeats
+    tactics := cp.tactics
+    tokens := cp.tokens
+    hasErrors := cp.diags.any (·.severity == "error")
+    cached }
+
+def runProfileChild
+    (ictx : Parser.InputContext)
+    (fullText : String)
+    (pstate0 : Parser.ModuleParserState)
+    (cstate0 : Command.State)
+    (prefixDiags : Array DiagEntry)
+    (prefixProfs : Array CmdProfile)
+    (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  let t0 ← IO.monoNanosNow
+  let mut pstate := pstate0
+  let mut cstate := cstate0
+  let mut allDiags := prefixDiags
+  let mut profs := prefixProfs
+  let mut steps := 0
+  while true do
+    let startB := pstate.pos.byteIdx
+    let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+    let endB := step.parserAfter.pos.byteIdx
+    allDiags := allDiags ++ step.diags
+    if !step.isTerm then
+      let slice := sliceBytes fullText startB endB
+      profs := profs.push {
+        startLine := (ictx.fileMap.toPosition (step.stx.getPos?.getD pstate.pos)).line
+        endLine := (ictx.fileMap.toPosition (step.stx.getTailPos?.getD step.parserAfter.pos)).line
+        decls := declNamesAdded cstate.env step.stateAfter.env
+        preview := previewLine slice
+        elabMs := step.elabMs
+        heartbeats := step.heartbeats
+        tactics := countTacticSteps step.trees
+        tokens := countSyntaxTokens step.stx
+        hasErrors := step.diags.any (·.severity == "error")
+        cached := false
+      }
+    pstate := step.parserAfter
+    cstate := cleanStateForCache step.stateAfter
+    steps := steps + 1
+    if step.isTerm then
+      break
+  let t1 ← IO.monoNanosNow
+  let hasErr := allDiags.any (fun d => d.severity == "error")
+  let totalElabMs := profs.foldl (fun acc p => acc + p.elabMs) 0.0
+  let totalHeartbeats := profs.foldl (fun acc p => acc + p.heartbeats) 0
+  let totalTactics := profs.foldl (fun acc p => acc + p.tactics) 0
+  let totalTokens := profs.foldl (fun acc p => acc + p.tokens) 0
+  let totalLines := profs.foldl (fun acc p => acc + (if p.endLine >= p.startLine then p.endLine - p.startLine + 1 else 0)) 0
+  writeResponse respPath <| Json.mkObj [
+    ("ok", Json.bool (!hasErr)),
+    ("has_errors", Json.bool hasErr),
+    ("total_elab_ms", toJson totalElabMs),
+    ("total_heartbeats", toJson totalHeartbeats),
+    ("total_tactics", toJson totalTactics),
+    ("total_tokens", toJson totalTokens),
+    ("total_lines", toJson totalLines),
+    ("child_steps", toJson steps),
+    ("child_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
+    ("commands", Json.arr (profs.map CmdProfile.encodeJson)),
+    ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
+  ]
+  leanboostExitNow 0
+
+def constantKindName : ConstantInfo → String
+  | .axiomInfo _ => "axiom"
+  | .defnInfo _ => "def"
+  | .thmInfo _ => "theorem"
+  | .opaqueInfo _ => "opaque"
+  | .inductInfo _ => "inductive"
+  | .ctorInfo _ => "ctor"
+  | .recInfo _ => "rec"
+  | .quotInfo _ => "quot"
+
+def knownKernelAxioms : Array Name := #[
+  `propext, `Classical.choice, `Quot.sound, `sorryAx, `Lean.ofReduceBool, `Lean.trustCompiler
+]
+
+def collectDeclAxioms (kenv : Kernel.Environment) (isModule : Bool) (root : Name) : Array String := Id.run do
+  let mut visited : Std.HashSet Name := {}
+  let mut axioms : Array String := #[]
+  let mut stack : Array Name := #[root]
+  while !stack.isEmpty do
+    let n := stack.back!
+    stack := stack.pop
+    if visited.contains n then
+      continue
+    visited := visited.insert n
+    match kenv.find? n with
+    | some (.axiomInfo _) =>
+      -- In a `module` worker (`.exported` level), imported theorems appear as `.axiomInfo` stubs.
+      if !isModule || kenv.constants.map₂.contains n || knownKernelAxioms.contains n then
+        axioms := axioms.push n.toString
+    | some (.quotInfo _) =>
+      if n == ``Quot.sound then
+        axioms := axioms.push n.toString
+    | some ci =>
+      for c in ci.getUsedConstantsAsSet do
+        if !visited.contains c then
+          stack := stack.push c
+    | none => pure ()
+  return axioms.qsort (· < ·)
+
+def extractInterface (baseEnv finalEnv : Environment) (isModule : Bool) : Array Json := Id.run do
+  let kenv := finalEnv.toKernelEnv
+  let mut items : Array (String × Json) := #[]
+  for (n, ci) in kenv.constants.map₂.toList do
+    if baseEnv.contains n || isReservedName finalEnv n then
+      continue
+    let visibility := NormScan.classifyDecl n
+    if visibility == "aux" then
+      continue
+    let rawH := toString ((NormScan.hashDeclType ci.levelParams ci.type).run {}).1
+    let alphaTy := (NormScan.alphaExprGo ci.type).run {} |>.1
+    let alphaH := toString ((NormScan.hashDeclType ci.levelParams alphaTy).run {}).1
+    let normH := NormScan.computeNormKey ci.levelParams ci.type
+    let valHashJson : Json :=
+      if ci.isTheorem then Json.null
+      else match ci.value? (allowOpaque := true) with
+        | some v =>
+          let av := (NormScan.alphaExprGo v).run {} |>.1
+          Json.str (toString ((NormScan.hashExpr128 av).run {}).1)
+        | none => Json.null
+    let axioms := collectDeclAxioms kenv isModule n
+    let nameStr := ((privateToUserName? n).getD n).toString
+    let obj := Json.mkObj [
+      ("name", Json.str nameStr),
+      ("raw_name", Json.str n.toString),
+      ("visibility", Json.str visibility),
+      ("kind", Json.str (constantKindName ci)),
+      ("level_params", Json.arr (ci.levelParams.toArray.map (Json.str ∘ Name.toString))),
+      ("raw_type_hash", Json.str rawH),
+      ("alpha_type_hash", Json.str alphaH),
+      ("norm_type_hash", Json.str normH),
+      ("value_hash", valHashJson),
+      ("axioms", Json.arr (axioms.map Json.str))
+    ]
+    items := items.push (nameStr, obj)
+  let sorted := items.qsort fun a b => a.1 < b.1
+  return sorted.map (·.2)
+
+def runInterfaceChild
+    (ictx : Parser.InputContext)
+    (pstate0 : Parser.ModuleParserState)
+    (cstate0 : Command.State)
+    (baseEnv : Environment)
+    (isModule : Bool)
+    (prefixDiags : Array DiagEntry)
+    (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  let t0 ← IO.monoNanosNow
+  let mut pstate := pstate0
+  let mut cstate := cstate0
+  let mut allDiags := prefixDiags
+  let mut steps := 0
+  while true do
+    let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+    allDiags := allDiags ++ step.diags
+    pstate := step.parserAfter
+    cstate := cleanStateForCache step.stateAfter
+    steps := steps + 1
+    if step.isTerm then
+      break
+  let decls := extractInterface baseEnv cstate.env isModule
+  let t1 ← IO.monoNanosNow
+  let hasErr := allDiags.any (fun d => d.severity == "error")
+  writeResponse respPath <| Json.mkObj [
+    ("ok", Json.bool (!hasErr)),
+    ("has_errors", Json.bool hasErr),
+    ("child_steps", toJson steps),
+    ("child_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
+    ("declarations", Json.arr decls),
+    ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
+  ]
+  leanboostExitNow 0
 
 def runCheckChild
     (ictx : Parser.InputContext)
@@ -1270,11 +1535,26 @@ unsafe def main (_ : List String) : IO Unit := do
       continue
 
     let fileBase := fileBaseState (str "module_name").toName
+    let freshProfile := op == "profile" && ((reqJson.getObjValAs? Bool "fresh").toOption.getD false)
+    if freshProfile then
+      let cpid ← leanboostFork
+      if cpid == 0 then
+        runProfileChild ictx fullText hdrParser fileBase headerDiags #[] respPath
+      reply (Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat),
+        ("cached_cmds", toJson 0), ("added_cmds", toJson 0), ("reused_cmds", toJson 0), ("sync_ms", toJson (0.0 : Float))])
+      continue
     let versions := cachedVersions fileCaches relPath
+    -- `interface` collects transitive axioms from every proof, so it cannot run on `staleProofs` states.
+    let opVersions :=
+      if op == "interface" then
+        versions.map fun v => { v with cps := v.cps.extract 0 ((v.cps.findIdx? (·.staleProofs)).getD v.cps.size) }
+      else
+        versions
+    let opAllowSplice := allowSplice && op != "interface"
     let targetLine? : Option Nat :=
       if op == "goals" || op == "try" then (reqJson.getObjValAs? Nat "line").toOption else none
     let tSync ← IO.monoNanosNow
-    let res ← syncCheckpoints ictx fullText relPath hdrParser fileBase versions targetLine? allowSplice nextId
+    let res ← syncCheckpoints ictx fullText relPath hdrParser fileBase opVersions targetLine? opAllowSplice nextId
     let tSynced ← IO.monoNanosNow
     -- A goals/try sync stops at its target. Stored as a version after an edit above the target, it
     -- would push out a version whose suffix the next check can still splice.
@@ -1306,6 +1586,35 @@ unsafe def main (_ : List String) : IO Unit := do
         tailJob? := some { pid := cpid, forkedAt := tFork, relPath, text := fullText, ictx
                            pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
                            staleProofs := cps.back?.any (·.staleProofs) }
+      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
+    | "profile", _ =>
+      let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) headerDiags
+      let mutableEnd := res.prefixKept + res.added
+      let mut prefProfs : Array CmdProfile := #[]
+      let mut idx := 0
+      for cp in cps do
+        if !cp.isTerminal then
+          let wasCached := idx < res.prefixKept || idx >= mutableEnd
+          prefProfs := prefProfs.push (cp.toProfile wasCached)
+        idx := idx + 1
+      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+      let tFork ← IO.monoNanosNow
+      let cpid ← leanboostFork
+      if cpid == 0 then
+        runProfileChild ictx fullText pstateStart cstateStart prefDiags prefProfs respPath
+      if stored then
+        tailJob? := some { pid := cpid, forkedAt := tFork, relPath, text := fullText, ictx
+                           pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
+                           staleProofs := cps.back?.any (·.staleProofs) }
+      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
+    | "interface", _ =>
+      let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) headerDiags
+      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+      let cpid ← leanboostFork
+      if cpid == 0 then
+        runInterfaceChild ictx pstateStart cstateStart fileBase.env hdrStx.isModule prefDiags respPath
       reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
     | "goals", some lineNo | "try", some lineNo =>
       -- The target is the first command that ends after `lineNo` (its successor starts later).

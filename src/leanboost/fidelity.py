@@ -1,0 +1,338 @@
+"""Semantic fidelity & per-command profiling helpers for Lean optimization loops.
+
+- `compare_interface(baseline, candidate)` checks that every public (`visibility == "user"`)
+  declaration in `baseline` still exists in `candidate` with the same kind, universe parameters,
+  alpha-equivalent type (preserving `BinderInfo`), non-theorem value hash, and no newly added
+  axioms (and never `sorryAx`).
+- `compare_profile(baseline, candidate)` reports total and per-declaration elaboration time and
+  deterministic heartbeat deltas.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _public_by_name(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        d["name"]: d
+        for d in snapshot.get("declarations") or []
+        if d.get("visibility") == "user"
+    }
+
+
+def compare_interface(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    strict_binder_names: bool = False,
+    forbid_added_public: bool = False,
+) -> dict[str, Any]:
+    """Verify that `candidate` preserves the public semantic interface of `baseline`."""
+    violations: list[dict[str, Any]] = []
+
+    if not candidate.get("ok"):
+        diags = [d for d in candidate.get("diagnostics") or [] if d.get("severity") == "error"]
+        msg = diags[0]["message"] if diags else str(candidate.get("error") or "candidate failed to elaborate")
+        violations.append({"kind": "elaboration_error", "decl": None, "detail": msg})
+
+    base_pub = _public_by_name(baseline)
+    cand_pub = _public_by_name(candidate)
+
+    for name, b in sorted(base_pub.items()):
+        c = cand_pub.get(name)
+        if c is None:
+            violations.append({"kind": "missing_decl", "decl": name, "detail": "public declaration was removed"})
+            continue
+        if c.get("kind") != b.get("kind"):
+            violations.append({
+                "kind": "kind_changed",
+                "decl": name,
+                "detail": f"{b.get('kind')} -> {c.get('kind')}",
+            })
+        if c.get("level_params") != b.get("level_params"):
+            violations.append({
+                "kind": "level_params_changed",
+                "decl": name,
+                "detail": f"{b.get('level_params')} -> {c.get('level_params')}",
+            })
+        if c.get("alpha_type_hash") != b.get("alpha_type_hash"):
+            detail = "type changed"
+            if c.get("norm_type_hash") == b.get("norm_type_hash"):
+                detail = "type binder info or >/>=/!= spelling changed (same norm_type_hash)"
+            violations.append({"kind": "type_changed", "decl": name, "detail": detail})
+        elif strict_binder_names and c.get("raw_type_hash") != b.get("raw_type_hash"):
+            violations.append({"kind": "binder_names_changed", "decl": name, "detail": "raw_type_hash changed"})
+
+        if b.get("kind") != "theorem" and c.get("value_hash") != b.get("value_hash"):
+            violations.append({
+                "kind": "value_changed",
+                "decl": name,
+                "detail": f"non-theorem ({b.get('kind')}) body changed",
+            })
+
+        base_ax = set(b.get("axioms") or [])
+        cand_ax = set(c.get("axioms") or [])
+        new_ax = sorted(cand_ax - base_ax)
+        if new_ax:
+            violations.append({
+                "kind": "new_axioms",
+                "decl": name,
+                "detail": f"added axiom(s): {', '.join(new_ax)}",
+            })
+
+    # Never allow `sorryAx` in any declaration (public or private) unless baseline already had it on that decl.
+    for d in candidate.get("declarations") or []:
+        name = d["name"]
+        cand_ax = set(d.get("axioms") or [])
+        if "sorryAx" in cand_ax:
+            base_d = base_pub.get(name)
+            if base_d is None or "sorryAx" not in set(base_d.get("axioms") or []):
+                if not any(v["kind"] == "new_axioms" and v["decl"] == name for v in violations):
+                    violations.append({
+                        "kind": "sorry_introduced",
+                        "decl": name,
+                        "detail": "declaration depends on sorryAx",
+                    })
+
+    added_public = sorted(set(cand_pub) - set(base_pub))
+    if forbid_added_public:
+        for name in added_public:
+            violations.append({"kind": "added_public", "decl": name, "detail": "new public declaration added"})
+
+    ok = len(violations) == 0
+    return {
+        "ok": ok,
+        "baseline_public": len(base_pub),
+        "candidate_public": len(cand_pub),
+        "added_public": added_public,
+        "violations": violations,
+    }
+
+
+def _decl_key(cmd: dict[str, Any]) -> str:
+    decls = sorted(cmd.get("decls") or [])
+    if decls:
+        return ", ".join(decls)
+    return f"line:{cmd.get('start_line', 0)} {cmd.get('preview', '')[:40]}"
+
+
+def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+    """Compare total and per-declaration elaboration time, heartbeats, and proof complexity."""
+    b_ms = float(baseline.get("total_elab_ms") or 0.0)
+    c_ms = float(candidate.get("total_elab_ms") or 0.0)
+    b_hb = int(baseline.get("total_heartbeats") or 0)
+    c_hb = int(candidate.get("total_heartbeats") or 0)
+    b_tac = int(baseline.get("total_tactics") or 0)
+    c_tac = int(candidate.get("total_tactics") or 0)
+    b_tok = int(baseline.get("total_tokens") or 0)
+    c_tok = int(candidate.get("total_tokens") or 0)
+    b_lines = int(baseline.get("total_lines") or 0)
+    c_lines = int(candidate.get("total_lines") or 0)
+    b_warn = sum(1 for d in baseline.get("diagnostics") or [] if d.get("severity") == "warning")
+    c_warn = sum(1 for d in candidate.get("diagnostics") or [] if d.get("severity") == "warning")
+
+    def by_decl(prof: dict[str, Any]) -> dict[str, tuple[float, int, int, int]]:
+        out: dict[str, tuple[float, int, int, int]] = {}
+        for cmd in prof.get("commands") or []:
+            decls = sorted(cmd.get("decls") or [])
+            if not decls:
+                continue
+            k = ", ".join(decls)
+            pm, ph, ptac, ptok = out.get(k, (0.0, 0, 0, 0))
+            out[k] = (
+                pm + float(cmd.get("elab_ms") or 0.0),
+                ph + int(cmd.get("heartbeats") or 0),
+                ptac + int(cmd.get("tactics") or 0),
+                ptok + int(cmd.get("tokens") or 0),
+            )
+        return out
+
+    b_map = by_decl(baseline)
+    c_map = by_decl(candidate)
+    deltas = []
+    for name in sorted(set(b_map) | set(c_map)):
+        bm, bh, btac, btok = b_map.get(name, (0.0, 0, 0, 0))
+        cm, ch, ctac, ctok = c_map.get(name, (0.0, 0, 0, 0))
+        if bh != ch or btac != ctac or btok != ctok or abs(bm - cm) >= 1.0:
+            deltas.append({
+                "decl": name,
+                "baseline_ms": round(bm, 2),
+                "candidate_ms": round(cm, 2),
+                "delta_ms": round(cm - bm, 2),
+                "baseline_hb": bh,
+                "candidate_hb": ch,
+                "delta_hb": ch - bh,
+                "baseline_tactics": btac,
+                "candidate_tactics": ctac,
+                "delta_tactics": ctac - btac,
+                "baseline_tokens": btok,
+                "candidate_tokens": ctok,
+                "delta_tokens": ctok - btok,
+            })
+    deltas.sort(key=lambda d: (d["delta_tokens"], d["delta_hb"]))
+    # Anti-golf Pareto check: structurally simpler (fewer tactics or tokens), no new warnings,
+    # and heartbeats within +5% of baseline.
+    hb_ok = b_hb == 0 or c_hb <= int(b_hb * 1.05)
+    simpler = (c_tac < b_tac or c_tok < b_tok) and c_tac <= b_tac and c_tok <= b_tok
+    pareto_simpler = bool(candidate.get("ok")) and simpler and hb_ok and c_warn <= b_warn
+    return {
+        "baseline_ms": round(b_ms, 2),
+        "candidate_ms": round(c_ms, 2),
+        "delta_ms": round(c_ms - b_ms, 2),
+        "speedup_ms": round(b_ms / c_ms, 3) if c_ms > 0 else None,
+        "baseline_heartbeats": b_hb,
+        "candidate_heartbeats": c_hb,
+        "delta_heartbeats": c_hb - b_hb,
+        "speedup_heartbeats": round(b_hb / c_hb, 3) if c_hb > 0 else None,
+        "baseline_tactics": b_tac,
+        "candidate_tactics": c_tac,
+        "delta_tactics": c_tac - b_tac,
+        "baseline_tokens": b_tok,
+        "candidate_tokens": c_tok,
+        "delta_tokens": c_tok - b_tok,
+        "baseline_lines": b_lines,
+        "candidate_lines": c_lines,
+        "delta_lines": c_lines - b_lines,
+        "baseline_warnings": b_warn,
+        "candidate_warnings": c_warn,
+        "pareto_simpler": pareto_simpler,
+        "decl_deltas": deltas,
+    }
+
+
+def cli_profile(args: argparse.Namespace) -> int:
+    from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon
+
+    f = Path(args.file).resolve()
+    if not f.is_file():
+        print(f"leanboost-profile: no such file: {args.file}", file=sys.stderr)
+        return 2
+    root = _resolve_root(args.root, f)
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    sock = ensure_daemon(sdir, root)
+    res = _rpc(
+        sock,
+        {"op": "profile", "file_path": str(f), "fresh": bool(args.fresh), "timeout": args.timeout},
+        timeout=args.timeout + 30.0,
+    )
+    if args.save:
+        Path(args.save).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    diff: dict[str, Any] | None = None
+    if args.baseline:
+        base = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        diff = compare_profile(base, res)
+
+    if args.json:
+        out = dict(res, diff=diff) if diff is not None else res
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    if not res.get("ok") and "commands" not in res:
+        print(f"leanboost-profile: {res.get('error', 'profile failed')}", file=sys.stderr)
+        return 1
+
+    cmds = list(res.get("commands") or [])
+    total_ms = float(res.get("total_elab_ms") or 0.0)
+    total_hb = int(res.get("total_heartbeats") or 0)
+    total_tac = int(res.get("total_tactics") or 0)
+    total_tok = int(res.get("total_tokens") or 0)
+    sorters = {
+        "heartbeats": lambda c: int(c.get("heartbeats") or 0),
+        "time": lambda c: float(c.get("elab_ms") or 0.0),
+        "tactics": lambda c: int(c.get("tactics") or 0),
+        "tokens": lambda c: int(c.get("tokens") or 0),
+    }
+    ranked = sorted(cmds, key=sorters[args.sort], reverse=True)[: args.top]
+
+    mode = "fresh" if args.fresh else "warm"
+    print(
+        f"{res.get('rel_path', f.name)} ({mode}): {len(cmds)} commands, "
+        f"{total_ms:.1f} ms, {total_hb:,} hb, {total_tac} tactics, {total_tok:,} tokens "
+        f"(wall {res.get('wall_ms', 0):.0f} ms)"
+    )
+    for c in ranked:
+        ms = float(c.get("elab_ms") or 0.0)
+        hb = int(c.get("heartbeats") or 0)
+        tac = int(c.get("tactics") or 0)
+        tok = int(c.get("tokens") or 0)
+        pct_hb = (100.0 * hb / total_hb) if total_hb else 0.0
+        tag = " [cached]" if c.get("cached") else ""
+        err = " [ERR]" if c.get("has_errors") else ""
+        print(
+            f"  L{c['start_line']}-L{c['end_line']:<5} {ms:7.1f} ms  "
+            f"{hb:10,} hb ({pct_hb:4.1f}%)  {tac:4} tac  {tok:5} tok  {_decl_key(c)}{tag}{err}"
+        )
+    if diff is not None:
+        pareto = "PARETO-SIMPLER" if diff["pareto_simpler"] else "not pareto-simpler"
+        print(
+            f"\nvs baseline ({pareto}): {diff['delta_ms']:+.1f} ms ({diff['speedup_ms']}x), "
+            f"{diff['delta_heartbeats']:+,} hb ({diff['speedup_heartbeats']}x), "
+            f"{diff['delta_tactics']:+} tactics, {diff['delta_tokens']:+} tokens, "
+            f"{diff['delta_lines']:+} lines"
+        )
+        for d in diff["decl_deltas"][:10]:
+            print(
+                f"  {d['delta_tokens']:+6} tok  {d['delta_tactics']:+4} tac  "
+                f"{d['delta_hb']:+10,} hb  {d['delta_ms']:+7.1f} ms  {d['decl']}"
+            )
+    return 0 if res.get("ok") else 1
+
+
+def cli_fidelity(args: argparse.Namespace) -> int:
+    from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon
+
+    f = Path(args.file).resolve()
+    if not f.is_file():
+        print(f"leanboost-fidelity: no such file: {args.file}", file=sys.stderr)
+        return 2
+    root = _resolve_root(args.root, f)
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    sock = ensure_daemon(sdir, root)
+    res = _rpc(
+        sock,
+        {"op": "interface", "file_path": str(f), "timeout": args.timeout},
+        timeout=args.timeout + 30.0,
+    )
+    if args.save:
+        Path(args.save).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if args.baseline:
+        base = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+        verdict = compare_interface(
+            base,
+            res,
+            strict_binder_names=bool(args.strict_binder_names),
+            forbid_added_public=bool(args.forbid_added_public),
+        )
+        if args.json:
+            print(json.dumps(verdict, ensure_ascii=False))
+        else:
+            status = "PASS" if verdict["ok"] else "FAIL"
+            print(
+                f"leanboost-fidelity: {status} ({verdict['baseline_public']} baseline / "
+                f"{verdict['candidate_public']} candidate public decls, "
+                f"{len(verdict['violations'])} violation(s))"
+            )
+            for v in verdict["violations"]:
+                where = f"{v['decl']}: " if v["decl"] else ""
+                print(f"  [{v['kind']}] {where}{v['detail']}")
+            if verdict["added_public"]:
+                print(f"  added public decl(s): {', '.join(verdict['added_public'])}")
+        return 0 if verdict["ok"] else 1
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        pub = sum(1 for d in res.get("declarations") or [] if d.get("visibility") == "user")
+        priv = sum(1 for d in res.get("declarations") or [] if d.get("visibility") == "priv")
+        print(
+            f"{res.get('rel_path', f.name)}: ok={res.get('ok')}, "
+            f"{pub} public, {priv} private decl(s) in {res.get('wall_ms', 0):.0f} ms"
+        )
+    return 0 if res.get("ok") else 1
