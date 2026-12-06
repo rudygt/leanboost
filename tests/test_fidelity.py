@@ -249,3 +249,22 @@ class TestProfileAndFidelityWithLean(unittest.TestCase):
         v_def = compare_interface(base_iface, self.pool.interface(f))
         self.assertFalse(v_def["ok"], v_def)
         self.assertTrue(any(x["kind"] == "value_changed" and x["decl"] == "f" for x in v_def["violations"]))
+
+    def test_deriving_decidable_eq_is_filename_invariant(self) -> None:
+        src = (
+            "structure Pair where\n"
+            "  a : Nat\n"
+            "  b : Nat\n"
+            "  deriving DecidableEq\n\n"
+            "theorem pair_refl (p : Pair) : p = p := rfl\n"
+        )
+        f1 = self.tmp / "DeriveBase.lean"
+        f2 = self.tmp / "DeriveCopy.lean"
+        f1.write_text(src, encoding="utf-8")
+        f2.write_text(src, encoding="utf-8")
+        i1 = self.pool.interface(f1)
+        i2 = self.pool.interface(f2)
+        self.assertTrue(i1["ok"], i1)
+        self.assertTrue(i2["ok"], i2)
+        res = compare_interface(i1, i2)
+        self.assertTrue(res["ok"], res)

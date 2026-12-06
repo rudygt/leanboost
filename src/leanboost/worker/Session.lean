@@ -879,7 +879,10 @@ def extractInterface (baseEnv finalEnv : Environment) (isModule : Bool) : Array 
       if ci.isTheorem then Json.null
       else match ci.value? (allowOpaque := true) with
         | some v =>
-          let av := (NormScan.alphaExprGo v).run {} |>.1
+          let vNorm := v.replace fun
+            | .const c ls => if isPrivateName c then some (.const (privateToUserName c) ls) else none
+            | _ => none
+          let av := (NormScan.alphaExprGo vNorm).run {} |>.1
           Json.str (toString ((NormScan.hashExpr128 av).run {}).1)
         | none => Json.null
     let axioms := collectDeclAxioms kenv isModule n
