@@ -88,6 +88,10 @@ class TestCompareInterface(unittest.TestCase):
         self.assertIn(("new_axioms", "t3"), kinds)
         self.assertIn(("sorry_introduced", "priv_sorry"), kinds)
 
+    def test_a_private_sorry_the_baseline_already_had_is_allowed(self) -> None:
+        snap = {"ok": True, "declarations": [_decl("helper", visibility="priv", axioms=["sorryAx"]), _decl("t")]}
+        self.assertEqual(compare_interface(snap, snap)["violations"], [])
+
 
 class TestCompareProfile(unittest.TestCase):
     def test_computes_speedups_and_decl_deltas(self) -> None:
@@ -249,6 +253,64 @@ class TestProfileAndFidelityWithLean(unittest.TestCase):
         v_def = compare_interface(base_iface, self.pool.interface(f))
         self.assertFalse(v_def["ok"], v_def)
         self.assertTrue(any(x["kind"] == "value_changed" and x["decl"] == "f" for x in v_def["violations"]))
+
+    def test_interface_fidelity_rejects_changed_attributes(self) -> None:
+        f = self.tmp / "Attrs.lean"
+        base_src = (
+            "@[simp] theorem foo (n : Nat) : n + 0 = n := Nat.add_zero n\n\n"
+            "@[irreducible] def g (n : Nat) : Nat := n + 1\n\n"
+            "theorem bar (n : Nat) : 0 + n = n := Nat.zero_add n\n\n"
+            "attribute [simp] bar\n\n"
+            "theorem t (n : Nat) : n = n := by\n  rfl\n\n"
+            "@[simp] theorem last (n : Nat) : n * 1 = n := Nat.mul_one n\n"
+        )
+        f.write_text(base_src, encoding="utf-8")
+        base = self.pool.interface(f)
+        self.assertTrue(base["ok"], base)
+
+        def violations(src: str) -> set[tuple[str, str | None]]:
+            f.write_text(src, encoding="utf-8")
+            cand = self.pool.interface(f)
+            self.assertTrue(cand["ok"], cand)
+            return {(v["kind"], v["decl"]) for v in compare_interface(base, cand)["violations"]}
+
+        respelled = base_src.replace("by\n  rfl", "rfl").replace("@[simp] theorem foo", "@[ simp ]\ntheorem foo")
+        self.assertEqual(violations(respelled), set())
+        self.assertEqual(violations(base_src.replace("@[simp] theorem foo", "theorem foo")), {("attrs_changed", "foo")})
+        self.assertEqual(violations(base_src.replace("@[irreducible] def g", "def g")), {("attrs_changed", "g")})
+        self.assertEqual(violations(base_src.replace("attribute [simp] bar\n", "")), {("attribute_commands_changed", None)})
+        self.assertEqual(violations(base_src.replace("@[simp] theorem last", "theorem last")), {("attrs_changed", "last")})
+
+    def test_attributes_on_a_command_that_expands_to_a_declaration_are_kept(self) -> None:
+        # Mathlib's `lemma`: its own command kind, with the same modifiers as `theorem`.
+        f = self.tmp / "LemmaAttrs.lean"
+        base_src = (
+            "syntax (name := lemmaCmd) declModifiers group(\"lemma \" declId ppIndent(declSig) declVal) : command\n"
+            "macro_rules | `($mods:declModifiers lemma $id $sig $val) => `($mods:declModifiers theorem $id $sig $val)\n\n"
+            "@[simp] lemma foo (n : Nat) : n + 0 = n := Nat.add_zero n\n\n"
+            "theorem t : True := trivial\n"
+        )
+        f.write_text(base_src, encoding="utf-8")
+        base = self.pool.interface(f)
+        self.assertTrue(base["ok"], base)
+        f.write_text(base_src.replace("@[simp] lemma foo", "lemma foo"), encoding="utf-8")
+        v = compare_interface(base, self.pool.interface(f))
+        self.assertEqual({(x["kind"], x["decl"]) for x in v["violations"]}, {("attrs_changed", "foo")})
+
+    def test_module_file_axioms_include_those_reached_through_imported_lemmas(self) -> None:
+        f = self.tmp / "ModAxioms.lean"
+        header = "module\n\npublic import Init\n\n"
+        f.write_text(header + "public theorem foo : True := trivial\n", encoding="utf-8")
+        base = self.pool.interface(f)
+        self.assertTrue(base["ok"], base)
+        f.write_text(header + "public theorem foo : True := (Classical.em True).elim id (fun _ => trivial)\n", encoding="utf-8")
+        cand = self.pool.interface(f)
+        self.assertTrue(cand["ok"], cand)
+        # `lean` prints `'foo' depends on axioms: [propext, Classical.choice, Quot.sound]` for this file.
+        foo = next(d for d in cand["declarations"] if d["name"] == "foo")
+        self.assertEqual(sorted(foo["axioms"]), ["Classical.choice", "Quot.sound", "propext"])
+        v = compare_interface(base, cand)
+        self.assertEqual({(x["kind"], x["decl"]) for x in v["violations"]}, {("new_axioms", "foo")})
 
     def test_deriving_decidable_eq_is_filename_invariant(self) -> None:
         src = (

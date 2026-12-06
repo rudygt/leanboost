@@ -7,9 +7,11 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,7 +21,7 @@ from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
 from leanboost.local_engine import repl_tags
-from leanboost.session import NATIVE_HINT, FileSessionPool, ensure_daemon, native_hint, stop_daemon
+from leanboost.session import NATIVE_HINT, FileSessionPool, _rpc, ensure_daemon, native_hint, stop_daemon
 from leanboost.session import main as session_main
 from leanboost.toolchain import discover_native_preload
 
@@ -374,6 +376,44 @@ class TestStopDaemon(unittest.TestCase):
                 time.sleep(0.02)
             self.assertFalse((sessions / "daemon.pid").exists())
             self.assertFalse(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes())
+
+
+class TestEnsureDaemon(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.sessions = Path(tmp.name)
+        self.addCleanup(stop_daemon, self.sessions, timeout=10.0)
+
+    def test_a_daemon_started_from_other_code_is_replaced(self) -> None:
+        # Answers as a leanboost 0.1.1 daemon does: `ping` carries no build, and later ops are unknown.
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.sessions / "session.sock"))
+        srv.listen(8)
+        asked_to_quit = threading.Event()
+
+        def serve() -> None:
+            with srv:
+                while not asked_to_quit.is_set():
+                    conn, _ = srv.accept()
+                    with conn:
+                        op = json.loads(conn.recv(1 << 16))["op"]
+                        known = op in ("ping", "quit")
+                        res = {"ok": True, "pid": os.getpid()} if known else {"ok": False, "error": f"Unknown op: {op!r}"}
+                        conn.sendall(json.dumps(res).encode() + b"\n")
+                        if op == "quit":
+                            asked_to_quit.set()
+
+        threading.Thread(target=serve, daemon=True).start()
+        sock = ensure_daemon(self.sessions, None)
+        self.assertTrue(asked_to_quit.wait(5.0), "the old daemon was reused instead of stopped")
+        self.assertNotEqual(_rpc(sock, {"op": "ping"}, 5.0)["pid"], os.getpid())
+
+    def test_a_daemon_started_from_this_code_is_reused(self) -> None:
+        sock = ensure_daemon(self.sessions, None)
+        first = _rpc(sock, {"op": "ping"}, 5.0)["pid"]
+        sock = ensure_daemon(self.sessions, None)
+        self.assertEqual(_rpc(sock, {"op": "ping"}, 5.0)["pid"], first)
 
 
 class TestStopDaemonWithoutPidfd(TestStopDaemon):
