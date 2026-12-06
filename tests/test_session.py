@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -39,6 +40,17 @@ class TestFileSession(unittest.TestCase):
     def tearDown(self) -> None:
         self.pool.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _lean(self, f: Path) -> list[tuple[int, str, str]]:
+        """What plain `lean` reports for `f`, which a check of `f` must report too."""
+        out = subprocess.run([str(find_lean_sysroot() / "bin" / "lean"), "--json", str(f)],
+                             capture_output=True, text=True, check=False)
+        msgs = [json.loads(line) for line in out.stdout.splitlines() if line.startswith("{")]
+        return sorted((m["pos"]["line"], m["severity"], m["data"].strip()) for m in msgs)
+
+    @staticmethod
+    def _diags(res: dict) -> list[tuple[int, str, str]]:
+        return sorted((d["line"], d["severity"], d["message"]) for d in res["diagnostics"])
 
     def test_incremental_check_goals_try_and_lookup(self) -> None:
         mod_file = self.tmp / "Sample.lean"
@@ -521,6 +533,49 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual({d["line"] for d in bad["diagnostics"] if d["severity"] == "error"}, {3}, bad)
         f.write_text(good, encoding="utf-8")
         self.assertTrue(self.pool.check(f)["ok"])
+
+    def test_parse_errors_are_reported_as_lean_reports_them(self) -> None:
+        cases = {
+            "StrayFirst": "not_a_command 1 2\n\ntheorem a : True := trivial\n\ntheorem b : True := trivial\n",
+            "StrayMid": "theorem a : True := trivial\n\nnot_a_command 1 2\n\ntheorem b : True := trivial\n",
+            "StrayLast": "theorem a : True := trivial\n\nnot_a_command 1 2\n",
+            "OpenTerm": "theorem a : True := trivial\n\ntheorem c : True := (\n\ntheorem b : True := trivial\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                f = self.tmp / f"{name}.lean"
+                f.write_text(text, encoding="utf-8")
+                lean = self._lean(f)
+                self.assertEqual([sev for _, sev, _ in lean], ["error"], lean)
+                res = self.pool.check(f)
+                self.assertEqual(self._diags(res), lean)
+                self.assertFalse(res["ok"], res)
+
+    def test_parse_error_after_cached_prefix_is_reported(self) -> None:
+        f = self.tmp / "WarmParse.lean"
+        good = (
+            "theorem s1 : 1 + 1 = 2 := rfl\n\n"
+            "theorem s2 (n : Nat) : n + 0 = n := rfl\n\n"
+            "theorem s3 (n : Nat) : 0 + n = n := by simp\n\n"
+            "theorem s4 : True := trivial\n"
+        )
+        f.write_text(good, encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+        edits = {
+            "open term mid-file": good.replace("n + 0 = n := rfl", "n + 0 = n := ("),
+            "stray identifier mid-file": good.replace("theorem s3", "not_a_command 1 2\n\ntheorem s3"),
+            "open term in the last command": good.replace("True := trivial", "True := ("),
+        }
+        for name, text in edits.items():
+            with self.subTest(name):
+                f.write_text(text, encoding="utf-8")
+                lean = self._lean(f)
+                self.assertEqual([sev for _, sev, _ in lean], ["error"], lean)
+                res = self.pool.check(f)
+                self.assertGreaterEqual(res.get("cached_cmds", 0), 1, res)
+                self.assertEqual(self._diags(res), lean)
+                f.write_text(good, encoding="utf-8")
+                self.assertTrue(self.pool.check(f)["ok"])
 
     def test_proof_only_edit_reuses_later_commands(self) -> None:
         f = self.tmp / "Splice.lean"

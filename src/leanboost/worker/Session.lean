@@ -439,7 +439,7 @@ def probeOpts (base : Options) : Options :=
 
 /-! ## Single-Command Step Helper -/
 
-/-- Parse the next command without elaborating it, to peek at `endPos` and `isTerminalCommand`. -/
+/-- Parse the next command without elaborating it. -/
 def peekNextCommand (ictx : Parser.InputContext) (pstate : Parser.ModuleParserState) (cmdState : Command.State) :
     Syntax × Parser.ModuleParserState × MessageLog :=
   let scope := cmdState.scopes.head!
@@ -461,12 +461,16 @@ structure StepResult where
 
 /-- Elaborate exactly one command starting from `(pstate, cmdState)`. Linters such as
 `unusedVariables` read the command's info trees, so a check that should match `lean` enables them;
-the trees are dropped with the command state's `infoState` afterwards. -/
+the trees are dropped with the command state's `infoState` afterwards.
+
+The command is parsed here, not by `Frontend.processCommand`: `elabCommandTopLevel` starts by emptying
+the message log, which would drop the parse errors that `lean` reports. -/
 def stepOneCommand
     (ictx : Parser.InputContext)
     (pstate : Parser.ModuleParserState)
     (cmdState : Command.State)
     (enableInfo : Bool := false) : IO StepResult := do
+  let (stx, parserAfter, parseMsgs) := peekNextCommand ictx pstate cmdState
   let initState := { cmdState with
     messages := {}
     infoState := { enabled := enableInfo }
@@ -474,17 +478,17 @@ def stepOneCommand
   let fctx : Frontend.Context := { inputCtx := ictx }
   let fst : Frontend.State := {
     commandState := initState
-    parserState := pstate
+    parserState := parserAfter
     cmdPos := pstate.pos
-    commands := #[]
+    commands := #[stx]
   }
-  let (isTerm, fst') ← (Frontend.processCommand.run fctx).run fst
+  let (_, fst') ← ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
   let stAfter := fst'.commandState
   let mut diags : Array DiagEntry := #[]
-  for m in stAfter.messages.toList do
+  for m in (parseMsgs ++ stAfter.messages).toList do
     diags := diags.push (← messageToDiag m)
   return {
-    isTerm, stx := fst'.commands.back?.getD .missing, parserAfter := fst'.parserState
+    isTerm := Parser.isTerminalCommand stx, stx, parserAfter
     stateAfter := stAfter, diags, trees := stAfter.infoState.trees.toList }
 
 /-! ## Checkpoints: prefix reuse, proof-only edits, advancement -/
