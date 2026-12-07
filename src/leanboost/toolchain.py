@@ -141,6 +141,7 @@ _MATHLIB_SHARED = (
     ("aesop", "Aesop"),
     ("plausible", "Plausible"),
     ("proofwidgets", "ProofWidgets"),
+    ("Cli", "Cli"),
     ("importGraph", "ImportGraph"),
     ("LeanSearchClient", "LeanSearchClient"),
     ("mathlib", "Mathlib"),

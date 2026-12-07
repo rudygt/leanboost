@@ -499,7 +499,8 @@ def build_worker_rootfs(
     base_squashfs: Path | None = None,
 ) -> Path:
     """Build the read-only guest rootfs (`vda`) carrying `/sbin/fc-init`, `session_bin`, and the Lean toolchain."""
-    with tempfile.TemporaryDirectory(prefix="leanboost-fc-rootfs-") as td:
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="leanboost-fc-rootfs-", dir=str(out_img.parent)) as td:
         stage = Path(td) / "stage"
         if base_rootfs_dir and base_rootfs_dir.is_dir():
             subprocess.run(["cp", "-a", str(base_rootfs_dir), str(stage)], check=True)
@@ -558,14 +559,16 @@ def build_deps_ext4(
     native_preload: str | None = None,
 ) -> Path:
     """Build a read-only ext4 drive (`vdb`, mounted at `/mnt/deps`) for shared Lake dependencies (e.g. Mathlib)."""
-    with tempfile.TemporaryDirectory(prefix="leanboost-fc-deps-") as td:
+    out_img.parent.mkdir(parents=True, exist_ok=True)
+    _keep_suffixes = (".olean", ".olean.server", ".olean.private", ".ir", ".ir.sig", ".so")
+    with tempfile.TemporaryDirectory(prefix="leanboost-fc-deps-", dir=str(out_img.parent)) as td:
         stage = Path(td) / "deps"
         lib_lean = stage / "lib/lean"
         lib_lean.mkdir(parents=True, exist_ok=True)
         for d in dep_lean_dirs:
             if d.is_dir():
                 for src in d.rglob("*"):
-                    if src.is_file():
+                    if src.is_file() and src.name.endswith(_keep_suffixes):
                         rel = src.relative_to(d)
                         dst = lib_lean / rel
                         if not dst.exists():

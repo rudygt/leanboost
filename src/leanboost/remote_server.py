@@ -204,12 +204,66 @@ class CASStore:
 class ManifestStore:
     """Resolves toolchains and shared Lake dependency checkouts (e.g. Mathlib + `Mathlib:shared`)."""
 
+    RETRY_SECONDS = 1800.0
+
     def __init__(self, root: Path, *, default_project: Path | None = None, auto_toolchain: bool = True) -> None:
         self.manifests_dir = root / "manifests"
         self.manifests_dir.mkdir(parents=True, exist_ok=True)
         self.default_project = default_project.resolve() if default_project else None
         self.auto_toolchain = auto_toolchain
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._building: set[str] = set()
+        self._failed: dict[str, tuple[float, str]] = {}
+
+    def building_ids(self) -> list[str]:
+        with self._state_lock:
+            return sorted(self._building)
+
+    @staticmethod
+    def _run_lake(cmd: list[str], *, cwd: Path, env: dict[str, str], label: str) -> None:
+        res = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            tail = "\n".join((res.stderr or res.stdout or "").strip().splitlines()[-20:])
+            raise RuntimeError(f"{label} failed (exit {res.returncode}): {tail}")
+
+    def start_background_bootstrap(
+        self,
+        toolchain: str,
+        lake_manifest: dict[str, Any] | None,
+        *,
+        build_native: bool = True,
+    ) -> str:
+        """Kick off an asynchronous manifest fetch/build; returns `'ready'`, `'building'`, or `'failed'`."""
+        mid = self.manifest_id_of(toolchain, lake_manifest)
+        if mid == "none":
+            return "ready"
+        ready_marker = self.manifests_dir / mid / ".leanboost_ready.json"
+        if ready_marker.is_file():
+            return "ready"
+        now = time.monotonic()
+        with self._state_lock:
+            if mid in self._building:
+                return "building"
+            if fail := self._failed.get(mid):
+                if now - fail[0] < self.RETRY_SECONDS:
+                    return "failed"
+            self._building.add(mid)
+
+        def _worker() -> None:
+            try:
+                self.resolve_manifest(toolchain, lake_manifest, bootstrap=True, build_native=build_native)
+                with self._state_lock:
+                    self._failed.pop(mid, None)
+            except Exception as exc:
+                with self._state_lock:
+                    self._failed[mid] = (time.monotonic(), str(exc))
+            finally:
+                with self._state_lock:
+                    self._building.discard(mid)
+
+        threading.Thread(target=_worker, name=f"manifest-bootstrap-{mid}", daemon=True).start()
+        return "building"
 
     def resolve_sysroot(self, toolchain: str) -> Path:
         if not toolchain:
@@ -280,23 +334,40 @@ class ManifestStore:
 
         mdir = self.manifests_dir / mid
         ready_marker = mdir / ".leanboost_ready.json"
+        git_pkgs = [p for p in (lake_manifest or {}).get("packages", []) if p.get("type") != "path"]
+        has_mathlib = any(p.get("name") == "mathlib" for p in git_pkgs)
         if ready_marker.is_file():
             dep_dirs, preload = self._checkout_deps(mdir)
-            return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
-
-        if not bootstrap:
-            return {"ok": True, "manifest_id": mid, "status": "missing", "dep_dirs": [], "native_preload": None}
-
-        with self._lock:
-            if ready_marker.is_file():
-                dep_dirs, preload = self._checkout_deps(mdir)
+            if not (bootstrap and build_native and has_mathlib and not preload):
                 return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
 
+        if not bootstrap:
+            with self._state_lock:
+                building = mid in self._building
+            return {
+                "ok": True,
+                "manifest_id": mid,
+                "status": "building" if building else "missing",
+                "dep_dirs": [],
+                "native_preload": None,
+            }
+
+        with self._lock:
             sysroot = self.resolve_sysroot(toolchain)
             lake = str(sysroot / "bin" / "lake")
+            env = {**os.environ, "ELAN_TOOLCHAIN": str(sysroot), "PATH": f"{sysroot / 'bin'}:{os.environ.get('PATH', '')}"}
+            if ready_marker.is_file():
+                dep_dirs, preload = self._checkout_deps(mdir)
+                if build_native and has_mathlib and not preload:
+                    self._run_lake([lake, "build", "Mathlib:shared"], cwd=mdir, env=env, label="lake build Mathlib:shared")
+                    dep_dirs, preload = self._checkout_deps(mdir)
+                    ready_marker.write_text(
+                        json.dumps({"manifest_id": mid, "native": bool(preload)}) + "\n", encoding="utf-8"
+                    )
+                return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
+
             mdir.mkdir(parents=True, exist_ok=True)
             (mdir / "lean-toolchain").write_text(toolchain.strip() + "\n", encoding="utf-8")
-            git_pkgs = [p for p in (lake_manifest or {}).get("packages", []) if p.get("type") != "path"]
             # Synthesize minimal lakefile.toml requiring top-level (non-inherited) git dependencies
             top_pkgs = [p for p in git_pkgs if not p.get("inherited")] or git_pkgs
             lines = ['name = "leanboost_deps"', 'defaultTargets = []', ""]
@@ -314,17 +385,15 @@ class ManifestStore:
             clean_manifest = dict(lake_manifest or {}, packages=git_pkgs, packagesDir=".lake/packages", name="leanboost_deps")
             (mdir / "lake-manifest.json").write_text(json.dumps(clean_manifest, indent=2) + "\n", encoding="utf-8")
 
-            env = {**os.environ, "ELAN_TOOLCHAIN": str(sysroot), "PATH": f"{sysroot / 'bin'}:{os.environ.get('PATH', '')}"}
-            has_mathlib = any(p.get("name") == "mathlib" for p in git_pkgs)
-            # Fetch packages according to locked manifest
-            subprocess.run([lake, " resolve-deps" if False else "build", "--no-build"], cwd=mdir, env=env, check=False)
+            # Materialize packages according to the locked manifest without modifying revisions
+            self._run_lake([lake, "env", "true"], cwd=mdir, env=env, label="lake env true")
             if has_mathlib:
-                subprocess.run([lake, "exe", "cache", "get"], cwd=mdir, env=env, check=True)
+                self._run_lake([lake, "exe", "cache", "get"], cwd=mdir, env=env, label="lake exe cache get")
                 if build_native:
-                    subprocess.run([lake, "build", "Mathlib:shared"], cwd=mdir, env=env, check=True)
+                    self._run_lake([lake, "build", "Mathlib:shared"], cwd=mdir, env=env, label="lake build Mathlib:shared")
             else:
                 for p in top_pkgs:
-                    subprocess.run([lake, "build", str(p["name"])], cwd=mdir, env=env, check=True)
+                    self._run_lake([lake, "build", str(p["name"])], cwd=mdir, env=env, label=f"lake build {p['name']}")
 
             dep_dirs, preload = self._checkout_deps(mdir)
             ready_marker.write_text(json.dumps({"manifest_id": mid, "native": bool(preload)}) + "\n", encoding="utf-8")
@@ -541,6 +610,20 @@ class RemoteSessionHub:
         except Exception as exc:
             return 500, {"ok": False, "error": str(exc)}
 
+        if minfo["status"] != "ready":
+            status = str(minfo["status"])
+            if status == "missing" and os.environ.get("LEANBOOST_REMOTE_AUTO_MANIFEST", "1") != "0":
+                status = self.manifests.start_background_bootstrap(toolchain, lake_manifest)
+            return 503, {
+                "ok": False,
+                "status": f"manifest_{status}",
+                "manifest_id": str(minfo["manifest_id"]),
+                "error": (
+                    f"remote manifest {minfo['manifest_id']} is {status}; "
+                    "run `leanboost-session remote setup` or retry once ready"
+                ),
+            }
+
         with self._inflight_sem:
             with self._inflight_lock:
                 self._inflight_active += 1
@@ -693,6 +776,7 @@ class RemoteSessionHub:
             "inflight": self._inflight_active,
             "memory_budget_mib": self.memory_budget_kib // 1024,
             "cas_objects": self.cas.object_count(),
+            "manifests_building": self.manifests.building_ids(),
             "workers": workers,
         }
 
@@ -703,6 +787,8 @@ class RemoteSessionHub:
             self._workers.clear()
         for w in ws:
             w.close()
+        if close_engine := getattr(self.engine, "close", None):
+            close_engine()
 
 
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

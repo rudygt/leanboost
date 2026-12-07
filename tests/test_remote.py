@@ -378,5 +378,78 @@ class TestDeferredSocketAndRemoteWithLean(unittest.TestCase):
             self.assertIsNone(v_res["results"][0]["error"])
 
 
+class TestRemoteHardening(unittest.TestCase):
+    def test_missing_manifest_returns_503_and_pool_closes_engine(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="leanboost-hardening-") as td:
+            root = Path(td)
+            hub = RemoteSessionHub(root / "srv", engine=UnixSocketEngine())
+            self.addCleanup(hub.close)
+
+            fake_manifest = {
+                "version": "1.3.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "name": "mathlib",
+                        "url": "https://example.invalid/mathlib4",
+                        "rev": "deadbeef" * 5,
+                        "inherited": False,
+                    }
+                ],
+            }
+            old_auto = os.environ.get("LEANBOOST_REMOTE_AUTO_MANIFEST")
+            os.environ["LEANBOOST_REMOTE_AUTO_MANIFEST"] = "0"
+            try:
+                code, res = hub.execute_session(
+                    {
+                        "op": "check",
+                        "toolchain": "",
+                        "lake_manifest": fake_manifest,
+                        "file_text": "import Mathlib\ntheorem t : True := trivial\n",
+                        "rel_path": "T.lean",
+                    }
+                )
+            finally:
+                if old_auto is None:
+                    os.environ.pop("LEANBOOST_REMOTE_AUTO_MANIFEST", None)
+                else:
+                    os.environ["LEANBOOST_REMOTE_AUTO_MANIFEST"] = old_auto
+
+            self.assertEqual(code, 503, res)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status"], "manifest_missing")
+            self.assertNotIn("diagnostics", res)
+
+            # Verify FileSessionPool.close() closes its engine and _unbuilt_imports catches remote guest paths
+            closed: list[bool] = []
+
+            class DummyEngine:
+                name = "dummy"
+
+                def start(self, spec: Any) -> Any:
+                    raise AssertionError("not called")
+
+                def close(self) -> None:
+                    closed.append(True)
+
+            proj = root / "proj"
+            (proj / "Foo").mkdir(parents=True)
+            (proj / "Foo" / "Bar.lean").write_text("def x := 1\n", encoding="utf-8")
+            pool = FileSessionPool(root=proj, engine=DummyEngine())
+            missing = pool._unbuilt_imports(
+                {
+                    "ok": False,
+                    "header_errors": [
+                        "object file '/mnt/project/lib/lean/Foo/Bar.olean' of module Foo.Bar does not exist"
+                    ],
+                },
+                own=["Foo.Bar"],
+            )
+            self.assertEqual(missing, ["Foo.Bar"])
+            pool.close()
+            self.assertEqual(closed, [True])
+
+
 if __name__ == "__main__":
     unittest.main()

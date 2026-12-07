@@ -433,7 +433,12 @@ class FileSessionPool:
         build = str(self.root / ".lake" / "build") + os.sep
         texts = [str(d.get("message", "")) for d in res.get("diagnostics") or []] + [str(res.get("error") or "")]
         texts += [str(m) for m in res.get("header_errors") or []]
-        missing = {m.group(2) for t in texts for m in _MISSING_OLEAN_RE.finditer(t) if m.group(1).startswith(build)}
+        missing = {
+            m.group(2)
+            for t in texts
+            for m in _MISSING_OLEAN_RE.finditer(t)
+            if m.group(1).startswith(build) or self._own_source(m.group(2)) is not None
+        }
         prefixes = {m.group(1) for t in texts for m in _UNKNOWN_PREFIX_RE.finditer(t)}
         return sorted(missing | {m for m in own if m.split(".", 1)[0] in prefixes})
 
@@ -840,6 +845,8 @@ class FileSessionPool:
             self._workers.clear()
         for w in ws:
             w.close()
+        if close_engine := getattr(self.engine, "close", None):
+            close_engine()
 
 
 # ---------------------------------------------------------------------------
@@ -1364,6 +1371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--ssh", default=None, help="SSH command/flags override (or LEANBOOST_REMOTE_SSH)")
     p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
     p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
+    p_remote.add_argument("--no-native", action="store_true", help="Skip building native Mathlib:shared during `remote setup`")
     p_remote.add_argument("--root", default=None)
     p_remote.add_argument("--json", action="store_true")
 

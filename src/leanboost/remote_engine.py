@@ -681,12 +681,23 @@ def cli_remote(args: argparse.Namespace) -> int:
             _, health = transport.request_json("GET", "/health", timeout=30.0)
             manifest_res = None
             if toolchain and lake_manifest:
-                _, manifest_res = transport.request_json(
+                mcode, manifest_res = transport.request_json(
                     "POST",
                     "/api/v1/manifests/ensure",
-                    {"toolchain": toolchain, "lake_manifest": lake_manifest, "bootstrap": True, "native": True},
-                    timeout=900.0,
+                    {
+                        "toolchain": toolchain,
+                        "lake_manifest": lake_manifest,
+                        "bootstrap": True,
+                        "native": not bool(getattr(args, "no_native", False)),
+                    },
+                    timeout=3600.0,
                 )
+                if mcode != 200 or not manifest_res.get("ok"):
+                    print(
+                        f"leanboost-remote setup manifest failed ({mcode}): {manifest_res.get('error', manifest_res)}",
+                        file=sys.stderr,
+                    )
+                    return 1
             out = {"ok": True, "target": target, "health": health, "manifest": manifest_res}
             if args.json:
                 print(json.dumps(out))
