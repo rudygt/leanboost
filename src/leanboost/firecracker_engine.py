@@ -1221,16 +1221,18 @@ class FirecrackerEngine:
         if not kernel.is_file():
             raise RuntimeError(f"Firecracker guest kernel does not exist: {kernel}")
 
+        # Images are identified by inode, not mtime: every cache hit touches them for the LRU, while a
+        # rebuilt image is renamed into place under a new inode.
         rst = rootfs_img.stat()
         kst = kernel.stat()
         h = hashlib.sha256(
-            f"preimport-v2\0{rootfs_img.name}:{rst.st_size}:{rst.st_mtime_ns}\0{deps_key}\0"
+            f"preimport-v3\0{rootfs_img.name}:{rst.st_ino}:{rst.st_size}\0{deps_key}\0"
             f"{self.vcpu_count}\0{self.mem_size_mib}\0{self._fc_version_sig(fc_bin)}\0"
             f"{kernel.name}:{kst.st_size}:{kst.st_mtime_ns}\0{self._cpu_model_sig()}".encode()
         )
         if deps_img is not None and deps_img.is_file():
             dst = deps_img.stat()
-            h.update(f"\0{deps_img.name}:{dst.st_size}:{dst.st_mtime_ns}".encode())
+            h.update(f"\0{deps_img.name}:{dst.st_ino}:{dst.st_size}".encode())
         pre_dir = self.snaps_dir / f"preimport-{h.hexdigest()[:16]}"
 
         with self._work_lock():
