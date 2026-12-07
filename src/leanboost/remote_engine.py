@@ -165,10 +165,14 @@ class RemoteTransport:
         base = _ssh_base_cmd(self.ssh_cmd)
         host = self.ssh_host
         # First probe without uploading tarball in case BUILD_ID is already deployed
+        # The script travels as a base64 argument, so stdin stays free for the package tarball.
+        script_b64 = base64.b64encode(_REMOTE_BOOTSTRAP_PY.encode("utf-8")).decode("ascii")
+        loader = "import sys,base64;exec(base64.b64decode(sys.argv[3]))"
+        remote_cmd = shlex.join(["python3", "-c", loader, BUILD_ID, self.remote_engine_mode, script_b64])
         for send_tar in (False, True):
             payload = base64.b64encode(_package_tar_gz()).decode("ascii") if send_tar else ""
             proc = subprocess.run(
-                [*base, "-o", "BatchMode=yes", host, "python3", "-", BUILD_ID, self.remote_engine_mode],
+                [*base, "-o", "BatchMode=yes", host, remote_cmd],
                 input=payload,
                 text=True,
                 capture_output=True,

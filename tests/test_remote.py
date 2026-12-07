@@ -16,9 +16,15 @@ from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec
 from leanboost.firecracker_engine import UnixHTTPConnection, UnixSocketEngine, merge_diff_sparse
-from leanboost.remote_engine import RemoteEngine, _pack_cas_upload, collect_project_cone
-from leanboost.remote_server import CASStore, RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
-from leanboost.session import FileSessionPool, machine_memory_kib
+from leanboost.remote_engine import RemoteEngine, RemoteTransport, _pack_cas_upload, collect_project_cone
+from leanboost.remote_server import (
+    CASStore,
+    RemoteSessionHub,
+    ThreadingUnixHTTPServer,
+    _remote_daemon_build,
+    make_handler,
+)
+from leanboost.session import BUILD_ID, FileSessionPool, machine_memory_kib
 from leanboost.toolchain import compile_module, find_lean_sysroot, resolve_project_env
 
 
@@ -142,6 +148,36 @@ class TestProjectConeCollection(unittest.TestCase):
                 rels,
                 ["Pkg/Leaf.olean", "Pkg/Leaf.olean.private", "Pkg/Mid.olean", "Pkg/Mid.olean.private"],
             )
+
+
+class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
+    def test_ssh_bootstrap_passes_script_as_arg_and_sends_tarball_on_stdin_when_needed(self) -> None:
+        calls: list[tuple[list[str], str]] = []
+
+        def fake_run(cmd: list[str], *, input: str = "", **kw: Any) -> Any:
+            calls.append((cmd, input))
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": False, "need_pkg": True}) + "\n", stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ok": True, "sock": "/tmp/remote/server.sock", "build": BUILD_ID}) + "\n", stderr=""
+            )
+
+        t = RemoteTransport("worker@example.invalid", remote_engine_mode="firecracker")
+        with patch("leanboost.remote_engine.subprocess.run", side_effect=fake_run):
+            sock = t._ensure_remote_deployed()
+        self.assertEqual(sock, "/tmp/remote/server.sock")
+        self.assertEqual(len(calls), 2)
+        # First probe sends empty stdin; second sends base64 package tarball; both carry script via `-c`
+        self.assertEqual(calls[0][1], "")
+        self.assertTrue(len(calls[1][1]) > 100)
+        self.assertIn("python3 -c", calls[0][0][-1])
+
+    def test_remote_daemon_build_replaces_daemon_when_explicit_engine_differs(self) -> None:
+        fake_health = {"ok": True, "build": BUILD_ID, "engine": "unix_socket"}
+        with patch("leanboost.remote_server._remote_http", return_value=fake_health):
+            self.assertEqual(_remote_daemon_build(Path("/tmp/x.sock"), "auto"), BUILD_ID)
+            self.assertEqual(_remote_daemon_build(Path("/tmp/x.sock"), "unix_socket"), BUILD_ID)
+            self.assertNotEqual(_remote_daemon_build(Path("/tmp/x.sock"), "firecracker"), BUILD_ID)
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")

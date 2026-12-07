@@ -51,7 +51,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mkdir -p /dev/pts /dev/shm /tmp /run /mnt/deps /mnt/project/lib/lean
+mkdir -p /dev/pts /dev/shm /tmp /run
 echo 262144 > /proc/sys/vm/max_map_count 2>/dev/null || true
 
 mount -t tmpfs -o size=1024m tmpfs /mnt/project
@@ -480,10 +480,14 @@ def _copy_elf_and_interp(binary: Path, stage: Path) -> None:
                     shutil.copy2(tok, dst)
 
 
-def _punch_holes(path: Path) -> None:
-    """Punch zero-page holes on ext4/XFS (`fallocate -d`) so sparse snapshots occupy only touched pages."""
+def _punch_holes(path: Path, *, fsync: bool = False) -> None:
+    """Punch zero-page holes on XFS/ext4 (`fallocate -d`) and optionally fsync so XFS reflinks stay millisecond-fast."""
     if falloc := shutil.which("fallocate"):
         subprocess.run([falloc, "-d", str(path)], capture_output=True, check=False)
+    if fsync:
+        with contextlib.suppress(OSError):
+            with path.open("r+b") as fp:
+                os.fsync(fp.fileno())
 
 
 def build_worker_rootfs(
@@ -517,6 +521,9 @@ def build_worker_rootfs(
                     (stage / "bin" / tool).chmod(0o755)
                     _copy_elf_and_interp(rp, stage)
 
+        # The root drive is read-only in the guest, so every mount point must exist in the image.
+        for mount_point in ("mnt/deps", "mnt/project", "tmp", "run", "proc", "sys", "dev"):
+            (stage / mount_point).mkdir(parents=True, exist_ok=True)
         (stage / "opt/leanboost").mkdir(parents=True, exist_ok=True)
         shutil.copy2(session_bin, stage / "opt/leanboost/worker")
         (stage / "opt/leanboost/worker").chmod(0o755)
@@ -634,7 +641,7 @@ class FirecrackerWorker:
                 {
                     "snapshot_path": str(snap_dir / "vmstate"),
                     "mem_backend": {"backend_type": "File", "backend_path": str(snap_dir / "mem")},
-                    "enable_diff_snapshots": False,
+                    "track_dirty_pages": False,
                     "resume_vm": True,
                 },
                 timeout=30.0,
@@ -877,7 +884,7 @@ class FirecrackerEngine:
                 },
                 timeout=180.0,
             )
-            _punch_holes(tmp_snap / "mem")
+            _punch_holes(tmp_snap / "mem", fsync=True)
             (tmp_snap / "meta.json").write_text(
                 json.dumps({"rootfs": str(rootfs_img), "deps": str(deps_img) if deps_img else None, "mem_mib": self.mem_size_mib}),
                 encoding="utf-8",
@@ -975,7 +982,7 @@ class FirecrackerEngine:
                     {
                         "snapshot_path": str(pre_dir / "vmstate"),
                         "mem_backend": {"backend_type": "File", "backend_path": str(pre_dir / "mem")},
-                        "enable_diff_snapshots": True,
+                        "track_dirty_pages": True,
                         "resume_vm": True,
                     },
                     timeout=30.0,

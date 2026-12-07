@@ -833,10 +833,14 @@ def _remote_http(sock_path: Path, method: str, path: str, body: dict[str, Any] |
         conn.close()
 
 
-def _remote_daemon_build(sock_path: Path) -> str | None:
+def _remote_daemon_build(sock_path: Path, engine_mode: str = "auto") -> str | None:
+    """The build of the daemon answering on `sock_path`, or None. A daemon running another backend engine than
+    the one asked for (`auto` accepts any) reports a build that matches nothing, so it is replaced."""
     with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
         res = _remote_http(sock_path, "GET", "/health", timeout=3.0)
         if res.get("ok"):
+            if engine_mode not in ("auto", str(res.get("engine"))):
+                return f"{res.get('build', '')}+engine={res.get('engine')}"
             return str(res.get("build", ""))
     return None
 
@@ -955,13 +959,13 @@ def ensure_remote_daemon(
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sock = (sock_path or state_dir / "server.sock").resolve()
-    if _remote_daemon_build(sock) == BUILD_ID:
+    if _remote_daemon_build(sock, engine_mode) == BUILD_ID:
         return sock
 
     lock_path = state_dir / "remote.lock"
     with lock_path.open("a+") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        cur = _remote_daemon_build(sock)
+        cur = _remote_daemon_build(sock, engine_mode)
         if cur == BUILD_ID:
             return sock
         if cur is not None:
@@ -999,7 +1003,7 @@ def ensure_remote_daemon(
             if proc.poll() is not None:
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
                 raise RuntimeError(f"leanboost remote server exited ({proc.returncode}):\n{tail}")
-            if _remote_daemon_build(sock) == BUILD_ID:
+            if _remote_daemon_build(sock, engine_mode) == BUILD_ID:
                 proc.returncode = 0
                 return sock
             time.sleep(0.03)
