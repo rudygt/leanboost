@@ -479,6 +479,62 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertTrue(snaps[2].is_dir(), "kept ctx-newest must remain")
             self.assertEqual(eng.context_snapshot_count(), 2)
 
+    def test_ensure_daemon_respects_no_start_and_never_downgrades_remote_daemon(self) -> None:
+        import socket
+
+        from leanboost.session import ensure_daemon
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-guard-") as td:
+            sdir = Path(td)
+            sock_path = sdir / "session.sock"
+
+            # 1. LEANBOOST_SESSION_NO_START=1 refuses to spawn when nothing is running
+            old_no_start = os.environ.get("LEANBOOST_SESSION_NO_START")
+            os.environ["LEANBOOST_SESSION_NO_START"] = "1"
+            try:
+                with self.assertRaises(ConnectionError):
+                    ensure_daemon(sdir, None)
+            finally:
+                if old_no_start is None:
+                    os.environ.pop("LEANBOOST_SESSION_NO_START", None)
+                else:
+                    os.environ["LEANBOOST_SESSION_NO_START"] = old_no_start
+
+            # 2. Stub remote daemon with stale build id must NOT be replaced by a scrubbed client
+            stop = threading.Event()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(0.2)
+            self.addCleanup(srv.close)
+
+            def serve() -> None:
+                while not stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.recv(4096)
+                        conn.sendall(b'{"ok": true, "build": "stale-build", "engine": "remote"}\n')
+
+            t = threading.Thread(target=serve, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (stop.set(), t.join(timeout=2.0)))
+
+            old_eng = os.environ.pop("LEANBOOST_ENGINE", None)
+            try:
+                got = ensure_daemon(sdir, None)
+                self.assertEqual(got, sock_path)
+                os.environ["LEANBOOST_SESSION_NO_START"] = "1"
+                self.assertEqual(ensure_daemon(sdir, None), sock_path)
+            finally:
+                os.environ.pop("LEANBOOST_SESSION_NO_START", None)
+                if old_eng is not None:
+                    os.environ["LEANBOOST_ENGINE"] = old_eng
+
 
 if __name__ == "__main__":
     unittest.main()

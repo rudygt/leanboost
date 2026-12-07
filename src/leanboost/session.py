@@ -889,30 +889,53 @@ def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[
     return _rpc(session_dir / "session.sock", req, timeout)
 
 
-def _daemon_build(sock_path: Path) -> str | None:
-    """The build of the daemon answering on `sock_path` ("" from one that predates builds), or None."""
-    with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
+def _daemon_ping(sock_path: Path) -> dict[str, Any] | None:
+    """Reply of `{"op": "ping"}` from the daemon answering on `sock_path`, or None."""
+    with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError, ValueError):
         res = _rpc(sock_path, {"op": "ping"}, 3.0)
         if res.get("ok"):
-            return str(res.get("build", ""))
+            return res
     return None
+
+
+def _daemon_build(sock_path: Path) -> str | None:
+    """The build of the daemon answering on `sock_path` ("" from one that predates builds), or None."""
+    info = _daemon_ping(sock_path)
+    return str(info.get("build", "")) if info is not None else None
+
+
+def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
+    if info is None:
+        return False
+    if no_start:
+        return True
+    if str(info.get("build", "")) == BUILD_ID:
+        return True
+    # Never let a client whose remote env vars were scrubbed downgrade a live remote daemon to local.
+    if info.get("engine") == "remote" and (os.environ.get("LEANBOOST_ENGINE") or "").strip().lower() != "remote":
+        return True
+    return False
 
 
 def ensure_daemon(session_dir: Path, root: Path | None, *, max_open: int = DEFAULT_MAX_OPEN) -> Path:
     """The socket of a daemon running this build for `session_dir`. A daemon from other code is stopped first:
-    it would answer the ops it lacks with `Unknown op`."""
-    session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    it would answer the ops it lacks with `Unknown op`. When `LEANBOOST_SESSION_NO_START=1`, an existing
+    daemon is always reused and no new daemon is spawned."""
+    no_start = os.environ.get("LEANBOOST_SESSION_NO_START") == "1"
     sock_path = session_dir / "session.sock"
-    if _daemon_build(sock_path) == BUILD_ID:
+    if _can_reuse_daemon(_daemon_ping(sock_path), no_start=no_start):
         return sock_path
+    if no_start:
+        raise ConnectionError(f"no running leanboost session at {session_dir} (LEANBOOST_SESSION_NO_START=1)")
 
+    session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = session_dir / "session.lock"
     with lock_path.open("a+") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        build = _daemon_build(sock_path)
-        if build == BUILD_ID:
+        info = _daemon_ping(sock_path)
+        if _can_reuse_daemon(info, no_start=no_start):
             return sock_path
-        if build is not None:
+        if info is not None:
             stop_daemon(session_dir)
 
         sock_path.unlink(missing_ok=True)
@@ -991,7 +1014,12 @@ def serve_daemon(
                 req = json.loads(raw.decode("utf-8"))
                 op = req.get("op")
                 if op == "ping":
-                    res: dict[str, Any] = {"ok": True, "pid": os.getpid(), "build": BUILD_ID}
+                    res: dict[str, Any] = {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "build": BUILD_ID,
+                        "engine": pool.engine.name,
+                    }
                 elif op == "status":
                     res = pool.status()
                 elif op == "quit":
