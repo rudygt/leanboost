@@ -450,6 +450,35 @@ class TestRemoteHardening(unittest.TestCase):
             pool.close()
             self.assertEqual(closed, [True])
 
+    def test_firecracker_context_snapshot_lru_prunes_oldest_and_keeps_preimport(self) -> None:
+        from leanboost.firecracker_engine import FirecrackerEngine
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-fc-lru-") as td:
+            eng = FirecrackerEngine(work_dir=Path(td), max_ctx_snaps=2)
+            pre = eng.snaps_dir / "preimport-base"
+            pre.mkdir()
+            (pre / "meta.json").write_text("{}", encoding="utf-8")
+
+            snaps = []
+            for idx, name in enumerate(("ctx-oldest", "ctx-middle", "ctx-newest")):
+                d = eng.snaps_dir / name
+                d.mkdir()
+                rf = d / "ready.json"
+                rf.write_text("{}", encoding="utf-8")
+                ts = 1_700_000_000 + idx * 100
+                os.utime(rf, (ts, ts))
+                snaps.append(d)
+
+            # Touch ctx-oldest so it becomes most recently used -> ctx-middle should be evicted
+            os.utime(snaps[0] / "ready.json", (1_700_000_999, 1_700_000_999))
+            removed = eng.prune_context_snapshots(keep=snaps[2])
+            self.assertEqual(removed, 1)
+            self.assertTrue(pre.is_dir(), "preimport snapshot must never be pruned")
+            self.assertTrue(snaps[0].is_dir(), "recently touched ctx-oldest must be kept")
+            self.assertFalse(snaps[1].is_dir(), "least recently used ctx-middle must be pruned")
+            self.assertTrue(snaps[2].is_dir(), "kept ctx-newest must remain")
+            self.assertEqual(eng.context_snapshot_count(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

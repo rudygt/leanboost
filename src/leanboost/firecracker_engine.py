@@ -42,6 +42,7 @@ from .toolchain import CACHE_ROOT, discover_native_preload, lean_version
 DEFAULT_VSOCK_PORT = 5001
 DEFAULT_VCPUS = int(os.environ.get("LEANBOOST_FC_VCPUS", "2"))
 DEFAULT_MEM_MIB = int(os.environ.get("LEANBOOST_FC_MEM_MIB", "5120"))
+DEFAULT_MAX_CTX_SNAPS = int(os.environ.get("LEANBOOST_FC_MAX_SNAPS", "20"))
 DEFAULT_FC_WORK = Path(os.environ.get("LEANBOOST_FC_DIR") or CACHE_ROOT / "firecracker")
 
 FC_INIT_SCRIPT = """\
@@ -722,6 +723,7 @@ class FirecrackerEngine:
         kernel_path: Path | None = None,
         vcpu_count: int = DEFAULT_VCPUS,
         mem_size_mib: int = DEFAULT_MEM_MIB,
+        max_ctx_snaps: int = DEFAULT_MAX_CTX_SNAPS,
     ) -> None:
         self.work_dir = (work_dir or DEFAULT_FC_WORK).resolve()
         self.snaps_dir = (snaps_dir or self.work_dir / "snaps").resolve()
@@ -733,8 +735,43 @@ class FirecrackerEngine:
         self._kernel_path = kernel_path
         self.vcpu_count = vcpu_count
         self.mem_size_mib = mem_size_mib
+        self.max_ctx_snaps = max_ctx_snaps
         self._build_lock = threading.Lock()
         self._session_bins: dict[Path, Path] = {}
+
+    def context_snapshot_count(self) -> int:
+        return sum(1 for p in self.snaps_dir.glob("ctx-*") if p.is_dir())
+
+    def prune_context_snapshots(self, *, keep: Path | None = None) -> int:
+        """LRU-evict oldest `ctx-*` snapshot directories past `self.max_ctx_snaps` (keeps `preimport-*`)."""
+        if self.max_ctx_snaps <= 0:
+            return 0
+        keep_resolved = keep.resolve() if keep is not None else None
+        snaps: list[tuple[int, Path]] = []
+        for p in self.snaps_dir.glob("ctx-*"):
+            if not p.is_dir():
+                continue
+            stamp_file = p / "ready.json"
+            try:
+                mtime_ns = (stamp_file if stamp_file.is_file() else p).stat().st_mtime_ns
+            except OSError:
+                continue
+            snaps.append((mtime_ns, p))
+        if len(snaps) <= self.max_ctx_snaps:
+            return 0
+        snaps.sort(key=lambda item: item[0], reverse=True)
+        removed = 0
+        kept = 0
+        for _, p in snaps:
+            if keep_resolved is not None and p.resolve() == keep_resolved:
+                kept += 1
+                continue
+            if kept < self.max_ctx_snaps:
+                kept += 1
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+            removed += 1
+        return removed
 
     def firecracker_bin(self) -> Path:
         if self._fc_bin and self._fc_bin.is_file():
@@ -959,6 +996,8 @@ class FirecrackerEngine:
             ctx_dir = self.snaps_dir / f"ctx-{kh.hexdigest()[:16]}"
             ready_file = ctx_dir / "ready.json"
             if ready_file.is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file():
+                with contextlib.suppress(OSError):
+                    os.utime(ready_file, None)
                 meta = json.loads(ready_file.read_text(encoding="utf-8"))
                 return ctx_dir, meta["ready_info"], bool(meta.get("native", native))
 
@@ -1050,6 +1089,7 @@ class FirecrackerEngine:
                     shutil.rmtree(tmp_ctx, ignore_errors=True)
                 else:
                     tmp_ctx.rename(ctx_dir)
+                self.prune_context_snapshots(keep=ctx_dir)
                 return ctx_dir, ready_info, native
             except Exception:
                 shutil.rmtree(tmp_ctx, ignore_errors=True)

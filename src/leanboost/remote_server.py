@@ -777,6 +777,11 @@ class RemoteSessionHub:
             "memory_budget_mib": self.memory_budget_kib // 1024,
             "cas_objects": self.cas.object_count(),
             "manifests_building": self.manifests.building_ids(),
+            **(
+                {"context_snapshots": self.engine.context_snapshot_count()}
+                if isinstance(self.engine, FirecrackerEngine)
+                else {}
+            ),
             "workers": workers,
         }
 
