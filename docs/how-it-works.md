@@ -1,0 +1,28 @@
+# How it works
+
+- **Sessions.** One worker process per set of imports loads them once.
+  - The worker keeps Lean's state after each command of the file. A check elaborates only
+    from the first changed command onward.
+  - The last command, goal queries and tactic tries run in a forked child process. The warm
+    parent never changes, and a runaway tactic is killed without losing the session.
+  - After loading, the worker marks the imported environment as permanent and compacts its
+    heap. Forked children then share that memory with the parent instead of copying it.
+- **Engines.** Where a worker runs is behind a small interface (`leanboost/engine.py`): start a
+  worker for a header, send it requests, and report whether it is alive and how much memory it
+  has written. The default runs workers as local child processes; others run them on another
+  machine or in microVMs. See [Engines](engines.md).
+- **Native tactics.** If the project has built Mathlib's shared library
+  (`leanboost-session native`), workers load it, so tactics run compiled code.
+  - For a file that is a `module`, Lean runs only part of each import's native initialization,
+    but compiled tactic code can depend on the rest (a crash in Lean up to at least 4.38).
+    Workers import such files with the initialization the language server uses, which runs both
+    parts. The import itself (what the file can see) stays as in `lake build`.
+- **Index.** A small Lean program reads each module's `.olean` files and writes, for every
+  theorem, a 128-bit hash of its normalized statement. The session worker computes the same
+  hash for a statement you type.
+- **Profiling and fidelity.** `profile` records wall time, `IO.getNumHeartbeats`, unique
+  substantive `InfoTree` tactic spans, and syntax-tree token counts per command inside the
+  same forked worker. `fidelity` walks the file's kernel environment (skipping spliced
+  `staleProofs` checkpoints so axiom checks never read stale proofs) to hash alpha-normalized
+  types and non-theorem bodies, and records each declaration's attributes and its axioms from
+  Lean's `collectAxioms`.

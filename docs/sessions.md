@@ -1,0 +1,130 @@
+# Checking files: `leanboost-session`
+
+Run the commands anywhere inside your Lake project.
+
+```sh
+leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
+leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
+leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
+leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
+leanboost-session try-many MyProject/Foo.lean 42 "rfl" "simp" "omega" "ring"
+leanboost-session profile MyProject/Foo.lean        # per-command time, heartbeats, tactics, tokens
+leanboost-session fidelity MyProject/Foo.lean --save base.json
+leanboost-session fidelity MyProject/Foo.lean --baseline base.json
+leanboost-session native                            # once: Mathlib's tactics as native code
+leanboost-session remote setup my-server            # run workers on another machine (see engines.md)
+leanboost-session status                            # the warm workers
+leanboost-session stop
+```
+
+`--json` gives machine-readable output for every command. `profile` and `fidelity` are
+described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
+[Engines](engines.md).
+
+## `check`
+
+- Exit status: 0 when the file has no errors, 1 when it has an error or its check timed out,
+  and 3 when the session could not check the file at all, so a script can fall back to
+  `lake build`.
+- After an unknown identifier or constant, it suggests the closest names in the project's lemma
+  index ([`leanboost-lemmas index`](lemmas.md)), or, if the name exists but is not imported, the
+  module that declares it:
+  ```
+  Analysis/Section_5_1.lean:146:6: error: Unknown constant `Rat.Steady.co`
+    did you mean `Chapter5.Rat.Steady.coe` (Analysis.Section_5_1)
+  ```
+- `check --fix` applies the edits Lean's own diagnostics spell out ([below](#apply-leans-fixes))
+  and checks the file again. The edits stay only if the re-check shows no new problem; `check`
+  then lists each fix and says the file changed on disk. Otherwise the file is put back as it
+  was.
+- If the file imports a module of your project that is missing, older than its source, or
+  built before you last switched commits (checkout, pull, rebase), the check runs `lake build`
+  for it first. Lake rebuilds only what is out of date, so after a switch the first check of
+  each file can take longer.
+- The project's Lean options (`leanOptions`: `autoImplicit`, linters, ...) apply per library,
+  as in the editor. Arguments a project passes to command-line builds only (`moreLeanArgs`,
+  such as `-Dwarn.sorry=false`) do not, so `check` still reports every `sorry`. A
+  `lakefile.lean` is evaluated by Lake once per change to it; if that fails, `check` says it
+  is using Lean's defaults.
+
+## `goals`, `try` and `try-many`
+
+- `goals FILE LINE` prints the open goals at a line.
+- `try FILE LINE TACTIC` runs a tactic at a line in a throwaway copy of the session. It prints
+  `PROVED`, or the goals that remain, and the file is not changed.
+- `try-many FILE LINE T1 T2 ...` runs several candidate tactics in parallel against the same
+  proof state. It stops the others as soon as one closes all goals; `--all` runs every
+  candidate. `--parallel` sets how many run at once (default 4, at most 8) and `--timeout`
+  the limit per tactic (default 10 s).
+
+## `native`
+
+`leanboost-session native` builds Mathlib's tactics as native code once per Mathlib version
+(`lake build Mathlib:shared`: about 2 minutes on 16 cores and 210 MB of libraries). Workers
+started afterwards load them; each worker then holds about 50 MB more memory. Until then,
+`check` says so once when it starts a worker that imports Mathlib.
+
+Native code speeds up Mathlib's own tactics (`norm_num`, `positivity`, `linarith`, simp
+extensions), not Lean's elaborator, which is compiled already. Every new worker starts faster,
+which matters whenever a file's imports change.
+
+## The daemon
+
+- The first command starts a background daemon for the project. It keeps up to two warm
+  workers, one for each set of imports, and stops after 15 idle minutes.
+- A daemon started by other leanboost code, before an upgrade or a branch switch, is stopped
+  and replaced.
+- `status` lists the warm workers; `stop` stops the daemon.
+- The first check of a file starts a worker for its imports, which takes a few seconds with
+  Mathlib. Later checks of files with the same imports reuse it.
+
+### Sandboxes and managed daemons
+
+If the agent's sandbox does not allow background processes, start the daemon outside the
+sandbox, and set `LEANBOOST_SESSION_DIR` in the agent's environment to the same directory:
+
+```sh
+leanboost-session serve --root . --session-dir /tmp/leanboost-myproject --idle 0 &
+```
+
+`check --no-start` then uses only that daemon, and exits 3 if it is not running.
+`LEANBOOST_SESSION_NO_START=1` makes every command reuse the running daemon and never stop,
+replace or start one.
+
+## The first run
+
+The worker links against the [Lean REPL](https://github.com/leanprover-community/repl) built
+for your toolchain. On the first run, leanboost clones the REPL at the tag that matches your
+Lean version (for example `v4.37.0-rc1`), builds it with your toolchain, and links the worker.
+For a patch release that the REPL does not tag, such as 4.34.1, it uses the first release of
+the same minor version (`v4.34.0`). All of this goes under `~/.cache/leanboost` and happens
+once per toolchain. If the REPL has no tag for your version, build a matching REPL yourself
+and set `LEANBOOST_REPL_DIR` to its directory.
+
+## Apply Lean's fixes
+
+`leanboost-session check --fix` does this from the command line. The same steps from Python:
+
+```python
+from pathlib import Path
+from leanboost import autofix
+from leanboost.session import FileSessionPool
+
+pool = FileSessionPool(root=Path("."))
+path = Path("MyProject/Foo.lean")
+before = pool.check(path)
+text = path.read_text()
+edits = autofix.plan(text, before["diagnostics"])
+path.write_text(autofix.apply(text, edits))
+after = pool.check(path)
+fixed = autofix.fixed_messages(before["diagnostics"], text, edits)
+if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnostics"]):
+    path.write_text(text)  # the fix made things worse: put the file back
+```
+
+`autofix.plan` turns these diagnostics into edits:
+- unused simp arguments;
+- deprecated names, when the replacement has the same type;
+- hints that show a character diff, such as `letI` to `let`.
+
+`autofix.similar_names` lists the indexed names closest to an unknown identifier.

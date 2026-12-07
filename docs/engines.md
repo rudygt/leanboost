@@ -1,0 +1,158 @@
+# Engines: where workers run
+
+A worker is the process that keeps a file's imports loaded. `LEANBOOST_ENGINE` chooses where
+workers run:
+
+| Engine | Where | Needs |
+|---|---|---|
+| `local` (default) | child processes on this machine, one `fork()` per request | nothing more |
+| `remote` | on another machine, reached over SSH | SSH access to a Linux host |
+| `firecracker` | in KVM microVMs on this machine, cloned from memory snapshots | `/dev/kvm`, Firecracker |
+
+`local` is what the measurements in the README use. `remote` and `firecracker` are new in 0.3.0.
+All engines implement the same small interface (`leanboost/engine.py`), so the commands and
+their output are the same whichever engine runs them.
+
+## `remote`: workers on another machine
+
+The remote engine runs workers on a server you can reach over SSH. Your machine keeps the
+files and the daemon; the server keeps the warm workers.
+
+- The connection is an SSH forward of a Unix socket (`ssh -L local.sock:remote.sock`). The
+  server opens no TCP port.
+- Only your project's own `.olean` files that the checked file imports are uploaded, each once,
+  by SHA-256. The server fetches pinned dependencies such as Mathlib itself, from your
+  `lake-manifest.json`.
+- Several local worktrees of the same project share the server's warm workers.
+
+### Set up
+
+The server needs Linux, `python3`, `git`, `curl`, and SSH access with a key (`BatchMode`).
+From inside your project:
+
+```sh
+leanboost-session remote setup my-server
+```
+
+This installs elan and your project's toolchain on the server if they are missing, copies this
+leanboost to it and starts its server, fetches the project's dependencies from
+`lake-manifest.json`, builds Mathlib's native tactics (`--no-native` skips this) and warms an
+`import Mathlib` worker (`--no-warm` skips this). The first setup of a Mathlib project can take
+a while; later ones reuse what is there.
+
+Then check files as usual, with the engine set:
+
+```sh
+export LEANBOOST_ENGINE=remote LEANBOOST_REMOTE=my-server
+leanboost-session check MyProject/Foo.lean
+```
+
+`my-server` is anything `ssh` accepts as a target. `LEANBOOST_REMOTE_SSH` (or `--ssh`) replaces
+the SSH command, for example `ssh -i /path/to/key`. `LEANBOOST_REMOTE` can also be
+`unix:///path/to/server.sock`, for a socket that is already forwarded or local.
+
+### Manage the server
+
+```sh
+leanboost-session remote status my-server          # the server's state, as JSON
+leanboost-session remote status my-server --stats  # latency per operation, upload hit rate, snapshots, host memory and disk
+leanboost-session remote stop my-server
+```
+
+On the server, `--engine` (or `LEANBOOST_REMOTE_BACKEND` on the client) picks how workers run:
+`firecracker` when `/dev/kvm` is usable and Firecracker and a guest kernel are found, otherwise
+`local`; that is `auto`, the default. The server stops after an hour without requests.
+
+### Kimina-compatible API
+
+The server also answers the [Kimina Lean server](https://github.com/project-numina/kimina-lean-server)
+endpoints `POST /api/check` and `POST /verify`, so tools written for Kimina can use it.
+
+```sh
+leanboost-session remote tunnel my-server --sock ~/.leanboost/kimina.sock   # a private Unix socket
+LEANBOOST_REMOTE_TOKEN=... leanboost-session remote tunnel my-server        # http://127.0.0.1:8000 (--port to change)
+```
+
+```sh
+curl -s --unix-socket ~/.leanboost/kimina.sock http://localhost/api/check -H 'Content-Type: application/json' \
+  -d '{"snippets": [{"id": "1", "code": "import Mathlib\ntheorem t : 2 + 2 = 4 := by norm_num"}], "timeout": 60}'
+```
+
+### Access
+
+The server's socket lives in a directory only your user on the server can open, so anyone who
+can use it can already run commands as you there.
+
+A tunnel on TCP `127.0.0.1` is different: every local user can reach it. `remote tunnel`
+therefore refuses to open one unless `LEANBOOST_REMOTE_TOKEN` (or `LEAN_SERVER_API_KEY`) is set
+(`--allow-unauthenticated` overrides this); `--sock` forwards to a Unix socket that only you
+can open instead. The server requires the token as a bearer token (`Authorization: Bearer ...`)
+only when the same variable is set in the server's own environment, so set it on both sides.
+
+## `firecracker`: workers in microVMs
+
+The Firecracker engine runs each worker in a networkless KVM microVM. A worker that has loaded
+a file's imports is captured once as a memory snapshot; each request restores a copy-on-write
+clone of it in about 2.6 ms, talks to it over `AF_VSOCK`, and throws it away. A proof runs
+with no network and sees only the microVM's own disks.
+
+```sh
+LEANBOOST_ENGINE=firecracker leanboost-session check MyProject/Foo.lean
+```
+
+It also runs as the backend of a `remote` server, which picks it by default where it can.
+
+Requirements:
+
+- Linux with `/dev/kvm` readable and writable by your user.
+- A Firecracker binary (written against Firecracker 1.18's snapshot API): `LEANBOOST_FC_BIN`,
+  `firecracker` on `PATH`, or `firecracker-v*-<arch>` under the work directory.
+- A guest kernel: `LEANBOOST_FC_KERNEL`, or a `vmlinux*` file under the work directory or `~/fc`.
+- `mkfs.ext4`. The guest's root file system is built from the Lean toolchain and the worker,
+  on top of a base system: `LEANBOOST_FC_BASE_ROOTFS` (a directory), `LEANBOOST_FC_SQUASHFS`,
+  or a `*squashfs*` file under the work directory or `~/fc` (needs `unsquashfs`). Without one,
+  a minimal system is copied from the host.
+- Preferably XFS for the work directory (`LEANBOOST_FC_DIR`, default
+  `~/.cache/leanboost/firecracker`): snapshots are then copied as reflinks, in milliseconds. On
+  ext4 they are sparse copies.
+
+Each microVM gets 5 GiB of memory (`LEANBOOST_FC_MEM_MIB`) and 2 to 4 vCPUs
+(`LEANBOOST_FC_VCPUS`).
+
+`LEANBOOST_ENGINE=unix_socket` runs the same worker protocol over a Unix socket without KVM.
+The tests use it, and it works on hosts without KVM.
+
+## Variables
+
+Client:
+
+| Variable | Effect |
+|---|---|
+| `LEANBOOST_ENGINE` | `local` (default), `remote`, `firecracker` or `unix_socket` |
+| `LEANBOOST_REMOTE` | SSH target, or `unix:///path/to/server.sock`, for `remote` |
+| `LEANBOOST_REMOTE_SSH` | SSH command and flags for `remote` (for example `ssh -i /path/to/key`) |
+| `LEANBOOST_REMOTE_BACKEND` | how the server runs workers: `auto` (default), `firecracker`, `local` or `unix_socket` |
+| `LEANBOOST_REMOTE_TOKEN` | bearer token sent to the server (`LEAN_SERVER_API_KEY` also works) |
+
+Server (read from the server's environment):
+
+| Variable | Effect |
+|---|---|
+| `LEANBOOST_REMOTE_TOKEN` | require this bearer token (`LEAN_SERVER_API_KEY` also works) |
+| `LEANBOOST_REMOTE_DIR` | the server's state directory (default `~/.cache/leanboost/remote`) |
+| `LEANBOOST_REMOTE_IDLE` | seconds without requests before the server stops (default 3600) |
+| `LEANBOOST_REMOTE_MEMORY_PERCENT` | share of the server's memory its workers may hold together (default 65) |
+| `LEANBOOST_REMOTE_CAS_MAX_MIB` | disk cap for uploaded `.olean` files, least recently used dropped first (default 4096) |
+
+Firecracker:
+
+| Variable | Effect |
+|---|---|
+| `LEANBOOST_FC_DIR` | work directory for images and snapshots (default `~/.cache/leanboost/firecracker`) |
+| `LEANBOOST_FC_BIN` | the Firecracker binary |
+| `LEANBOOST_FC_KERNEL` | the guest kernel |
+| `LEANBOOST_FC_SQUASHFS`, `LEANBOOST_FC_BASE_ROOTFS` | base system for the guest, as a squashfs image or a directory |
+| `LEANBOOST_FC_MEM_MIB` | memory per microVM (default 5120) |
+| `LEANBOOST_FC_VCPUS` | vCPUs per microVM (default: the number of CPUs, between 2 and 4) |
+| `LEANBOOST_FC_MAX_SNAPS` | snapshots of loaded imports to keep, least recently used dropped first (default 20) |
+| `LEANBOOST_FC_MAX_IMAGES` | root, dependency and pre-import images to keep (default 3) |

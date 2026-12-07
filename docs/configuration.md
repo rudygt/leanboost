@@ -1,0 +1,20 @@
+# Configuration
+
+| Variable | Effect |
+|---|---|
+| `LEAN_SYSROOT` | use this Lean toolchain |
+| `LEANBOOST_REPL_DIR` | use this REPL build instead of cloning one |
+| `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
+| `LEANBOOST_SESSION_DIR` | the daemon's directory (its socket and log); default: one per project under the cache |
+| `LEANBOOST_SESSION_NO_START=1` | reuse an externally managed session daemon; never stop, replace, or start one |
+| `LEANBOOST_MAX_OPEN` | warm workers per project (default 2) |
+| `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
+| `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, the least recently used worker is closed first (also `leanboost-session serve --memory-percent`) |
+| `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
+| `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
+| `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
+| `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
+| `LEANBOOST_ENGINE` | where workers run: `local` (default), `remote` or `firecracker` |
+
+The variables of the `remote` and `firecracker` engines are listed in [Engines](engines.md#variables).
