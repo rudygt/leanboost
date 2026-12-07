@@ -1400,6 +1400,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
     p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
     p_remote.add_argument("--no-native", action="store_true", help="Skip building native Mathlib:shared during `remote setup`")
+    p_remote.add_argument("--no-warm", action="store_true", help="Skip pre-warming the `import Mathlib` snapshot during `remote setup`")
+    p_remote.add_argument("--stats", action="store_true", help="Print a compact metrics summary for `remote status`")
     p_remote.add_argument("--root", default=None)
     p_remote.add_argument("--json", action="store_true")
 

@@ -31,14 +31,14 @@ import sys
 import threading
 import time
 import zlib
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
 from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
-from .session import BUILD_ID, _IMPORT_RE, machine_memory_kib
+from .session import BUILD_ID, _IMPORT_RE, _cgroup_dirs, machine_memory_kib
 from .toolchain import (
     CACHE_ROOT,
     dependency_dirs,
@@ -51,7 +51,87 @@ from .toolchain import (
 DEFAULT_REMOTE_DIR = Path(os.environ.get("LEANBOOST_REMOTE_DIR") or CACHE_ROOT / "remote")
 DEFAULT_REMOTE_IDLE = float(os.environ.get("LEANBOOST_REMOTE_IDLE", "3600"))
 DEFAULT_REMOTE_MEM_PCT = float(os.environ.get("LEANBOOST_REMOTE_MEMORY_PERCENT", "65"))
+DEFAULT_REMOTE_CAS_MAX_MIB = int(os.environ.get("LEANBOOST_REMOTE_CAS_MAX_MIB", "4096"))
+DEFAULT_REMOTE_MAX_ENVS = int(os.environ.get("LEANBOOST_REMOTE_MAX_ENVS", "32"))
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _host_metrics(state_dir: Path) -> dict[str, Any]:
+    """Read cgroup v2 memory/OOM stats and filesystem disk usage for `state_dir`."""
+    out: dict[str, Any] = {}
+    for cg in _cgroup_dirs():
+        stat_p = cg / "memory.stat"
+        if stat_p.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                kv = {}
+                for line in stat_p.read_text(encoding="utf-8").splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] in ("anon", "file"):
+                        kv[parts[0]] = int(parts[1])
+                if kv:
+                    out["cgroup_anon_mib"] = round(kv.get("anon", 0) / (1 << 20), 1)
+                    out["cgroup_file_mib"] = round(kv.get("file", 0) / (1 << 20), 1)
+                    break
+    for cg in _cgroup_dirs():
+        ev_p = cg / "memory.events"
+        if ev_p.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                for line in ev_p.read_text(encoding="utf-8").splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == "oom_kill":
+                        out["cgroup_oom_kills"] = int(parts[1])
+                        break
+                if "cgroup_oom_kills" in out:
+                    break
+    with contextlib.suppress(OSError):
+        du = shutil.disk_usage(state_dir)
+        out["disk_used_gib"] = round(du.used / (1 << 30), 2)
+        out["disk_free_gib"] = round(du.free / (1 << 30), 2)
+        out["disk_total_gib"] = round(du.total / (1 << 30), 2)
+    return out
+
+
+class RemoteMetrics:
+    """Thread-safe bounded ring-buffer latency and call-count metrics for `RemoteSessionHub`."""
+
+    def __init__(self, *, window: int = 256) -> None:
+        self._started = time.monotonic()
+        self._lock = threading.Lock()
+        self._window = window
+        self._counts: dict[str, int] = {}
+        self._errors: dict[str, int] = {}
+        self._lat_ms: dict[str, deque[float]] = {}
+
+    def record(self, op: str, *, cold: bool, wall_ms: float, ok: bool) -> None:
+        key = f"{op or 'unknown'}.{'cold' if cold else 'warm'}"
+        with self._lock:
+            self._counts[key] = self._counts.get(key, 0) + 1
+            if not ok:
+                self._errors[key] = self._errors.get(key, 0) + 1
+            buf = self._lat_ms.get(key)
+            if buf is None:
+                buf = self._lat_ms[key] = deque(maxlen=self._window)
+            buf.append(wall_ms)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            ops: dict[str, dict[str, Any]] = {}
+            for key in sorted(self._counts):
+                vals = sorted(self._lat_ms.get(key) or [])
+                entry: dict[str, Any] = {
+                    "count": self._counts[key],
+                    "errors": self._errors.get(key, 0),
+                }
+                if vals:
+                    n = len(vals)
+                    entry["p50_ms"] = round(vals[n // 2], 1)
+                    entry["p90_ms"] = round(vals[min(n - 1, int(0.9 * n))], 1)
+                    entry["max_ms"] = round(vals[-1], 1)
+                ops[key] = entry
+            return {
+                "uptime_s": round(time.monotonic() - self._started, 1),
+                "ops": ops,
+            }
 
 
 def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
@@ -85,12 +165,37 @@ def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
 class CASStore:
     """Content-addressed store for uploaded project `.olean`, `.server`, `.private`, and `.ir` files."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_bytes: int = DEFAULT_REMOTE_CAS_MAX_MIB * (1 << 20),
+        max_envs: int = DEFAULT_REMOTE_MAX_ENVS,
+    ) -> None:
         self.objs_dir = root / "cas"
         self.envs_dir = root / "envs"
         self.objs_dir.mkdir(parents=True, exist_ok=True)
         self.envs_dir.mkdir(parents=True, exist_ok=True)
+        self.max_bytes = max_bytes
+        self.max_envs = max_envs
         self._env_lock = threading.Lock()
+        self._prune_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._missing_checks = 0
+        self._digests_requested = 0
+        self._digests_hit = 0
+        self._uploads = 0
+        self._bytes_uploaded = 0
+        self._evicted_blobs = 0
+        self._evicted_envs = 0
+        self._since_prune_uploads = 0
+        self._last_prune_at = 0.0
+
+    @staticmethod
+    def _touch_throttled(path: Path) -> None:
+        with contextlib.suppress(OSError):
+            if time.time() - path.stat().st_mtime > 3600.0:
+                os.utime(path, None)
 
     def path_for(self, digest: str) -> Path:
         if not _HEX64_RE.match(digest):
@@ -100,16 +205,26 @@ class CASStore:
     def has(self, digest: str) -> bool:
         return _HEX64_RE.match(digest) is not None and self.path_for(digest).is_file()
 
-    def missing(self, digests: list[str]) -> list[str]:
+    def missing(self, digests: list[str], *, count_stats: bool = True) -> list[str]:
         seen: set[str] = set()
         out: list[str] = []
+        hits = 0
         for d in digests:
             if not _HEX64_RE.match(d):
                 raise ValueError(f"invalid sha256 digest: {d!r}")
             if d not in seen:
                 seen.add(d)
-                if not self.path_for(d).is_file():
+                p = self.path_for(d)
+                if p.is_file():
+                    hits += 1
+                    self._touch_throttled(p)
+                else:
                     out.append(d)
+        if count_stats and seen:
+            with self._stats_lock:
+                self._missing_checks += 1
+                self._digests_requested += len(seen)
+                self._digests_hit += hits
         return out
 
     def put_bytes(self, digest: str, data: bytes) -> Path:
@@ -118,6 +233,7 @@ class CASStore:
             raise ValueError(f"CAS digest mismatch: expected {digest}, got {actual}")
         dst = self.path_for(digest)
         if dst.is_file():
+            self._touch_throttled(dst)
             return dst
         dst.parent.mkdir(parents=True, exist_ok=True)
         tmp = dst.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
@@ -132,6 +248,7 @@ class CASStore:
         (count,) = struct.unpack_from("!I", payload, 0)
         off = 4
         stored = 0
+        total_raw = 0
         for _ in range(count):
             if off + 68 > len(payload):
                 raise ValueError("truncated CAS entry header")
@@ -144,10 +261,86 @@ class CASStore:
             off += zlen
             self.put_bytes(digest, raw)
             stored += 1
+            total_raw += len(raw)
+        should_prune = False
+        with self._stats_lock:
+            self._uploads += stored
+            self._bytes_uploaded += total_raw
+            self._since_prune_uploads += stored
+            now = time.monotonic()
+            if self.max_bytes > 0 and (self._since_prune_uploads >= 256 or now - self._last_prune_at >= 300.0):
+                self._since_prune_uploads = 0
+                self._last_prune_at = now
+                should_prune = True
+        if should_prune:
+            self.prune()
         return stored
 
+    def prune(self, *, max_bytes: int | None = None, max_envs: int | None = None) -> dict[str, int]:
+        """LRU-evict oldest CAS blobs past `max_bytes` (down to 85%) and oldest materialized envs past `max_envs`."""
+        lim_bytes = self.max_bytes if max_bytes is None else max_bytes
+        lim_envs = self.max_envs if max_envs is None else max_envs
+        ev_blobs = 0
+        ev_envs = 0
+        with self._prune_lock:
+            if lim_bytes > 0:
+                entries: list[tuple[int, int, Path]] = []
+                total = 0
+                for p in self.objs_dir.glob("*/*"):
+                    if not p.is_file() or ".tmp." in p.name:
+                        continue
+                    with contextlib.suppress(OSError):
+                        st = p.stat()
+                        entries.append((st.st_mtime_ns, st.st_size, p))
+                        total += st.st_size
+                if total > lim_bytes:
+                    target = int(lim_bytes * 0.85)
+                    entries.sort(key=lambda item: item[0])  # oldest first
+                    for _, sz, p in entries:
+                        if total <= target:
+                            break
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+                            total -= sz
+                            ev_blobs += 1
+            if lim_envs > 0:
+                envs: list[tuple[int, Path]] = []
+                for d in self.envs_dir.iterdir():
+                    if not d.is_dir() or d.name.startswith(".tmp-"):
+                        continue
+                    marker = d / ".ready"
+                    with contextlib.suppress(OSError):
+                        mtime = (marker if marker.is_file() else d).stat().st_mtime_ns
+                        envs.append((mtime, d))
+                if len(envs) > lim_envs:
+                    envs.sort(key=lambda item: item[0], reverse=True)
+                    for _, d in envs[lim_envs:]:
+                        shutil.rmtree(d, ignore_errors=True)
+                        ev_envs += 1
+        if ev_blobs or ev_envs:
+            with self._stats_lock:
+                self._evicted_blobs += ev_blobs
+                self._evicted_envs += ev_envs
+        return {"blobs": ev_blobs, "envs": ev_envs}
+
+    def stats(self) -> dict[str, Any]:
+        with self._stats_lock:
+            req = self._digests_requested
+            hit_rate = round(self._digests_hit / req, 4) if req > 0 else None
+            return {
+                "objects": self.object_count(),
+                "missing_checks": self._missing_checks,
+                "digests_requested": req,
+                "digests_hit": self._digests_hit,
+                "hit_rate": hit_rate,
+                "uploads": self._uploads,
+                "uploaded_mib": round(self._bytes_uploaded / (1 << 20), 2),
+                "evicted_blobs": self._evicted_blobs,
+                "evicted_envs": self._evicted_envs,
+            }
+
     def object_count(self) -> int:
-        return sum(1 for p in self.objs_dir.glob("*/*") if p.is_file() and not p.name.endswith(".tmp"))
+        return sum(1 for p in self.objs_dir.glob("*/*") if p.is_file() and ".tmp." not in p.name)
 
     def resolve_env_files(
         self,
@@ -159,7 +352,7 @@ class CASStore:
         if not env_files:
             return "empty", [], None, []
         items = sorted((str(e["path"]), str(e["sha256"])) for e in env_files)
-        missing = self.missing([sha for _, sha in items])
+        missing = self.missing([sha for _, sha in items], count_stats=False)
         if missing:
             return "", missing, None, []
 
@@ -178,9 +371,11 @@ class CASStore:
         lib_lean = env_root / "lib" / "lean"
         marker = env_root / ".ready"
         if marker.is_file():
+            self._touch_throttled(marker)
             return env_id, [], lib_lean, bundle
         with self._env_lock:
             if marker.is_file():
+                self._touch_throttled(marker)
                 return env_id, [], lib_lean, bundle
             tmp_env = self.envs_dir / f".tmp-{env_id}-{os.getpid()}-{threading.get_ident()}"
             shutil.rmtree(tmp_env, ignore_errors=True)
@@ -198,6 +393,7 @@ class CASStore:
                 shutil.rmtree(tmp_env, ignore_errors=True)
             else:
                 tmp_env.rename(env_root)
+        self.prune(max_bytes=0)
         return env_id, [], lib_lean, bundle
 
 
@@ -450,6 +646,7 @@ class RemoteSessionHub:
         self._key_locks: dict[str, threading.Lock] = {}
         self._texts_lock = threading.Lock()
         self._texts: OrderedDict[str, str] = OrderedDict()
+        self._metrics = RemoteMetrics()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(4, self.max_inflight * 2))
 
     def remember_text(self, text: str) -> str:
@@ -627,6 +824,8 @@ class RemoteSessionHub:
         with self._inflight_sem:
             with self._inflight_lock:
                 self._inflight_active += 1
+            t_exec0 = time.monotonic()
+            cold = False
             try:
                 w, cold = self._acquire_worker(
                     sysroot=sysroot,
@@ -678,6 +877,12 @@ class RemoteSessionHub:
                     )
                     res = w.execute(payload, timeout=timeout)
 
+                self._metrics.record(
+                    op,
+                    cold=cold,
+                    wall_ms=(time.monotonic() - t_exec0) * 1000.0,
+                    ok=bool(res.get("ok", True)) or "diagnostics" in res or "response" in res,
+                )
                 out = dict(
                     res,
                     cold_parent=cold,
@@ -691,10 +896,74 @@ class RemoteSessionHub:
                     out.setdefault("header_errors", header_errors)
                 return 200, out
             except Exception as exc:
+                self._metrics.record(op, cold=cold, wall_ms=(time.monotonic() - t_exec0) * 1000.0, ok=False)
                 return 500, {"ok": False, "error": str(exc)}
             finally:
                 with self._inflight_lock:
                     self._inflight_active -= 1
+
+    def warm_manifest(
+        self,
+        toolchain: str,
+        minfo: dict[str, Any],
+        *,
+        header_src: str = "import Mathlib\n",
+    ) -> dict[str, Any]:
+        """Pre-warm `deps.ext4`, `preimport`, and a base context snapshot (e.g. `import Mathlib`) for `minfo`."""
+        t0 = time.monotonic()
+        dep_dirs = list(minfo.get("dep_dirs") or [])
+        has_mathlib = any((d / "Mathlib.olean").is_file() for d in dep_dirs)
+        if not has_mathlib:
+            return {"warmed": False, "reason": "no Mathlib.olean in manifest"}
+        sysroot = self.manifests.resolve_sysroot(toolchain)
+        spec = WorkerSpec(
+            sysroot=sysroot,
+            lean_path=tuple(str(d) for d in dep_dirs),
+            header_src=header_src,
+            init_rel_path="<warm>",
+            module_name="",
+            package_name="",
+            lean_options={},
+            project_dir=self.manifests.default_project,
+            imports_sig=f"{minfo['manifest_id']}:empty",
+        )
+        if isinstance(self.engine, FirecrackerEngine):
+            ctx_dir, ready_info, native = self.engine.ensure_context_snapshot(
+                spec,
+                bundle_files=[],
+                bundle_digest="empty",
+                dep_dirs=dep_dirs,
+                native_preload=minfo.get("native_preload"),
+            )
+            return {
+                "warmed": True,
+                "header": header_src.strip(),
+                "snapshot": ctx_dir.name,
+                "native": native,
+                "import_ms": ready_info.get("import_ms"),
+                "wall_s": round(time.monotonic() - t0, 2),
+            }
+        w, cold = self._acquire_worker(
+            sysroot=sysroot,
+            manifest_id=str(minfo["manifest_id"]),
+            dep_dirs=dep_dirs,
+            native_preload=minfo.get("native_preload"),
+            env_id="empty",
+            env_lib_dir=None,
+            bundle_files=[],
+            header_src=header_src,
+            init_rel_path="<warm>",
+            module_name="",
+            package_name="",
+            lean_options={},
+        )
+        return {
+            "warmed": True,
+            "header": header_src.strip(),
+            "cold": cold,
+            "native": w.native,
+            "wall_s": round(time.monotonic() - t0, 2),
+        }
 
     def _check_one_kimina(
         self,
@@ -765,6 +1034,13 @@ class RemoteSessionHub:
                 }
                 for k, w in self._workers.items()
             ]
+        stats: dict[str, Any] = {
+            **self._metrics.snapshot(),
+            "cas": self.cas.stats(),
+            "host": _host_metrics(self.state_dir),
+        }
+        if isinstance(self.engine, FirecrackerEngine):
+            stats["snapshots"] = self.engine.snapshot_stats()
         return {
             "ok": True,
             "status": "ok",
@@ -775,13 +1051,14 @@ class RemoteSessionHub:
             "max_inflight": self.max_inflight,
             "inflight": self._inflight_active,
             "memory_budget_mib": self.memory_budget_kib // 1024,
-            "cas_objects": self.cas.object_count(),
+            "cas_objects": stats["cas"]["objects"],
             "manifests_building": self.manifests.building_ids(),
             **(
-                {"context_snapshots": self.engine.context_snapshot_count()}
-                if isinstance(self.engine, FirecrackerEngine)
+                {"context_snapshots": stats["snapshots"]["context_snapshots"]}
+                if "snapshots" in stats
                 else {}
             ),
+            "stats": stats,
             "workers": workers,
         }
 
@@ -868,12 +1145,16 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                     self._send_json(200, {"ok": True, "missing": missing})
                     return
                 if self.path == "/api/v1/manifests/ensure":
+                    tc = str(body.get("toolchain") or "")
                     info = hub.manifests.resolve_manifest(
-                        str(body.get("toolchain") or ""),
+                        tc,
                         body.get("lake_manifest"),
                         bootstrap=bool(body.get("bootstrap", False)),
                         build_native=bool(body.get("native", True)),
                     )
+                    warm_info = None
+                    if info["status"] == "ready" and bool(body.get("warm", False)):
+                        warm_info = hub.warm_manifest(tc, info)
                     self._send_json(
                         200,
                         {
@@ -881,6 +1162,7 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                             "manifest_id": info["manifest_id"],
                             "status": info["status"],
                             "native": bool(info["native_preload"]),
+                            **({"warm": warm_info} if warm_info is not None else {}),
                         },
                     )
                     return

@@ -535,6 +535,106 @@ class TestRemoteHardening(unittest.TestCase):
                 if old_eng is not None:
                     os.environ["LEANBOOST_ENGINE"] = old_eng
 
+    def test_cas_prune_image_gc_and_remote_stats_formatting(self) -> None:
+        from leanboost.firecracker_engine import FirecrackerEngine
+        from leanboost.remote_engine import format_remote_stats
+        from leanboost.remote_server import RemoteMetrics
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-gc-stats-") as td:
+            root = Path(td)
+
+            # 1. CASStore LRU pruning of blobs + materialized envs + hit-rate stats
+            cas = CASStore(root / "cas_root", max_bytes=2000, max_envs=2)
+            digests = []
+            for idx in range(4):
+                blob = bytes([idx + 1]) * 700
+                sha = hashlib.sha256(blob).hexdigest()
+                p = cas.put_bytes(sha, blob)
+                ts = 1_700_000_000 + idx * 100
+                os.utime(p, (ts, ts))
+                digests.append(sha)
+            # Hit check: 2 hits (0, 1 -> touched as recently used), 1 miss -> 66.7% hit rate
+            fake_miss = "0" * 64
+            self.assertEqual(cas.missing([digests[0], digests[1], fake_miss]), [fake_miss])
+            ev = cas.prune()
+            self.assertEqual(ev["blobs"], 2)
+            # Recently hit blobs (0, 1) stay; unhit older blobs (2, 3) are evicted
+            self.assertTrue(cas.has(digests[0]))
+            self.assertTrue(cas.has(digests[1]))
+            self.assertFalse(cas.has(digests[2]))
+            self.assertFalse(cas.has(digests[3]))
+            for idx in range(3):
+                e = cas.envs_dir / f"env{idx}"
+                e.mkdir()
+                m = e / ".ready"
+                m.write_text("ok\n", encoding="utf-8")
+                ts = 1_700_000_000 + idx * 100
+                os.utime(m, (ts, ts))
+            ev2 = cas.prune(max_bytes=0, max_envs=2)
+            self.assertEqual(ev2["envs"], 1)
+            self.assertFalse((cas.envs_dir / "env0").exists())
+            self.assertTrue((cas.envs_dir / "env2").exists())
+            cstats = cas.stats()
+            self.assertAlmostEqual(cstats["hit_rate"], 2 / 3, places=3)
+            self.assertEqual(cstats["evicted_envs"], 1)
+
+            # 2. FirecrackerEngine image & preimport GC protects referenced images
+            eng = FirecrackerEngine(work_dir=root / "fc", max_images=1)
+            r_old = eng.images_dir / "rootfs-old.ext4"
+            r_ref = eng.images_dir / "rootfs-ref.ext4"
+            r_new = eng.images_dir / "rootfs-new.ext4"
+            for idx, p in enumerate((r_old, r_ref, r_new)):
+                p.write_bytes(b"img")
+                os.utime(p, (1_700_000_000 + idx * 100, 1_700_000_000 + idx * 100))
+            pre_old = eng.snaps_dir / "preimport-old"
+            pre_new = eng.snaps_dir / "preimport-new"
+            pre_old.mkdir()
+            pre_new.mkdir()
+            (pre_old / "meta.json").write_text(json.dumps({"rootfs": str(r_old)}), encoding="utf-8")
+            (pre_new / "meta.json").write_text(json.dumps({"rootfs": str(r_ref)}), encoding="utf-8")
+            os.utime(pre_old / "meta.json", (1_700_000_100, 1_700_000_100))
+            os.utime(pre_new / "meta.json", (1_700_000_900, 1_700_000_900))
+            res = eng.prune_images(keep_rootfs=r_new)
+            self.assertEqual(res["preimports"], 1)
+            self.assertEqual(res["rootfs"], 1)
+            self.assertFalse(pre_old.exists())
+            self.assertTrue(pre_new.exists())
+            self.assertFalse(r_old.exists())
+            self.assertTrue(r_ref.exists(), "rootfs referenced by surviving preimport must stay")
+            self.assertTrue(r_new.exists(), "explicitly kept rootfs must stay")
+
+            # 3. RemoteMetrics + format_remote_stats rendering
+            m = RemoteMetrics()
+            for ms in (120.0, 240.0, 360.0):
+                m.record("check", cold=False, wall_ms=ms, ok=True)
+            m.record("check", cold=True, wall_ms=8500.0, ok=True)
+            snap = m.snapshot()
+            self.assertEqual(snap["ops"]["check.warm"]["count"], 3)
+            self.assertEqual(snap["ops"]["check.warm"]["p50_ms"], 240.0)
+            rendered = format_remote_stats(
+                {
+                    "ok": True,
+                    "engine": "firecracker",
+                    "build": "abcd1234",
+                    "pid": 42,
+                    "max_open": 6,
+                    "inflight": 0,
+                    "max_inflight": 4,
+                    "memory_budget_mib": 10649,
+                    "workers": [],
+                    "stats": {
+                        **snap,
+                        "cas": cstats,
+                        "host": {"cgroup_anon_mib": 512.0, "cgroup_oom_kills": 0, "disk_free_gib": 60.0, "disk_total_gib": 100.0},
+                        "snapshots": eng.snapshot_stats(),
+                    },
+                },
+                "worker@example.invalid",
+            )
+            self.assertIn("check.warm", rendered)
+            self.assertIn("oom_kills=0", rendered)
+            self.assertIn("hit_rate=66.7%", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -646,6 +646,62 @@ print(json.dumps({"ok": True, "elan": str(elan_bin), "toolchain": toolchain_req,
 """
 
 
+def format_remote_stats(health: dict[str, Any], target: str) -> str:
+    """Format a compact human-readable dashboard from a remote `/health` payload."""
+    stats = health.get("stats") or {}
+    host = stats.get("host") or {}
+    cas = stats.get("cas") or {}
+    snaps = stats.get("snapshots") or {}
+    workers = health.get("workers") or []
+
+    uptime = float(stats.get("uptime_s") or 0.0)
+    up_str = f"{uptime / 3600:.1f}h" if uptime >= 3600 else f"{uptime / 60:.1f}m" if uptime >= 60 else f"{uptime:.0f}s"
+    lines = [
+        f"remote: {target}  engine={health.get('engine')}  build={health.get('build')}  pid={health.get('pid')}  uptime={up_str}",
+        (
+            f"workers: {len(workers)}/{health.get('max_open')} warm  "
+            f"inflight={health.get('inflight')}/{health.get('max_inflight')}  "
+            f"budget={health.get('memory_budget_mib')} MiB"
+        ),
+    ]
+    if host:
+        parts = []
+        if "cgroup_anon_mib" in host:
+            parts.append(f"anon={host['cgroup_anon_mib']:.0f} MiB")
+        if "cgroup_file_mib" in host:
+            parts.append(f"cache={host['cgroup_file_mib']:.0f} MiB")
+        if "cgroup_oom_kills" in host:
+            parts.append(f"oom_kills={host['cgroup_oom_kills']}")
+        if "disk_free_gib" in host and "disk_total_gib" in host:
+            parts.append(f"disk_free={host['disk_free_gib']:.1f}/{host['disk_total_gib']:.1f} GiB")
+        if parts:
+            lines.append("host:    " + "  ".join(parts))
+    if cas:
+        hr = f"{cas['hit_rate'] * 100:.1f}%" if cas.get("hit_rate") is not None else "n/a"
+        lines.append(
+            f"cas:     objects={cas.get('objects', 0)}  hit_rate={hr}  "
+            f"uploads={cas.get('uploads', 0)} ({cas.get('uploaded_mib', 0):.1f} MiB)  "
+            f"evicted={cas.get('evicted_blobs', 0)}"
+        )
+    if snaps:
+        last_b = snaps.get("last_build")
+        last_str = f"  last_build={last_b['total_ms'] / 1000:.2f}s (init={last_b['init_ms'] / 1000:.2f}s)" if last_b else ""
+        lines.append(
+            f"snaps:   {snaps.get('context_snapshots', 0)}/{snaps.get('max_context_snapshots', '?')} ctx  "
+            f"hits={snaps.get('hits', 0)}  misses={snaps.get('misses', 0)}  "
+            f"evicted={snaps.get('evictions', 0)} (imgs={snaps.get('image_evictions', 0)}){last_str}"
+        )
+    ops = stats.get("ops") or {}
+    if ops:
+        lines.append("ops:")
+        for k, v in sorted(ops.items()):
+            lines.append(
+                f"  {k:20s}  n={v.get('count', 0):4d}  err={v.get('errors', 0):3d}  "
+                f"p50={v.get('p50_ms', 0):7.1f}ms  p90={v.get('p90_ms', 0):7.1f}ms  max={v.get('max_ms', 0):7.1f}ms"
+            )
+    return "\n".join(lines)
+
+
 def cli_remote(args: argparse.Namespace) -> int:
     target = (args.target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
     if not target:
@@ -689,6 +745,7 @@ def cli_remote(args: argparse.Namespace) -> int:
                         "lake_manifest": lake_manifest,
                         "bootstrap": True,
                         "native": not bool(getattr(args, "no_native", False)),
+                        "warm": not bool(getattr(args, "no_warm", False)),
                     },
                     timeout=3600.0,
                 )
@@ -707,13 +764,24 @@ def cli_remote(args: argparse.Namespace) -> int:
                     f"budget={health.get('memory_budget_mib')} MiB, max_open={health.get('max_open')}"
                 )
                 if manifest_res:
-                    print(f"manifest {manifest_res.get('manifest_id')}: {manifest_res.get('status')} (native={manifest_res.get('native')})")
+                    warm = manifest_res.get("warm") or {}
+                    warm_str = (
+                        f", warmed `{warm.get('header')}` in {warm.get('wall_s')}s"
+                        if warm.get("warmed")
+                        else ""
+                    )
+                    print(
+                        f"manifest {manifest_res.get('manifest_id')}: {manifest_res.get('status')} "
+                        f"(native={manifest_res.get('native')}{warm_str})"
+                    )
             return 0
 
         if cmd == "status":
             _, health = transport.request_json("GET", "/health", timeout=15.0)
             if args.json:
                 print(json.dumps(health))
+            elif getattr(args, "stats", False):
+                print(format_remote_stats(health, target))
             else:
                 print(json.dumps(health, indent=2))
             return 0 if health.get("ok") else 1

@@ -40,9 +40,10 @@ from .local_engine import _private_dirty_kib, ensure_session_binary
 from .toolchain import CACHE_ROOT, discover_native_preload, lean_version
 
 DEFAULT_VSOCK_PORT = 5001
-DEFAULT_VCPUS = int(os.environ.get("LEANBOOST_FC_VCPUS", "2"))
+DEFAULT_VCPUS = int(os.environ.get("LEANBOOST_FC_VCPUS", str(min(4, max(2, os.cpu_count() or 2)))))
 DEFAULT_MEM_MIB = int(os.environ.get("LEANBOOST_FC_MEM_MIB", "5120"))
 DEFAULT_MAX_CTX_SNAPS = int(os.environ.get("LEANBOOST_FC_MAX_SNAPS", "20"))
+DEFAULT_MAX_IMAGES = int(os.environ.get("LEANBOOST_FC_MAX_IMAGES", "3"))
 DEFAULT_FC_WORK = Path(os.environ.get("LEANBOOST_FC_DIR") or CACHE_ROOT / "firecracker")
 
 FC_INIT_SCRIPT = """\
@@ -724,6 +725,7 @@ class FirecrackerEngine:
         vcpu_count: int = DEFAULT_VCPUS,
         mem_size_mib: int = DEFAULT_MEM_MIB,
         max_ctx_snaps: int = DEFAULT_MAX_CTX_SNAPS,
+        max_images: int = DEFAULT_MAX_IMAGES,
     ) -> None:
         self.work_dir = (work_dir or DEFAULT_FC_WORK).resolve()
         self.snaps_dir = (snaps_dir or self.work_dir / "snaps").resolve()
@@ -736,11 +738,104 @@ class FirecrackerEngine:
         self.vcpu_count = vcpu_count
         self.mem_size_mib = mem_size_mib
         self.max_ctx_snaps = max_ctx_snaps
+        self.max_images = max_images
         self._build_lock = threading.Lock()
+        self._ctx_locks_guard = threading.Lock()
+        self._ctx_locks: dict[str, threading.Lock] = {}
+        self._stats_lock = threading.Lock()
+        self._snap_hits = 0
+        self._snap_misses = 0
+        self._snap_evictions = 0
+        self._image_evictions = 0
+        self._last_build_timing: dict[str, Any] | None = None
         self._session_bins: dict[Path, Path] = {}
 
     def context_snapshot_count(self) -> int:
         return sum(1 for p in self.snaps_dir.glob("ctx-*") if p.is_dir())
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        with self._stats_lock:
+            out: dict[str, Any] = {
+                "context_snapshots": self.context_snapshot_count(),
+                "max_context_snapshots": self.max_ctx_snaps,
+                "hits": self._snap_hits,
+                "misses": self._snap_misses,
+                "evictions": self._snap_evictions,
+                "image_evictions": self._image_evictions,
+            }
+            if self._last_build_timing is not None:
+                out["last_build"] = dict(self._last_build_timing)
+            return out
+
+    def prune_images(
+        self,
+        *,
+        keep_rootfs: Path | None = None,
+        keep_deps: Path | None = None,
+        keep_preimport: Path | None = None,
+    ) -> dict[str, int]:
+        """LRU-evict oldest `preimport-*`, `rootfs-*.ext4`, and `deps-*.ext4` past `self.max_images`."""
+        removed = {"preimports": 0, "rootfs": 0, "deps": 0}
+        if self.max_images <= 0:
+            return removed
+
+        def _prune_entries(entries: list[tuple[int, Path]], keep_set: set[Path], is_dir: bool) -> int:
+            if len(entries) <= self.max_images:
+                return 0
+            entries.sort(key=lambda item: item[0], reverse=True)
+            count = 0
+            kept = 0
+            for _, p in entries:
+                rp = p.resolve()
+                if rp in keep_set or kept < self.max_images:
+                    kept += 1
+                    continue
+                if is_dir:
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    p.unlink(missing_ok=True)
+                count += 1
+            return count
+
+        # 1. Prune oldest preimport-* snapshots first
+        pre_entries: list[tuple[int, Path]] = []
+        for p in self.snaps_dir.glob("preimport-*"):
+            if p.is_dir():
+                mf = p / "meta.json"
+                with contextlib.suppress(OSError):
+                    pre_entries.append(((mf if mf.is_file() else p).stat().st_mtime_ns, p))
+        keep_pre = {keep_preimport.resolve()} if keep_preimport else set()
+        removed["preimports"] = _prune_entries(pre_entries, keep_pre, is_dir=True)
+
+        # Protect any rootfs/deps images still referenced by surviving preimport snapshots
+        pinned_rootfs: set[Path] = {keep_rootfs.resolve()} if keep_rootfs else set()
+        pinned_deps: set[Path] = {keep_deps.resolve()} if keep_deps else set()
+        for p in self.snaps_dir.glob("preimport-*"):
+            mf = p / "meta.json"
+            if mf.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    meta = json.loads(mf.read_text(encoding="utf-8"))
+                    if meta.get("rootfs"):
+                        pinned_rootfs.add(Path(meta["rootfs"]).resolve())
+                    if meta.get("deps"):
+                        pinned_deps.add(Path(meta["deps"]).resolve())
+
+        for kind, pattern, pinned in (
+            ("rootfs", "rootfs-*.ext4", pinned_rootfs),
+            ("deps", "deps-*.ext4", pinned_deps),
+        ):
+            img_entries: list[tuple[int, Path]] = []
+            for p in self.images_dir.glob(pattern):
+                if p.is_file():
+                    with contextlib.suppress(OSError):
+                        img_entries.append((p.stat().st_mtime_ns, p))
+            removed[kind] = _prune_entries(img_entries, pinned, is_dir=False)
+
+        total_evicted = sum(removed.values())
+        if total_evicted:
+            with self._stats_lock:
+                self._image_evictions += total_evicted
+        return removed
 
     def prune_context_snapshots(self, *, keep: Path | None = None) -> int:
         """LRU-evict oldest `ctx-*` snapshot directories past `self.max_ctx_snaps` (keeps `preimport-*`)."""
@@ -771,6 +866,9 @@ class FirecrackerEngine:
                 continue
             shutil.rmtree(p, ignore_errors=True)
             removed += 1
+        if removed:
+            with self._stats_lock:
+                self._snap_evictions += removed
         return removed
 
     def firecracker_bin(self) -> Path:
@@ -817,15 +915,19 @@ class FirecrackerEngine:
         key = h.hexdigest()[:16]
         img = self.images_dir / f"rootfs-{key}.ext4"
         if img.is_file():
+            with contextlib.suppress(OSError):
+                os.utime(img, None)
             return img
         base_dir = Path(os.environ["LEANBOOST_FC_BASE_ROOTFS"]) if os.environ.get("LEANBOOST_FC_BASE_ROOTFS") else None
-        return build_worker_rootfs(
+        built = build_worker_rootfs(
             img,
             sysroot=sysroot,
             session_bin=session_bin,
             base_rootfs_dir=base_dir,
             base_squashfs=self._find_base_squashfs(),
         )
+        self.prune_images(keep_rootfs=built)
+        return built
 
     def _ensure_deps_image(self, spec: WorkerSpec, dep_dirs: list[Path], native_preload: str | None) -> tuple[Path | None, str, bool]:
         if not dep_dirs and not native_preload:
@@ -846,14 +948,20 @@ class FirecrackerEngine:
                     h.update(f"SO:{p.name}:{pst.st_size}:{pst.st_mtime_ns}\0".encode())
         key = h.hexdigest()[:16]
         img = self.images_dir / f"deps-{key}.ext4"
-        if not img.is_file():
+        if img.is_file():
+            with contextlib.suppress(OSError):
+                os.utime(img, None)
+        else:
             build_deps_ext4(img, dep_lean_dirs=dep_dirs, native_preload=native_preload)
+            self.prune_images(keep_deps=img)
         return img, key, bool(native_preload)
 
     def _ensure_preimport_snapshot(self, rootfs_img: Path, deps_img: Path | None, deps_key: str) -> Path:
         h = hashlib.sha256(f"preimport-v1\0{rootfs_img.name}\0{deps_key}\0{self.vcpu_count}\0{self.mem_size_mib}".encode())
         pre_dir = self.snaps_dir / f"preimport-{h.hexdigest()[:16]}"
         if (pre_dir / "meta.json").is_file() and (pre_dir / "mem").is_file() and (pre_dir / "vmstate").is_file():
+            with contextlib.suppress(OSError):
+                os.utime(pre_dir / "meta.json", None)
             return pre_dir
 
         fc_bin = self.firecracker_bin()
@@ -933,6 +1041,7 @@ class FirecrackerEngine:
                 shutil.rmtree(tmp_snap, ignore_errors=True)
             else:
                 tmp_snap.rename(pre_dir)
+            self.prune_images(keep_rootfs=rootfs_img, keep_deps=deps_img, keep_preimport=pre_dir)
             return pre_dir
         except Exception:
             shutil.rmtree(tmp_snap, ignore_errors=True)
@@ -989,18 +1098,26 @@ class FirecrackerEngine:
             deps_img, deps_key, native = self._ensure_deps_image(spec, dep_dirs or [], native_preload)
             pre_dir = self._ensure_preimport_snapshot(rootfs_img, deps_img, deps_key)
 
-            kh = hashlib.sha256(
-                f"ctx-v1\0{pre_dir.name}\0{bundle_digest}\0{spec.header_src}\0"
-                f"{json.dumps(spec.lean_options, sort_keys=True)}".encode()
-            )
-            ctx_dir = self.snaps_dir / f"ctx-{kh.hexdigest()[:16]}"
+        ctx_key = hashlib.sha256(
+            f"ctx-v1\0{pre_dir.name}\0{bundle_digest}\0{spec.header_src}\0"
+            f"{json.dumps(spec.lean_options, sort_keys=True)}".encode()
+        ).hexdigest()[:16]
+        ctx_dir = self.snaps_dir / f"ctx-{ctx_key}"
+
+        with self._ctx_locks_guard:
+            ctx_lock = self._ctx_locks.setdefault(ctx_key, threading.Lock())
+
+        with ctx_lock:
             ready_file = ctx_dir / "ready.json"
             if ready_file.is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file():
                 with contextlib.suppress(OSError):
                     os.utime(ready_file, None)
+                with self._stats_lock:
+                    self._snap_hits += 1
                 meta = json.loads(ready_file.read_text(encoding="utf-8"))
                 return ctx_dir, meta["ready_info"], bool(meta.get("native", native))
 
+            t_build0 = time.monotonic()
             fc_bin = self.firecracker_bin()
             tmp_build = Path(tempfile.mkdtemp(prefix="ctxbuild-", dir=str(self.clones_dir)))
             tmp_ctx = self.snaps_dir / f".tmp-ctx-{os.getpid()}-{time.monotonic_ns()}"
@@ -1031,13 +1148,16 @@ class FirecrackerEngine:
                 )
                 client = SocketSessionClient(vsock_uds, vsock_port=DEFAULT_VSOCK_PORT)
                 try:
+                    t_up0 = time.monotonic()
                     if bundle_files:
                         up = client.upload_bundle("/mnt/project/lib/lean", bundle_files, timeout=180.0)
                         if not up.get("ok"):
                             raise RuntimeError(f"guest bundle upload failed: {up}")
+                    upload_ms = round((time.monotonic() - t_up0) * 1000.0, 2)
                     guest_lp = ["/mnt/project/lib/lean"]
                     if deps_img is not None:
                         guest_lp.append("/mnt/deps/lib/lean")
+                    t_init0 = time.monotonic()
                     ready_info = client.rpc(
                         {
                             "op": "init_header",
@@ -1050,12 +1170,14 @@ class FirecrackerEngine:
                         },
                         timeout=300.0,
                     )
+                    init_ms = round((time.monotonic() - t_init0) * 1000.0, 2)
                     if not ready_info.get("ready"):
                         raise RuntimeError(f"guest init_header failed: {ready_info}")
                 finally:
                     client.close()
                 time.sleep(0.05)
 
+                t_diff0 = time.monotonic()
                 fc_api(api_sock, "PATCH", "/vm", {"state": "Paused"})
                 diff_mem = tmp_ctx / "diff.mem"
                 fc_api(
@@ -1069,6 +1191,9 @@ class FirecrackerEngine:
                     },
                     timeout=180.0,
                 )
+                diff_ms = round((time.monotonic() - t_diff0) * 1000.0, 2)
+
+                t_ref0 = time.monotonic()
                 target_mem = tmp_ctx / "mem"
                 cp_res = subprocess.run(
                     ["cp", "--reflink=auto", "--sparse=always", str(pre_dir / "mem"), str(target_mem)],
@@ -1078,18 +1203,37 @@ class FirecrackerEngine:
                 )
                 if cp_res.returncode != 0:
                     shutil.copyfile(pre_dir / "mem", target_mem)
+                reflink_ms = round((time.monotonic() - t_ref0) * 1000.0, 2)
+
+                # preimport/mem is already hole-punched and merge_diff_sparse copies only SEEK_DATA extents,
+                # so avoid scanning all 5 GiB of target_mem again with `fallocate -d`.
                 merge_stats = merge_diff_sparse(target_mem, diff_mem)
                 diff_mem.unlink(missing_ok=True)
-                _punch_holes(target_mem)
+                timing = {
+                    "upload_ms": upload_ms,
+                    "init_ms": init_ms,
+                    "diff_ms": diff_ms,
+                    "reflink_ms": reflink_ms,
+                    "merge_ms": merge_stats["merge_ms"],
+                    "dirty_mib": merge_stats["dirty_mib"],
+                    "total_ms": round((time.monotonic() - t_build0) * 1000.0, 2),
+                }
                 (tmp_ctx / "ready.json").write_text(
-                    json.dumps({"ready_info": ready_info, "native": native, "merge": merge_stats}, indent=2),
+                    json.dumps(
+                        {"ready_info": ready_info, "native": native, "merge": merge_stats, "timing": timing},
+                        indent=2,
+                    ),
                     encoding="utf-8",
                 )
                 if ctx_dir.exists():
                     shutil.rmtree(tmp_ctx, ignore_errors=True)
                 else:
                     tmp_ctx.rename(ctx_dir)
-                self.prune_context_snapshots(keep=ctx_dir)
+                with self._stats_lock:
+                    self._snap_misses += 1
+                    self._last_build_timing = timing
+                with self._build_lock:
+                    self.prune_context_snapshots(keep=ctx_dir)
                 return ctx_dir, ready_info, native
             except Exception:
                 shutil.rmtree(tmp_ctx, ignore_errors=True)
