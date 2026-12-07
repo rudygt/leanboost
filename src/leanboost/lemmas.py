@@ -239,8 +239,12 @@ def cmd_lookup(args: argparse.Namespace) -> int:
     default = ("Mathlib",) if dependency_dir(checkout, "mathlib") else ("Init",)
     imports = (*(file_imports(file_path) if file_path else ()), *args.imports) or default
     t = time.monotonic()
-    key = statement_key(checkout, args.statement, imports, tuple(args.opens), file_path=file_path,
-                        timeout=args.timeout)
+    try:
+        key = statement_key(checkout, args.statement, imports, tuple(args.opens), file_path=file_path,
+                            timeout=args.timeout)
+    except ConnectionError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"leanboost-lemmas lookup: {exc}", file=sys.stderr)
+        return 3
     if not key.get("ok"):
         print(json.dumps(key) if args.json else f"leanboost-lemmas lookup: {key.get('error')}")
         return 2

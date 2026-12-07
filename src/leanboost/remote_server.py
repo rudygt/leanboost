@@ -17,9 +17,11 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import http.client
 import http.server
 import json
 import os
+import posixpath
 import re
 import resource
 import shutil
@@ -53,7 +55,19 @@ DEFAULT_REMOTE_IDLE = float(os.environ.get("LEANBOOST_REMOTE_IDLE", "3600"))
 DEFAULT_REMOTE_MEM_PCT = float(os.environ.get("LEANBOOST_REMOTE_MEMORY_PERCENT", "65"))
 DEFAULT_REMOTE_CAS_MAX_MIB = int(os.environ.get("LEANBOOST_REMOTE_CAS_MAX_MIB", "4096"))
 DEFAULT_REMOTE_MAX_ENVS = int(os.environ.get("LEANBOOST_REMOTE_MAX_ENVS", "32"))
+MAX_JSON_BODY_BYTES = 16 << 20
+MAX_CAS_UPLOAD_BYTES = 128 << 20
+MAX_CAS_ENTRY_BYTES = 64 << 20
+MAX_CAS_TOTAL_DECOMPRESSED_BYTES = 256 << 20
+CAS_PRUNE_MIN_AGE_S = 60.0
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class _HTTPError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 def _host_metrics(state_dir: Path) -> dict[str, Any]:
@@ -194,7 +208,7 @@ class CASStore:
     @staticmethod
     def _touch_throttled(path: Path) -> None:
         with contextlib.suppress(OSError):
-            if time.time() - path.stat().st_mtime > 3600.0:
+            if time.time() - path.stat().st_mtime > 30.0:
                 os.utime(path, None)
 
     def path_for(self, digest: str) -> Path:
@@ -246,6 +260,8 @@ class CASStore:
         if len(payload) < 4:
             raise ValueError("truncated CAS upload header")
         (count,) = struct.unpack_from("!I", payload, 0)
+        if count > (len(payload) - 4) // 68:
+            raise ValueError("invalid CAS upload entry count")
         off = 4
         stored = 0
         total_raw = 0
@@ -257,11 +273,19 @@ class CASStore:
             off += 68
             if off + zlen > len(payload):
                 raise ValueError("truncated CAS entry body")
-            raw = zlib.decompress(payload[off : off + zlen])
+            try:
+                decomp = zlib.decompressobj()
+                raw = decomp.decompress(payload[off : off + zlen], MAX_CAS_ENTRY_BYTES)
+                if decomp.unconsumed_tail or not decomp.eof:
+                    raise ValueError(f"CAS entry exceeds decompressed size cap ({MAX_CAS_ENTRY_BYTES} bytes)")
+            except zlib.error as exc:
+                raise ValueError(f"corrupt zlib payload in CAS upload: {exc}") from exc
             off += zlen
+            total_raw += len(raw)
+            if total_raw > MAX_CAS_TOTAL_DECOMPRESSED_BYTES:
+                raise ValueError(f"CAS upload exceeds total decompressed size cap ({MAX_CAS_TOTAL_DECOMPRESSED_BYTES} bytes)")
             self.put_bytes(digest, raw)
             stored += 1
-            total_raw += len(raw)
         should_prune = False
         with self._stats_lock:
             self._uploads += stored
@@ -273,36 +297,23 @@ class CASStore:
                 self._last_prune_at = now
                 should_prune = True
         if should_prune:
-            self.prune()
+            self.prune(min_age_s=CAS_PRUNE_MIN_AGE_S)
         return stored
 
-    def prune(self, *, max_bytes: int | None = None, max_envs: int | None = None) -> dict[str, int]:
-        """LRU-evict oldest CAS blobs past `max_bytes` (down to 85%) and oldest materialized envs past `max_envs`."""
+    def prune(
+        self,
+        *,
+        max_bytes: int | None = None,
+        max_envs: int | None = None,
+        min_age_s: float = 0.0,
+    ) -> dict[str, int]:
+        """LRU-evict oldest materialized envs past `max_envs`, then oldest CAS blobs past `max_bytes` (down to 85%)."""
         lim_bytes = self.max_bytes if max_bytes is None else max_bytes
         lim_envs = self.max_envs if max_envs is None else max_envs
         ev_blobs = 0
         ev_envs = 0
         with self._prune_lock:
-            if lim_bytes > 0:
-                entries: list[tuple[int, int, Path]] = []
-                total = 0
-                for p in self.objs_dir.glob("*/*"):
-                    if not p.is_file() or ".tmp." in p.name:
-                        continue
-                    with contextlib.suppress(OSError):
-                        st = p.stat()
-                        entries.append((st.st_mtime_ns, st.st_size, p))
-                        total += st.st_size
-                if total > lim_bytes:
-                    target = int(lim_bytes * 0.85)
-                    entries.sort(key=lambda item: item[0])  # oldest first
-                    for _, sz, p in entries:
-                        if total <= target:
-                            break
-                        with contextlib.suppress(OSError):
-                            p.unlink()
-                            total -= sz
-                            ev_blobs += 1
+            # Evict old materialized envs FIRST so their hard links do not pin evicted CAS blobs on disk.
             if lim_envs > 0:
                 envs: list[tuple[int, Path]] = []
                 for d in self.envs_dir.iterdir():
@@ -317,6 +328,29 @@ class CASStore:
                     for _, d in envs[lim_envs:]:
                         shutil.rmtree(d, ignore_errors=True)
                         ev_envs += 1
+            if lim_bytes > 0:
+                cutoff_ns = int((time.time() - min_age_s) * 1e9) if min_age_s > 0 else None
+                entries: list[tuple[int, int, Path]] = []
+                total = 0
+                for p in self.objs_dir.glob("*/*"):
+                    if not p.is_file() or ".tmp." in p.name:
+                        continue
+                    with contextlib.suppress(OSError):
+                        st = p.stat()
+                        entries.append((st.st_mtime_ns, st.st_size, p))
+                        total += st.st_size
+                if total > lim_bytes:
+                    target = int(lim_bytes * 0.85)
+                    entries.sort(key=lambda item: item[0])  # oldest first
+                    for mtime_ns, sz, p in entries:
+                        if total <= target:
+                            break
+                        if cutoff_ns is not None and mtime_ns >= cutoff_ns:
+                            continue
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+                            total -= sz
+                            ev_blobs += 1
         if ev_blobs or ev_envs:
             with self._stats_lock:
                 self._evicted_blobs += ev_blobs
@@ -351,7 +385,28 @@ class CASStore:
         """Validate `env_files` (`[{path, sha256}]`), returning `(env_id, missing, lib_lean_dir, bundle_files)`."""
         if not env_files:
             return "empty", [], None, []
-        items = sorted((str(e["path"]), str(e["sha256"])) for e in env_files)
+        if not isinstance(env_files, list):
+            raise ValueError("env_files must be a list of {path, sha256} objects")
+        normalized: list[tuple[str, str]] = []
+        seen_paths: set[str] = set()
+        for entry in env_files:
+            if not isinstance(entry, dict) or "path" not in entry or "sha256" not in entry:
+                raise ValueError("each env_file must be an object with 'path' and 'sha256'")
+            raw_rel = entry["path"]
+            sha = entry["sha256"]
+            if not isinstance(raw_rel, str) or not isinstance(sha, str):
+                raise ValueError("env_file 'path' and 'sha256' must be strings")
+            if not raw_rel or raw_rel.startswith("/") or "\\" in raw_rel:
+                raise ValueError(f"unsafe env_file relative path: {raw_rel!r}")
+            rel = posixpath.normpath(raw_rel)
+            if rel in ("", ".", "..") or rel.startswith("../") or rel.startswith("/"):
+                raise ValueError(f"unsafe env_file relative path: {raw_rel!r}")
+            if rel in seen_paths:
+                raise ValueError(f"duplicate env_file path: {rel!r}")
+            seen_paths.add(rel)
+            normalized.append((rel, sha))
+
+        items = sorted(normalized)
         missing = self.missing([sha for _, sha in items], count_stats=False)
         if missing:
             return "", missing, None, []
@@ -359,8 +414,6 @@ class CASStore:
         h = hashlib.sha256(b"env-v1\0")
         bundle: list[tuple[str, Path]] = []
         for rel, sha in items:
-            if rel.startswith("/") or ".." in rel.split("/"):
-                raise ValueError(f"unsafe env_file relative path: {rel!r}")
             h.update(f"{rel}:{sha}\0".encode("utf-8"))
             bundle.append((rel, self.path_for(sha)))
         env_id = h.hexdigest()[:16]
@@ -387,7 +440,9 @@ class CASStore:
                 try:
                     os.link(src_path, dst)
                 except OSError:
-                    shutil.copy2(src_path, dst)
+                    tmp_dst = dst.with_name(f".{dst.name}.tmp")
+                    shutil.copy2(src_path, tmp_dst)
+                    os.replace(tmp_dst, dst)
             (tmp_env / ".ready").write_text("ok\n", encoding="utf-8")
             if env_root.exists():
                 shutil.rmtree(tmp_env, ignore_errors=True)
@@ -570,12 +625,12 @@ class ManifestStore:
             for p in top_pkgs:
                 lines += [
                     "[[require]]",
-                    f'name = "{p["name"]}"',
-                    f'git = "{p["url"]}"',
-                    f'rev = "{p["rev"]}"',
+                    f"name = {json.dumps(str(p['name']))}",
+                    f"git = {json.dumps(str(p['url']))}",
+                    f"rev = {json.dumps(str(p['rev']))}",
                 ]
                 if p.get("subDir"):
-                    lines.append(f'subDir = "{p["subDir"]}"')
+                    lines.append(f"subDir = {json.dumps(str(p['subDir']))}")
                 lines.append("")
             (mdir / "lakefile.toml").write_text("\n".join(lines), encoding="utf-8")
             clean_manifest = dict(lake_manifest or {}, packages=git_pkgs, packagesDir=".lake/packages", name="leanboost_deps")
@@ -640,14 +695,61 @@ class RemoteSessionHub:
         self.max_inflight = max_inflight or min(max(1, os.cpu_count() or 4), 4)
         self._inflight_sem = threading.Semaphore(self.max_inflight)
         self._inflight_active = 0
+        self._manifest_ops = 0
         self._inflight_lock = threading.Lock()
         self._pool_lock = threading.Lock()
         self._workers: OrderedDict[str, Worker] = OrderedDict()
+        self._busy_workers: dict[int, int] = {}
+        self._pending_close: dict[int, Worker] = {}
         self._key_locks: dict[str, threading.Lock] = {}
         self._texts_lock = threading.Lock()
         self._texts: OrderedDict[str, str] = OrderedDict()
         self._metrics = RemoteMetrics()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(4, self.max_inflight * 2))
+
+    @contextlib.contextmanager
+    def track_manifest_op(self):
+        with self._inflight_lock:
+            self._manifest_ops += 1
+        try:
+            yield
+        finally:
+            with self._inflight_lock:
+                self._manifest_ops -= 1
+
+    def is_busy(self) -> bool:
+        with self._inflight_lock:
+            busy = self._inflight_active > 0 or self._manifest_ops > 0
+        return busy or bool(self.manifests.building_ids())
+
+    def _release_worker(self, w: Worker) -> None:
+        to_close: Worker | None = None
+        with self._pool_lock:
+            wid = id(w)
+            cnt = self._busy_workers.get(wid, 0) - 1
+            if cnt <= 0:
+                self._busy_workers.pop(wid, None)
+                to_close = self._pending_close.pop(wid, None)
+            else:
+                self._busy_workers[wid] = cnt
+        if to_close is not None:
+            to_close.close()
+
+    def _pop_idle_lru_locked(self, *, exclude_key: str | None = None) -> Worker | None:
+        for k, w in list(self._workers.items()):
+            if k == exclude_key:
+                continue
+            if self._busy_workers.get(id(w), 0) > 0:
+                continue
+            return self._workers.pop(k)
+        return None
+
+    def _prune_key_locks_locked(self) -> None:
+        if len(self._key_locks) <= 128:
+            return
+        for k in list(self._key_locks):
+            if k not in self._workers and not self._key_locks[k].locked():
+                self._key_locks.pop(k, None)
 
     def remember_text(self, text: str) -> str:
         sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -672,6 +774,9 @@ class RemoteSessionHub:
         for k in [k for k, w in self._workers.items() if w is not keep]:
             if total <= self.memory_budget_kib:
                 break
+            w = self._workers[k]
+            if self._busy_workers.get(id(w), 0) > 0:
+                continue
             evicted.append(self._workers.pop(k))
             total -= sizes[k]
         return evicted, (self.memory_budget_kib > 0 and total > self.memory_budget_kib)
@@ -699,6 +804,7 @@ class RemoteSessionHub:
         ).hexdigest()[:16]
 
         with self._pool_lock:
+            self._prune_key_locks_locked()
             key_lock = self._key_locks.setdefault(kh, threading.Lock())
 
         with key_lock:
@@ -713,12 +819,18 @@ class RemoteSessionHub:
                         evicted, alone_too_big = self._evict_over_budget(existing)
                     if force_restart or not existing.alive() or alone_too_big:
                         self._workers.pop(kh, None)
-                        evicted.append(existing)
+                        if self._busy_workers.get(id(existing), 0) > 0:
+                            self._pending_close[id(existing)] = existing
+                        else:
+                            evicted.append(existing)
                     else:
                         reuse = existing
+                        self._busy_workers[id(reuse)] = self._busy_workers.get(id(reuse), 0) + 1
                 if reuse is None:
                     while len(self._workers) >= self.max_open:
-                        _, old_w = self._workers.popitem(last=False)
+                        old_w = self._pop_idle_lru_locked(exclude_key=kh)
+                        if old_w is None:
+                            break
                         evicted.append(old_w)
             for w in evicted:
                 w.close()
@@ -753,11 +865,17 @@ class RemoteSessionHub:
             else:
                 new_w = self.engine.start(spec)
 
+            post_evicted: list[Worker] = []
             with self._pool_lock:
                 while len(self._workers) >= self.max_open:
-                    _, old_w = self._workers.popitem(last=False)
-                    old_w.close()
+                    old_w = self._pop_idle_lru_locked(exclude_key=kh)
+                    if old_w is None:
+                        break
+                    post_evicted.append(old_w)
                 self._workers[kh] = new_w
+                self._busy_workers[id(new_w)] = self._busy_workers.get(id(new_w), 0) + 1
+            for w in post_evicted:
+                w.close()
             return new_w, True
 
     def execute_session(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -826,6 +944,7 @@ class RemoteSessionHub:
                 self._inflight_active += 1
             t_exec0 = time.monotonic()
             cold = False
+            w: Worker | None = None
             try:
                 w, cold = self._acquire_worker(
                     sysroot=sysroot,
@@ -871,6 +990,8 @@ class RemoteSessionHub:
 
                 res = w.execute(payload, timeout=timeout)
                 if res.get("header_changed") and file_text is not None:
+                    self._release_worker(w)
+                    w = None
                     hdr2, _, _ = extract_snippet_header(file_text)
                     w, cold = self._acquire_worker(
                         sysroot=sysroot,
@@ -911,6 +1032,8 @@ class RemoteSessionHub:
                 self._metrics.record(op, cold=cold, wall_ms=(time.monotonic() - t_exec0) * 1000.0, ok=False)
                 return 500, {"ok": False, "error": str(exc)}
             finally:
+                if w is not None:
+                    self._release_worker(w)
                 with self._inflight_lock:
                     self._inflight_active -= 1
 
@@ -969,13 +1092,16 @@ class RemoteSessionHub:
             package_name="",
             lean_options={},
         )
-        return {
-            "warmed": True,
-            "header": header_src.strip(),
-            "cold": cold,
-            "native": w.native,
-            "wall_s": round(time.monotonic() - t0, 2),
-        }
+        try:
+            return {
+                "warmed": True,
+                "header": header_src.strip(),
+                "cold": cold,
+                "native": w.native,
+                "wall_s": round(time.monotonic() - t0, 2),
+            }
+        finally:
+            self._release_worker(w)
 
     def _check_one_kimina(
         self,
@@ -1015,22 +1141,44 @@ class RemoteSessionHub:
     def execute_kimina_batch(self, body: dict[str, Any], *, legacy_verify: bool = False) -> dict[str, Any]:
         timeout = float(body.get("timeout") or 60.0)
         infotree = str(body.get("infotree_type" if legacy_verify else "infotree") or "")
-        items = list(body.get("codes" if legacy_verify else "snippets") or [])
+        raw_items = body.get("codes" if legacy_verify else "snippets")
+        if raw_items is None:
+            items: list[Any] = []
+        elif isinstance(raw_items, list):
+            items = raw_items
+        else:
+            raise ValueError("snippets/codes must be a JSON list")
         id_field = "custom_id" if legacy_verify else "id"
         code_field = "proof" if legacy_verify else "code"
+        alt_field = "code" if legacy_verify else "proof"
 
-        futures = [
-            self._executor.submit(
-                self._check_one_kimina,
-                str(it.get(id_field, idx)),
-                str(it.get(code_field, "")),
-                timeout=timeout,
-                infotree=infotree,
-                id_field=id_field,
+        slots: list[dict[str, Any] | concurrent.futures.Future[dict[str, Any]]] = []
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                raise ValueError("each snippet/code item must be a JSON object")
+            item_id = str(it.get(id_field, idx))
+            raw_code = it[code_field] if code_field in it else it.get(alt_field)
+            if not isinstance(raw_code, str) or not raw_code.strip():
+                slots.append(
+                    {
+                        id_field: item_id,
+                        "time": 0.0,
+                        "error": f"missing or empty {code_field}",
+                        "response": None,
+                    }
+                )
+                continue
+            slots.append(
+                self._executor.submit(
+                    self._check_one_kimina,
+                    item_id,
+                    raw_code,
+                    timeout=timeout,
+                    infotree=infotree,
+                    id_field=id_field,
+                )
             )
-            for idx, it in enumerate(items)
-        ]
-        return {"results": [f.result() for f in futures]}
+        return {"results": [s.result() if isinstance(s, concurrent.futures.Future) else s for s in slots]}
 
     def health(self) -> dict[str, Any]:
         with self._pool_lock:
@@ -1077,10 +1225,15 @@ class RemoteSessionHub:
     def close(self) -> None:
         self._executor.shutdown(wait=False)
         with self._pool_lock:
-            ws = list(self._workers.values())
+            ws = list(self._workers.values()) + list(self._pending_close.values())
             self._workers.clear()
+            self._pending_close.clear()
+            self._busy_workers.clear()
+        seen: set[int] = set()
         for w in ws:
-            w.close()
+            if id(w) not in seen:
+                seen.add(id(w))
+                w.close()
         if close_engine := getattr(self.engine, "close", None):
             close_engine()
 
@@ -1115,58 +1268,105 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
             self._send_json(401, {"ok": False, "error": "unauthorized"})
             return False
 
-        def _read_body(self) -> bytes:
-            length = int(self.headers.get("Content-Length") or "0")
-            return self.rfile.read(length) if length > 0 else b""
+        def _read_body(self, max_bytes: int) -> bytes:
+            if self.headers.get("Transfer-Encoding"):
+                raise _HTTPError(411, "chunked transfer encoding is not supported; send Content-Length")
+            cl = self.headers.get("Content-Length")
+            if cl is None:
+                return b""
+            try:
+                length = int(cl)
+            except ValueError as exc:
+                raise _HTTPError(400, f"invalid Content-Length: {cl!r}") from exc
+            if length < 0:
+                raise _HTTPError(400, f"invalid Content-Length: {length}")
+            if length > max_bytes:
+                raise _HTTPError(413, f"request body exceeds limit ({max_bytes} bytes)")
+            if length == 0:
+                return b""
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    raise _HTTPError(400, "truncated request body")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
+            if code in (401, 403, 411, 413, 415):
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
+        def _norm_path(self) -> str:
+            return self.path.split("?", 1)[0].rstrip("/") or "/"
+
         def do_GET(self) -> None:
             last_activity[0] = time.monotonic()
-            if not self._check_auth():
-                return
-            if self.path in ("/health", "/api/health", "/api/v1/health"):
-                self._send_json(200, hub.health())
-                return
-            self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            try:
+                if not self._check_auth():
+                    return
+                path = self._norm_path()
+                if path in ("/health", "/api/health", "/api/v1/health"):
+                    self._send_json(200, hub.health())
+                    return
+                self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            finally:
+                last_activity[0] = time.monotonic()
 
         def do_POST(self) -> None:
             last_activity[0] = time.monotonic()
-            if not self._check_auth():
-                return
             try:
-                raw = self._read_body()
-                if self.path == "/api/v1/cas/upload":
+                if not self._check_auth():
+                    return
+                if self.headers.get("Origin"):
+                    self._send_json(403, {"ok": False, "error": "cross-origin requests are not allowed"})
+                    return
+                path = self._norm_path()
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if path == "/api/v1/cas/upload":
+                    if ctype != "application/octet-stream":
+                        self._send_json(415, {"ok": False, "error": "Content-Type must be application/octet-stream"})
+                        return
+                    raw = self._read_body(MAX_CAS_UPLOAD_BYTES)
                     stored = hub.cas.ingest_framed(raw)
                     self._send_json(200, {"ok": True, "stored": stored})
                     return
 
+                if ctype != "application/json":
+                    self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                    return
+                raw = self._read_body(MAX_JSON_BODY_BYTES)
                 body = json.loads(raw.decode("utf-8")) if raw else {}
-                if self.path == "/api/v1/quit":
+                if not isinstance(body, dict):
+                    raise ValueError("JSON request body must be an object")
+                if path == "/api/v1/quit":
                     self._send_json(200, {"ok": True, "stopped": True})
                     stop_event.set()
                     return
-                if self.path == "/api/v1/cas/missing":
+                if path == "/api/v1/cas/missing":
                     missing = hub.cas.missing([str(d) for d in body.get("digests") or []])
                     self._send_json(200, {"ok": True, "missing": missing})
                     return
-                if self.path == "/api/v1/manifests/ensure":
-                    tc = str(body.get("toolchain") or "")
-                    info = hub.manifests.resolve_manifest(
-                        tc,
-                        body.get("lake_manifest"),
-                        bootstrap=bool(body.get("bootstrap", False)),
-                        build_native=bool(body.get("native", True)),
-                    )
-                    warm_info = None
-                    if info["status"] == "ready" and bool(body.get("warm", False)):
-                        warm_info = hub.warm_manifest(tc, info)
+                if path == "/api/v1/manifests/ensure":
+                    with hub.track_manifest_op():
+                        tc = str(body.get("toolchain") or "")
+                        info = hub.manifests.resolve_manifest(
+                            tc,
+                            body.get("lake_manifest"),
+                            bootstrap=bool(body.get("bootstrap", False)),
+                            build_native=bool(body.get("native", True)),
+                        )
+                        warm_info = None
+                        if info["status"] == "ready" and bool(body.get("warm", False)):
+                            warm_info = hub.warm_manifest(tc, info)
                     self._send_json(
                         200,
                         {
@@ -1178,26 +1378,27 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                         },
                     )
                     return
-                if self.path == "/api/v1/session/execute":
+                if path == "/api/v1/session/execute":
                     code, res = hub.execute_session(body)
-                    last_activity[0] = time.monotonic()
                     self._send_json(code, res)
                     return
-                if self.path == "/api/check":
+                if path == "/api/check":
                     res = hub.execute_kimina_batch(body, legacy_verify=False)
-                    last_activity[0] = time.monotonic()
                     self._send_json(200, res)
                     return
-                if self.path == "/verify":
+                if path == "/verify":
                     res = hub.execute_kimina_batch(body, legacy_verify=True)
-                    last_activity[0] = time.monotonic()
                     self._send_json(200, res)
                     return
                 self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            except _HTTPError as exc:
+                self._send_json(exc.status, {"ok": False, "error": exc.message})
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
+            finally:
+                last_activity[0] = time.monotonic()
 
     return Handler
 
@@ -1273,14 +1474,15 @@ def serve_remote_daemon(
     def on_sig(*_: Any) -> None:
         stop_event.set()
 
-    signal.signal(signal.SIGTERM, on_sig)
-    signal.signal(signal.SIGINT, on_sig)
-    srv.timeout = 1.0
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, on_sig)
+        signal.signal(signal.SIGINT, on_sig)
+    srv.timeout = min(1.0, max(0.05, idle_seconds / 2.0)) if idle_seconds > 0 else 1.0
     print(json.dumps({"state": "running", "pid": os.getpid(), "sock": str(sock), "engine": hub.engine.name}), flush=True)
 
     try:
         while not stop_event.is_set():
-            if idle_seconds > 0 and (time.monotonic() - last_activity[0]) >= idle_seconds:
+            if idle_seconds > 0 and not hub.is_busy() and (time.monotonic() - last_activity[0]) >= idle_seconds:
                 break
             srv.handle_request()
     finally:

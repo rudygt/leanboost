@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -157,12 +158,29 @@ class RemoteTransport:
 
     @property
     def ssh_host(self) -> str:
-        if self.target.startswith("ssh://"):
-            return self.target[6:].rstrip("/")
-        return self.target
+        host, _ = self._ssh_host_port()
+        return host
+
+    def _ssh_host_port(self) -> tuple[str, int | None]:
+        raw = self.target
+        if raw.startswith("ssh://"):
+            body = raw[6:].rstrip("/")
+            if ":" in body:
+                host_part, port_str = body.rsplit(":", 1)
+                if port_str.isdigit():
+                    return host_part, int(port_str)
+            return body, None
+        return raw, None
+
+    def _ssh_cmd_prefix(self) -> list[str]:
+        base = _ssh_base_cmd(self.ssh_cmd)
+        _, port = self._ssh_host_port()
+        if port is not None:
+            base = [*base, "-p", str(port)]
+        return base
 
     def _ensure_remote_deployed(self) -> str:
-        base = _ssh_base_cmd(self.ssh_cmd)
+        base = self._ssh_cmd_prefix()
         host = self.ssh_host
         # First probe without uploading tarball in case BUILD_ID is already deployed
         # The script travels as a base64 argument, so stdin stays free for the package tarball.
@@ -215,7 +233,7 @@ class RemoteTransport:
             tdir = Path(tempfile.mkdtemp(prefix="leanboost-ssh-"))
             os.chmod(tdir, 0o700)
             local_sock = tdir / "remote.sock"
-            base = _ssh_base_cmd(self.ssh_cmd)
+            base = self._ssh_cmd_prefix()
             cmd = [
                 *base,
                 "-N",
@@ -243,13 +261,18 @@ class RemoteTransport:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+                    if proc.stdout:
+                        proc.stdout.close()
                     shutil.rmtree(tdir, ignore_errors=True)
                     raise RuntimeError(f"SSH socket forward to {self.ssh_host!r} exited ({proc.returncode}): {out.strip()}")
                 if local_sock.exists():
                     with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
                         conn = UnixHTTPConnection(local_sock, timeout=3.0)
                         try:
-                            conn.request("GET", "/health")
+                            hdrs = {"Accept": "application/json"}
+                            if tok := (os.environ.get("LEANBOOST_REMOTE_TOKEN") or os.environ.get("LEAN_SERVER_API_KEY")):
+                                hdrs["Authorization"] = f"Bearer {tok.strip()}"
+                            conn.request("GET", "/health", headers=hdrs)
                             resp = conn.getresponse()
                             data = json.loads(resp.read().decode("utf-8"))
                             if data.get("ok"):
@@ -299,7 +322,10 @@ class RemoteTransport:
                 resp = conn.getresponse()
                 resp_bytes = resp.read()
                 return resp.status, json.loads(resp_bytes.decode("utf-8"))
-            except (OSError, EOFError, http.client.HTTPException) as exc:
+            except TimeoutError:
+                # Never retry or tear down the shared SSH tunnel on a slow request timeout.
+                raise
+            except (ConnectionError, FileNotFoundError, EOFError, http.client.HTTPException) as exc:
                 last_exc = exc
                 if not self.is_direct_unix and attempt == 0:
                     with self._lock:
@@ -324,9 +350,7 @@ class RemoteTransport:
                     self._ssh_proc.stdout.close()
             self._ssh_proc = None
         if self._tunnel_dir is not None:
-            import shutil as _shutil
-
-            _shutil.rmtree(self._tunnel_dir, ignore_errors=True)
+            shutil.rmtree(self._tunnel_dir, ignore_errors=True)
             self._tunnel_dir = None
         self._local_sock = None
 
@@ -732,9 +756,10 @@ def cli_remote(args: argparse.Namespace) -> int:
                     lake_manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
 
             if not transport.is_direct_unix:
-                base = _ssh_base_cmd(args.ssh)
+                base = transport._ssh_cmd_prefix()
+                setup_cmd = shlex.join(["python3", "-", toolchain])
                 proc = subprocess.run(
-                    [*base, "-o", "BatchMode=yes", transport.ssh_host, "python3", "-", toolchain],
+                    [*base, "-o", "BatchMode=yes", transport.ssh_host, setup_cmd],
                     input=_REMOTE_SETUP_PY,
                     text=True,
                     capture_output=True,
@@ -787,9 +812,41 @@ def cli_remote(args: argparse.Namespace) -> int:
             return 0
 
         if cmd == "status":
-            _, health = transport.request_json("GET", "/health", timeout=15.0)
+            if transport.is_direct_unix:
+                _, health = transport.request_json("GET", "/health", timeout=15.0)
+            else:
+                # Query an already-running remote server without auto-starting or deploying a new one.
+                probe_py = (
+                    "import http.client,json,os,socket,sys\n"
+                    "from pathlib import Path\n"
+                    "sock=Path(os.environ.get('LEANBOOST_REMOTE_DIR') or Path.home()/'.cache/leanboost/remote')/'server.sock'\n"
+                    "if not sock.exists(): print(json.dumps({'ok':False,'running':False})); sys.exit(0)\n"
+                    "class U(http.client.HTTPConnection):\n"
+                    "  def connect(self): s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(5); s.connect(str(sock)); self.sock=s\n"
+                    "try:\n"
+                    "  c=U('localhost'); hdrs={}\n"
+                    "  tok=os.environ.get('LEANBOOST_REMOTE_TOKEN') or os.environ.get('LEAN_SERVER_API_KEY')\n"
+                    "  if tok: hdrs['Authorization']=f'Bearer {tok.strip()}'\n"
+                    "  c.request('GET','/health',headers=hdrs); r=c.getresponse(); print(r.read().decode())\n"
+                    "except Exception as e: print(json.dumps({'ok':False,'running':False,'error':str(e)}))\n"
+                )
+                proc = subprocess.run(
+                    [*transport._ssh_cmd_prefix(), "-o", "BatchMode=yes", transport.ssh_host, "python3", "-"],
+                    input=probe_py,
+                    text=True,
+                    capture_output=True,
+                    timeout=20.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    print(f"leanboost-remote status failed:\n{proc.stderr or proc.stdout}", file=sys.stderr)
+                    return 1
+                lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+                health = json.loads(lines[-1]) if lines else {"ok": False, "running": False}
             if args.json:
                 print(json.dumps(health))
+            elif not health.get("ok"):
+                print(f"remote server not running on {target}", file=sys.stderr)
             elif getattr(args, "stats", False):
                 print(format_remote_stats(health, target))
             else:
@@ -797,8 +854,49 @@ def cli_remote(args: argparse.Namespace) -> int:
             return 0 if health.get("ok") else 1
 
         if cmd == "stop":
-            with contextlib.suppress(Exception):
-                transport.request_json("POST", "/api/v1/quit", {}, timeout=10.0)
+            if transport.is_direct_unix:
+                try:
+                    transport.request_json("POST", "/api/v1/quit", {}, timeout=10.0)
+                except Exception as exc:
+                    print(f"leanboost-remote stop failed: {exc}", file=sys.stderr)
+                    return 1
+            else:
+                stop_py = (
+                    "import http.client,json,os,signal,socket,sys,time\n"
+                    "from pathlib import Path\n"
+                    "sdir=Path(os.environ.get('LEANBOOST_REMOTE_DIR') or Path.home()/'.cache/leanboost/remote')\n"
+                    "sock=sdir/'server.sock'\n"
+                    "if sock.exists():\n"
+                    "  class U(http.client.HTTPConnection):\n"
+                    "    def connect(self): s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(5); s.connect(str(sock)); self.sock=s\n"
+                    "  try:\n"
+                    "    c=U('localhost'); hdrs={'Content-Type':'application/json'}\n"
+                    "    tok=os.environ.get('LEANBOOST_REMOTE_TOKEN') or os.environ.get('LEAN_SERVER_API_KEY')\n"
+                    "    if tok: hdrs['Authorization']=f'Bearer {tok.strip()}'\n"
+                    "    c.request('POST','/api/v1/quit',body=b'{}',headers=hdrs); c.getresponse().read()\n"
+                    "  except Exception: pass\n"
+                    "pidf=sdir/'remote.pid'\n"
+                    "if pidf.is_file():\n"
+                    "  try:\n"
+                    "    pid=int(pidf.read_text().strip())\n"
+                    "    for _ in range(50):\n"
+                    "      if not Path(f'/proc/{pid}').exists(): break\n"
+                    "      time.sleep(0.05)\n"
+                    "    else: os.kill(pid, signal.SIGTERM)\n"
+                    "  except Exception: pass\n"
+                    "print(json.dumps({'ok':True,'stopped':True}))\n"
+                )
+                proc = subprocess.run(
+                    [*transport._ssh_cmd_prefix(), "-o", "BatchMode=yes", transport.ssh_host, "python3", "-"],
+                    input=stop_py,
+                    text=True,
+                    capture_output=True,
+                    timeout=20.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    print(f"leanboost-remote stop failed:\n{proc.stderr or proc.stdout}", file=sys.stderr)
+                    return 1
             if args.json:
                 print(json.dumps({"ok": True, "stopped": True}))
             else:
@@ -809,10 +907,28 @@ def cli_remote(args: argparse.Namespace) -> int:
             if transport.is_direct_unix:
                 print("leanboost-remote tunnel requires an SSH target", file=sys.stderr)
                 return 2
+            local_sock_arg = getattr(args, "sock", None)
+            tok = (os.environ.get("LEANBOOST_REMOTE_TOKEN") or os.environ.get("LEAN_SERVER_API_KEY") or "").strip()
+            if not local_sock_arg and not tok and not getattr(args, "allow_unauthenticated", False):
+                print(
+                    "leanboost-remote tunnel: refusing to bind TCP 127.0.0.1 without LEANBOOST_REMOTE_TOKEN / "
+                    "LEAN_SERVER_API_KEY (any local user could reach the remote host). Set a bearer token, "
+                    "forward to a private Unix socket with --sock /path/to/remote.sock, or pass --allow-unauthenticated.",
+                    file=sys.stderr,
+                )
+                return 2
             remote_sock = transport._ensure_remote_deployed()
-            base = _ssh_base_cmd(args.ssh)
-            bind_spec = f"127.0.0.1:{args.port}:{remote_sock}"
-            print(f"forwarding http://127.0.0.1:{args.port} -> {transport.ssh_host}:{remote_sock} (Ctrl+C to stop)", file=sys.stderr)
+            base = transport._ssh_cmd_prefix()
+            if local_sock_arg:
+                lp = Path(local_sock_arg).expanduser().resolve()
+                lp.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                bind_spec = f"{lp}:{remote_sock}"
+                extra_opts = ["-o", "StreamLocalBindUnlink=yes", "-o", "StreamLocalBindMask=0177"]
+                print(f"forwarding unix://{lp} -> {transport.ssh_host}:{remote_sock} (Ctrl+C to stop)", file=sys.stderr)
+            else:
+                bind_spec = f"127.0.0.1:{args.port}:{remote_sock}"
+                extra_opts = []
+                print(f"forwarding http://127.0.0.1:{args.port} -> {transport.ssh_host}:{remote_sock} (Ctrl+C to stop)", file=sys.stderr)
             return subprocess.call(
                 [
                     *base,
@@ -821,6 +937,7 @@ def cli_remote(args: argparse.Namespace) -> int:
                     "ExitOnForwardFailure=yes",
                     "-o",
                     "ServerAliveInterval=15",
+                    *extra_opts,
                     "-L",
                     bind_spec,
                     transport.ssh_host,

@@ -229,7 +229,11 @@ def cli_profile(args: argparse.Namespace) -> int:
         return 2
     root = _resolve_root(args.root, f)
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    try:
+        sock = ensure_daemon(sdir, root)
+    except ConnectionError as exc:
+        print(f"leanboost-profile: {exc}", file=sys.stderr)
+        return 3
     res = _rpc(
         sock,
         {"op": "profile", "file_path": str(f), "fresh": bool(args.fresh), "timeout": args.timeout},
@@ -308,7 +312,11 @@ def cli_fidelity(args: argparse.Namespace) -> int:
         return 2
     root = _resolve_root(args.root, f)
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    try:
+        sock = ensure_daemon(sdir, root)
+    except ConnectionError as exc:
+        print(f"leanboost-fidelity: {exc}", file=sys.stderr)
+        return 3
     res = _rpc(
         sock,
         {"op": "interface", "file_path": str(f), "timeout": args.timeout},

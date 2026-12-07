@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -59,6 +60,9 @@ extern int kill(pid_t pid, int sig);
 #define WNOHANG 1
 extern pid_t fork(void);
 extern pid_t waitpid(pid_t pid, int *wstatus, int options);
+extern int setpgid(pid_t pid, pid_t pgid);
+extern int prctl(int option, ...);
+#define PR_SET_PDEATHSIG 1
 extern void _exit(int status) __attribute__((noreturn));
 extern long syscall(long number, ...);
 #if defined(__x86_64__) || defined(__aarch64__)
@@ -82,6 +86,7 @@ extern ssize_t read(int fd, void *buf, size_t count);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
 extern int unlink(const char *pathname);
+extern int rename(const char *oldpath, const char *newpath);
 extern int mkdir(const char *pathname, unsigned int mode);
 
 #define AF_UNIX 1
@@ -118,6 +123,7 @@ extern int snprintf(char *str, size_t size, const char *fmt, ...);
 extern void *malloc(size_t size);
 extern void free(void *ptr);
 extern void *memset(void *s, int c, size_t n);
+extern void *memcpy(void *dest, const void *src, size_t n);
 extern size_t strlen(const char *s);
 extern char *strchr(const char *s, int c);
 extern char *strncpy(char * dst, const char *src, size_t sz);
@@ -131,13 +137,40 @@ extern char *strncpy(char * dst, const char *src, size_t sz);
 LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     (void)w;
     fflush(NULL);
-    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fork()));
+    pid_t pid = fork();
+    if (pid < 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(0xffffffffu));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)pid));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_set_pdeathsig(lean_obj_arg w) {
+    (void)w;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_setpgid_self(lean_obj_arg w) {
+    (void)w;
+    setpgid(0, 0);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_reap_any(lean_obj_arg w) {
+    (void)w;
+    int status = 0;
+    while (waitpid(-1, &status, WNOHANG) > 0) {}
+    return lean_io_result_mk_ok(lean_box(0));
 }
 
 LEAN_EXPORT lean_obj_res leanboost_waitpid(uint32_t pid, lean_obj_arg w) {
     (void)w;
+    pid_t p = (pid_t)pid;
+    if (p <= 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(1u));
+    }
     int status = 0;
-    while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+    while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)status));
 }
 
@@ -147,19 +180,30 @@ static int64_t monotonic_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
 }
 
+static void kill_pid_and_group(pid_t p) {
+    if (p <= 0) return;
+    /* If the child created its own process group (e.g. try_many), kill all sub-children too. */
+    kill(-p, SIGKILL);
+    kill(p, SIGKILL);
+}
+
 /* Wait up to `timeout_ms` (0 = no limit) for child `pid`; on timeout, SIGKILL and reap it, setting bit 31. */
 LEAN_EXPORT lean_obj_res leanboost_waitpid_timeout(uint32_t pid, uint32_t timeout_ms, lean_obj_arg w) {
     (void)w;
+    pid_t p = (pid_t)pid;
+    if (p <= 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(1u));
+    }
     int status = 0;
     if (timeout_ms == 0) {
-        while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+        while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
         return lean_io_result_mk_ok(lean_box_uint32((uint32_t)status & 0x7fffffffu));
     }
 
     int64_t deadline = monotonic_ms() + (int64_t)timeout_ms;
     bool timed_out = false;
 #ifdef SYS_pidfd_open
-    int pfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+    int pfd = (int)syscall(SYS_pidfd_open, p, 0);
 #else
     int pfd = -1;
 #endif
@@ -181,23 +225,23 @@ LEAN_EXPORT lean_obj_res leanboost_waitpid_timeout(uint32_t pid, uint32_t timeou
         }
         close(pfd);
         if (timed_out) {
-            if (waitpid((pid_t)pid, &status, WNOHANG) > 0) {
+            if (waitpid(p, &status, WNOHANG) > 0) {
                 timed_out = false;
             } else {
-                kill((pid_t)pid, SIGKILL);
-                while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+                kill_pid_and_group(p);
+                while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
             }
         } else {
-            while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+            while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
         }
     } else {
         while (true) {
-            pid_t got = waitpid((pid_t)pid, &status, WNOHANG);
+            pid_t got = waitpid(p, &status, WNOHANG);
             if (got > 0 || (got < 0 && errno != EINTR)) break;
             if (monotonic_ms() >= deadline) {
                 timed_out = true;
-                kill((pid_t)pid, SIGKILL);
-                while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+                kill_pid_and_group(p);
+                while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
                 break;
             }
             struct timespec req = {.tv_sec = 0, .tv_nsec = 2000000};
@@ -211,10 +255,14 @@ LEAN_EXPORT lean_obj_res leanboost_waitpid_timeout(uint32_t pid, uint32_t timeou
 /* Non-blocking waitpid: 0 = still running, 1 = exited 0, 2 = non-zero exit / signal / error. */
 LEAN_EXPORT lean_obj_res leanboost_try_waitpid(uint32_t pid, lean_obj_arg w) {
     (void)w;
+    pid_t p = (pid_t)pid;
+    if (p <= 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(2u));
+    }
     int status = 0;
     pid_t got;
     do {
-        got = waitpid((pid_t)pid, &status, WNOHANG);
+        got = waitpid(p, &status, WNOHANG);
     } while (got < 0 && errno == EINTR);
     if (got == 0) {
         return lean_io_result_mk_ok(lean_box_uint32(0u));
@@ -226,13 +274,14 @@ LEAN_EXPORT lean_obj_res leanboost_try_waitpid(uint32_t pid, lean_obj_arg w) {
     return lean_io_result_mk_ok(lean_box_uint32(ok));
 }
 
-/* Send SIGKILL to `pid` and reap it synchronously. */
+/* Send SIGKILL to `pid` (and its process group if any) and reap it synchronously. */
 LEAN_EXPORT lean_obj_res leanboost_kill_pid(uint32_t pid, lean_obj_arg w) {
     (void)w;
-    if (pid > 0) {
-        kill((pid_t)pid, SIGKILL);
+    pid_t p = (pid_t)pid;
+    if (p > 0) {
+        kill_pid_and_group(p);
         int status = 0;
-        while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+        while (waitpid(p, &status, 0) < 0 && errno == EINTR) {}
     }
     return lean_io_result_mk_ok(lean_box(0));
 }
@@ -596,14 +645,22 @@ LEAN_EXPORT lean_obj_res leanboost_recv_bundle(uint32_t fd, uint32_t count, b_le
         if (read_full((int)fd, flen_buf, 8) != 1) {
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file_len read failed")));
         }
-        uint64_t flen = ((uint64_t)ntohl(*(uint32_t *)flen_buf) << 32) | (uint64_t)ntohl(*(uint32_t *)(flen_buf + 4));
+        uint32_t hi_be = 0, lo_be = 0;
+        memcpy(&hi_be, flen_buf, 4);
+        memcpy(&lo_be, flen_buf + 4, 4);
+        uint64_t flen = ((uint64_t)ntohl(hi_be) << 32) | (uint64_t)ntohl(lo_be);
+        if (flen > (256ull << 20) || total_written + flen > (1024ull << 20)) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file or bundle exceeds size cap")));
+        }
 
         char full[3200];
+        char tmp_full[3232];
         int n = snprintf(full, sizeof(full), "%s/%s", dest_dir, rel);
-        if (n < 0 || (size_t)n >= sizeof(full) || mkdir_parents(full) < 0) {
+        int nt = snprintf(tmp_full, sizeof(tmp_full), "%s.tmp", full);
+        if (n < 0 || (size_t)n >= sizeof(full) || nt < 0 || (size_t)nt >= sizeof(tmp_full) || mkdir_parents(full) < 0) {
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: mkdir failed")));
         }
-        int out_fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int out_fd = open(tmp_full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (out_fd < 0) {
             return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: open failed")));
         }
@@ -612,6 +669,7 @@ LEAN_EXPORT lean_obj_res leanboost_recv_bundle(uint32_t fd, uint32_t count, b_le
             size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;
             if (read_full((int)fd, chunk, step) != 1) {
                 close(out_fd);
+                unlink(tmp_full);
                 return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file data read failed")));
             }
             size_t woff = 0;
@@ -620,6 +678,7 @@ LEAN_EXPORT lean_obj_res leanboost_recv_bundle(uint32_t fd, uint32_t count, b_le
                 if (wr < 0) {
                     if (errno == EINTR) continue;
                     close(out_fd);
+                    unlink(tmp_full);
                     return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file write failed")));
                 }
                 woff += (size_t)wr;
@@ -627,6 +686,10 @@ LEAN_EXPORT lean_obj_res leanboost_recv_bundle(uint32_t fd, uint32_t count, b_le
             rem -= step;
         }
         close(out_fd);
+        if (rename(tmp_full, full) < 0) {
+            unlink(tmp_full);
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: rename failed")));
+        }
         total_written += flen;
     }
     return lean_io_result_mk_ok(lean_box_uint64(total_written));

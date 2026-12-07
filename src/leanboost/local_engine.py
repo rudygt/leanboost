@@ -284,6 +284,8 @@ class LocalForkWorker:
                 while not resp_path.is_file():
                     if time.monotonic() >= deadline:
                         timed_out = True
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(cpid, signal.SIGKILL)
                         with contextlib.suppress(ProcessLookupError):
                             os.kill(cpid, signal.SIGKILL)
                         break

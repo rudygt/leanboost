@@ -701,38 +701,6 @@ class FileSessionPool:
             payload["col"] = int(col)
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
 
-    def try_many(
-        self,
-        file_path: Path,
-        line: int,
-        tactics: list[str] | tuple[str, ...],
-        *,
-        col: int | None = None,
-        timeout: float = 10.0,
-        stop_on_proved: bool = True,
-        max_parallel: int = 4,
-    ) -> dict[str, Any]:
-        """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`."""
-        p = file_path.resolve()
-        tac_list = [str(t) for t in tactics]
-        par = max(1, min(8, int(max_parallel)))
-        batches = max(1, (len(tac_list) + par - 1) // par)
-        outer_timeout = min(300.0, float(timeout) * batches + 10.0)
-        payload: dict[str, Any] = {
-            "op": "try_many",
-            "file_path": str(p),
-            "line": int(line),
-            "tactics": tac_list,
-            "tactic_timeout_ms": max(100, int(float(timeout) * 1000.0)),
-            "stop_on_proved": bool(stop_on_proved),
-            "max_parallel": par,
-        }
-        if col is not None:
-            payload["col"] = int(col)
-        return self._restoring_imports(
-            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout
-        )
-
     def try_tactic(
         self,
         file_path: Path,
@@ -973,12 +941,10 @@ def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
         return False
     if no_start:
         return True
-    if str(info.get("build", "")) == BUILD_ID:
-        return True
-    # Never let a client whose remote env vars were scrubbed downgrade a live remote daemon to local.
-    if info.get("engine") == "remote" and (os.environ.get("LEANBOOST_ENGINE") or "").strip().lower() != "remote":
-        return True
-    return False
+    req_engine = (os.environ.get("LEANBOOST_ENGINE") or "").strip().lower()
+    if req_engine and info.get("engine") != req_engine:
+        return False
+    return str(info.get("build", "")) == BUILD_ID
 
 
 def ensure_daemon(session_dir: Path, root: Path | None, *, max_open: int = DEFAULT_MAX_OPEN) -> Path:
@@ -1305,7 +1271,11 @@ def cli_goals(args: argparse.Namespace) -> int:
         return 2
     root = _resolve_root(args.root, f)
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    try:
+        sock = ensure_daemon(sdir, root)
+    except ConnectionError as exc:
+        print(f"leanboost-goals: {exc}", file=sys.stderr)
+        return 3
     res = _rpc(
         sock,
         {"op": "goals", "file_path": str(f), "line": args.line, "col": args.col, "timeout": args.timeout},
@@ -1343,7 +1313,11 @@ def cli_try(args: argparse.Namespace) -> int:
         return 2
     root = _resolve_root(args.root, f)
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    try:
+        sock = ensure_daemon(sdir, root)
+    except ConnectionError as exc:
+        print(f"leanboost-try: {exc}", file=sys.stderr)
+        return 3
     res = _rpc(
         sock,
         {
@@ -1391,7 +1365,11 @@ def cli_try_many(args: argparse.Namespace) -> int:
         return 2
     root = _resolve_root(args.root, f)
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    sock = ensure_daemon(sdir, root)
+    try:
+        sock = ensure_daemon(sdir, root)
+    except ConnectionError as exc:
+        print(f"leanboost-try-many: {exc}", file=sys.stderr)
+        return 3
     par = max(1, min(8, int(args.parallel)))
     batches = max(1, (len(args.tactics) + par - 1) // par)
     rpc_timeout = min(300.0, float(args.timeout) * batches + 40.0)
@@ -1544,6 +1522,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--ssh", default=None, help="SSH command/flags override (or LEANBOOST_REMOTE_SSH)")
     p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
     p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
+    p_remote.add_argument("--sock", default=None, help="Local Unix socket path for `remote tunnel` (0600, safer than TCP)")
+    p_remote.add_argument(
+        "--allow-unauthenticated",
+        action="store_true",
+        help="Allow `remote tunnel` to bind 127.0.0.1 TCP without LEANBOOST_REMOTE_TOKEN",
+    )
     p_remote.add_argument("--no-native", action="store_true", help="Skip building native Mathlib:shared during `remote setup`")
     p_remote.add_argument("--no-warm", action="store_true", help="Skip pre-warming the `import Mathlib` snapshot during `remote setup`")
     p_remote.add_argument("--stats", action="store_true", help="Print a compact metrics summary for `remote status`")

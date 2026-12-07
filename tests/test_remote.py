@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import hashlib
+import http.server
 import json
 import os
 import shutil
@@ -548,7 +551,21 @@ class TestRemoteHardening(unittest.TestCase):
                 else:
                     os.environ["LEANBOOST_SESSION_NO_START"] = old_no_start
 
-            # 2. Stub remote daemon with stale build id must NOT be replaced by a scrubbed client
+            # 2. _can_reuse_daemon respects no_start, BUILD_ID, and explicit LEANBOOST_ENGINE
+            from leanboost.session import BUILD_ID, _can_reuse_daemon
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("LEANBOOST_ENGINE", None)
+                self.assertTrue(_can_reuse_daemon({"ok": True, "build": "stale-build", "engine": "remote"}, no_start=True))
+                self.assertFalse(_can_reuse_daemon({"ok": True, "build": "stale-build", "engine": "remote"}, no_start=False))
+                self.assertTrue(_can_reuse_daemon({"ok": True, "build": BUILD_ID, "engine": "remote"}, no_start=False))
+
+            with patch.dict(os.environ, {"LEANBOOST_ENGINE": "remote"}):
+                self.assertFalse(_can_reuse_daemon({"ok": True, "build": BUILD_ID, "engine": "local"}, no_start=False))
+                self.assertTrue(_can_reuse_daemon({"ok": True, "build": BUILD_ID, "engine": "remote"}, no_start=False))
+                self.assertTrue(_can_reuse_daemon({"ok": True, "build": "stale-build", "engine": "local"}, no_start=True))
+
+            # 3. With LEANBOOST_SESSION_NO_START=1, a live stub daemon (even with stale build) is reused
             stop = threading.Event()
             srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(sock_path))
@@ -572,16 +589,8 @@ class TestRemoteHardening(unittest.TestCase):
             t.start()
             self.addCleanup(lambda: (stop.set(), t.join(timeout=2.0)))
 
-            old_eng = os.environ.pop("LEANBOOST_ENGINE", None)
-            try:
-                got = ensure_daemon(sdir, None)
-                self.assertEqual(got, sock_path)
-                os.environ["LEANBOOST_SESSION_NO_START"] = "1"
+            with patch.dict(os.environ, {"LEANBOOST_SESSION_NO_START": "1"}):
                 self.assertEqual(ensure_daemon(sdir, None), sock_path)
-            finally:
-                os.environ.pop("LEANBOOST_SESSION_NO_START", None)
-                if old_eng is not None:
-                    os.environ["LEANBOOST_ENGINE"] = old_eng
 
     def test_cas_prune_image_gc_and_remote_stats_formatting(self) -> None:
         from leanboost.firecracker_engine import FirecrackerEngine
@@ -682,6 +691,589 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertIn("check.warm", rendered)
             self.assertIn("oom_kills=0", rendered)
             self.assertIn("hit_rate=66.7%", rendered)
+
+
+class TestReviewRegressions(unittest.TestCase):
+    """Targeted regression tests for every issue identified in the v0.3.0 review."""
+
+    def test_http_security_limits_csrf_and_kimina_empty_validation(self) -> None:
+        import struct
+        import zlib
+        import leanboost.remote_server as rs
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-http-sec-") as td:
+            root = Path(td)
+            sock_path = root / "srv.sock"
+            hub = RemoteSessionHub(root / "state", engine=UnixSocketEngine(), max_open=2)
+            self.addCleanup(hub.close)
+            stop_ev = threading.Event()
+            srv = ThreadingUnixHTTPServer(str(sock_path), make_handler(hub, [time.monotonic()], stop_ev))
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(srv.shutdown)
+            self.addCleanup(srv.server_close)
+
+            def raw_req(method: str, path: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+                conn = UnixHTTPConnection(sock_path, timeout=30.0)
+                try:
+                    try:
+                        conn.request(method, path, body=body, headers=headers or {})
+                    except BrokenPipeError:
+                        pass
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            # #3: Reject browser Origin header and wrong Content-Type
+            st, res = raw_req(
+                "POST",
+                "/api/v1/cas/missing",
+                body=b'{"digests": []}',
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example.invalid"},
+            )
+            self.assertEqual(st, 403, res)
+
+            st, res = raw_req(
+                "POST",
+                "/api/v1/cas/missing",
+                body=b'{"digests": []}',
+                headers={"Content-Type": "text/plain"},
+            )
+            self.assertEqual(st, 415, res)
+
+            st, res = raw_req(
+                "POST",
+                "/api/v1/cas/upload",
+                body=b"\x00\x00\x00\x00",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 415, res)
+
+            # #18: Reject Transfer-Encoding: chunked (411) and oversized Content-Length (413)
+            st, res = raw_req(
+                "POST",
+                "/api/v1/cas/missing",
+                body=b"",
+                headers={"Content-Type": "application/json", "Transfer-Encoding": "chunked"},
+            )
+            self.assertEqual(st, 411, res)
+
+            with patch.object(rs, "MAX_JSON_BODY_BYTES", 32):
+                st, res = raw_req(
+                    "POST",
+                    "/api/v1/cas/missing",
+                    body=b'{"digests": ["' + b"a" * 64 + b'"]}',
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st, 413, res)
+
+            # #18: Reject zlib bomb exceeding MAX_CAS_ENTRY_BYTES with 400
+            big = b"A" * 8192
+            zbig = zlib.compress(big)
+            sha_big = hashlib.sha256(big).hexdigest().encode("ascii")
+            framed = struct.pack("!I", 1) + sha_big + struct.pack("!I", len(zbig)) + zbig
+            with patch.object(rs, "MAX_CAS_ENTRY_BYTES", 2048):
+                st, res = raw_req(
+                    "POST",
+                    "/api/v1/cas/upload",
+                    body=framed,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                self.assertEqual(st, 400, res)
+                self.assertIn("cap", res["error"])
+
+            # #4: /verify and /api/check reject missing or empty proof/code (never pass!) and accept trailing slash
+            st, res = raw_req(
+                "POST",
+                "/verify/",
+                body=json.dumps(
+                    {
+                        "codes": [
+                            {"custom_id": "empty", "proof": "   "},
+                            {"custom_id": "missing"},
+                        ]
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200, res)
+            by_id = {r["custom_id"]: r for r in res["results"]}
+            self.assertIsNotNone(by_id["empty"]["error"])
+            self.assertIsNone(by_id["empty"]["response"])
+            self.assertIsNotNone(by_id["missing"]["error"])
+            self.assertIsNone(by_id["missing"]["response"])
+
+            st, res = raw_req(
+                "POST",
+                "/api/check/",
+                body=json.dumps({"snippets": [{"id": "s_empty", "code": ""}]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 200, res)
+            self.assertIsNotNone(res["results"][0]["error"])
+            self.assertIsNone(res["results"][0]["response"])
+
+            # #15: Duplicate/colliding env_files paths & malformed entries return 400 without corrupting CAS
+            blob1 = b"blob-one-content"
+            blob2 = b"blob-two-content"
+            sha1 = hashlib.sha256(blob1).hexdigest()
+            sha2 = hashlib.sha256(blob2).hexdigest()
+            hub.cas.put_bytes(sha1, blob1)
+            hub.cas.put_bytes(sha2, blob2)
+
+            st, res = raw_req(
+                "POST",
+                "/api/v1/session/execute",
+                body=json.dumps(
+                    {
+                        "op": "check",
+                        "file_text": "theorem t : True := trivial\n",
+                        "env_files": [
+                            {"path": "Foo.olean", "sha256": sha1},
+                            {"path": "./Foo.olean", "sha256": sha2},
+                        ],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 400, res)
+            self.assertIn("duplicate", res["error"])
+            self.assertEqual(hub.cas.path_for(sha1).read_bytes(), blob1, "CAS blob must not be corrupted")
+
+            st, res = raw_req(
+                "POST",
+                "/api/v1/session/execute",
+                body=json.dumps(
+                    {
+                        "op": "check",
+                        "file_text": "theorem t : True := trivial\n",
+                        "env_files": [{"path": "Foo.olean"}],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st, 400, res)
+
+            # #16: min_age_s protects freshly uploaded blobs from mid-request eviction
+            cas2 = CASStore(root / "cas_age", max_bytes=100, max_envs=1)
+            fresh = b"x" * 200
+            fsha = hashlib.sha256(fresh).hexdigest()
+            cas2.put_bytes(fsha, fresh)
+            ev = cas2.prune(min_age_s=60.0)
+            self.assertEqual(ev["blobs"], 0)
+            self.assertTrue(cas2.has(fsha))
+
+    def test_remote_client_ssh_error_port_timeout_and_tunnel_guard(self) -> None:
+        from leanboost.remote_engine import RemoteTransport, cli_remote
+
+        # #5 + SSH port nit: parse ssh://user@host:port cleanly and fail without NameError on ssh exit 255
+        c_port = RemoteTransport("ssh://worker@example.invalid:2222")
+        self.assertEqual(c_port.ssh_host, "worker@example.invalid")
+        self.assertEqual(c_port._ssh_host_port(), ("worker@example.invalid", 2222))
+        self.assertIn("-p", c_port._ssh_cmd_prefix())
+        self.assertIn("2222", c_port._ssh_cmd_prefix())
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-fakessh-") as td:
+            fake_bin = Path(td)
+            fake_ssh = fake_bin / "ssh"
+            fake_ssh.write_text("#!/bin/sh\necho 'forced ssh failure' >&2\nexit 255\n", encoding="utf-8")
+            fake_ssh.chmod(0o755)
+            c_fail = RemoteTransport("worker@example.invalid")
+            with patch.dict(os.environ, {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}):
+                with patch.object(c_fail, "_ensure_remote_deployed", return_value="/tmp/fake.sock"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        c_fail.ensure_connected()
+                    self.assertIn("exited (255)", str(ctx.exception))
+
+        # #6: TimeoutError in request_raw does NOT retry and does NOT tear down the tunnel
+        with tempfile.TemporaryDirectory(prefix="leanboost-timeout-") as td:
+            sock_path = Path(td) / "slow.sock"
+            hits = [0]
+
+            class SlowHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    hits[0] += 1
+                    time.sleep(0.5)
+                    raw = b'{"ok": true}\n'
+                    with contextlib.suppress(OSError):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+            srv = ThreadingUnixHTTPServer(str(sock_path), SlowHandler)
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(srv.shutdown)
+            self.addCleanup(srv.server_close)
+
+            c_slow = RemoteTransport("worker@example.invalid")
+            stop_calls = [0]
+            with (
+                patch.object(c_slow, "ensure_connected", return_value=sock_path),
+                patch.object(c_slow, "_stop_tunnel_locked", side_effect=lambda: stop_calls.__setitem__(0, stop_calls[0] + 1)),
+            ):
+                with self.assertRaises(TimeoutError):
+                    c_slow.request_json("POST", "/api/v1/session/execute", {"op": "check"}, timeout=0.1)
+            self.assertEqual(hits[0], 1, "TimeoutError must not trigger an automatic retry")
+            self.assertEqual(stop_calls[0], 0, "TimeoutError must not tear down the shared SSH tunnel")
+
+        # #3: cli_remote tunnel refuses unauthenticated TCP bind without --allow-unauthenticated
+        from leanboost.session import main as session_main
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LEANBOOST_REMOTE_TOKEN", None)
+            os.environ.pop("LEAN_SERVER_API_KEY", None)
+            self.assertEqual(session_main(["remote", "tunnel", "worker@example.invalid", "--port", "19876"]), 2)
+
+    def test_idle_shutdown_waits_for_inflight_request(self) -> None:
+        from leanboost.remote_server import serve_remote_daemon
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-idle-") as td:
+            root = Path(td)
+            sock_path = root / "server.sock"
+
+            class SlowWorker:
+                spec = None
+                ready_info: dict[str, Any] = {"pid": 1}
+                startup_s = 0.0
+                native = False
+
+                def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                    time.sleep(0.6)
+                    return {"ok": True, "diagnostics": []}
+
+                def alive(self) -> bool:
+                    return True
+
+                def parent_dirty_kib(self) -> int:
+                    return 1024
+
+                def close(self) -> None:
+                    return
+
+            class SlowEngine:
+                name = "slow_stub"
+
+                def start(self, spec: Any) -> Any:
+                    return SlowWorker()
+
+            with patch("leanboost.remote_server.select_backend_engine", return_value=SlowEngine()):
+                t = threading.Thread(
+                    target=serve_remote_daemon,
+                    kwargs={"state_dir": root, "sock_path": sock_path, "idle_seconds": 0.25},
+                    daemon=True,
+                )
+                t.start()
+                deadline = time.monotonic() + 5.0
+                while not sock_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(sock_path.exists())
+
+                conn = UnixHTTPConnection(sock_path, timeout=10.0)
+                try:
+                    body = json.dumps({"op": "check", "file_text": "theorem a : True := trivial\n"}).encode("utf-8")
+                    conn.request("POST", "/api/v1/session/execute", body=body, headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200, data)
+                    self.assertTrue(data["ok"], data)
+                finally:
+                    conn.close()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive(), "daemon should exit once idle AFTER in-flight request completes")
+
+    def test_pool_eviction_protects_busy_worker_and_closes_outside_pool_lock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="leanboost-pool-race-") as td:
+            root = Path(td)
+            w1_started = threading.Event()
+            w1_release = threading.Event()
+            w1_closed_while_busy = [False]
+            w1_busy = [False]
+            close_entered = threading.Event()
+            close_release = threading.Event()
+
+            class StubWorker:
+                def __init__(self, tag: str) -> None:
+                    self.tag = tag
+                    self.spec = None
+                    self.ready_info: dict[str, Any] = {"pid": 1}
+                    self.startup_s = 0.0
+                    self.native = False
+                    self.closed = False
+
+                def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                    if self.tag == "w1":
+                        w1_busy[0] = True
+                        w1_started.set()
+                        w1_release.wait(timeout=5.0)
+                        w1_busy[0] = False
+                    return {"ok": True, "tag": self.tag}
+
+                def alive(self) -> bool:
+                    return not self.closed
+
+                def parent_dirty_kib(self) -> int:
+                    return 1024
+
+                def close(self) -> None:
+                    if self.tag == "w1" and w1_busy[0]:
+                        w1_closed_while_busy[0] = True
+                    if self.tag == "w2":
+                        close_entered.set()
+                        close_release.wait(timeout=5.0)
+                    self.closed = True
+
+            tags = iter(["w1", "w2", "w3"])
+
+            class StubEngine:
+                name = "stub"
+
+                def start(self, spec: Any) -> Any:
+                    return StubWorker(next(tags))
+
+            hub = RemoteSessionHub(root, engine=StubEngine(), max_open=1, max_inflight=4)
+            self.addCleanup(hub.close)
+
+            # Start request 1 on w1 (holds w1 busy)
+            r1: list[Any] = []
+            t1 = threading.Thread(
+                target=lambda: r1.append(
+                    hub.execute_session({"op": "check", "file_text": "theorem a : True := trivial\n", "header_src": "-- h1\n"})
+                ),
+                daemon=True,
+            )
+            t1.start()
+            self.assertTrue(w1_started.wait(timeout=5.0))
+
+            # Request 2 on a different header starts w2 without evicting busy w1
+            code2, res2 = hub.execute_session({"op": "check", "file_text": "theorem b : True := trivial\n", "header_src": "-- h2\n"})
+            self.assertEqual(code2, 200, res2)
+            self.assertFalse(w1_closed_while_busy[0], "busy worker must never be closed during concurrent eviction")
+            w1_release.set()
+            t1.join(timeout=5.0)
+            self.assertEqual(r1[0][0], 200)
+
+            # Now w1 and w2 are both idle; starting w3 evicts idle w2 whose close() blocks,
+            # and /health must NOT block on _pool_lock while w2.close() is running!
+            t3 = threading.Thread(
+                target=lambda: hub.execute_session({"op": "check", "file_text": "theorem c : True := trivial\n", "header_src": "-- h3\n"}),
+                daemon=True,
+            )
+            t3.start()
+            self.assertTrue(close_entered.wait(timeout=5.0))
+            t_h0 = time.monotonic()
+            h = hub.health()
+            self.assertTrue(h["ok"])
+            self.assertLess(time.monotonic() - t_h0, 1.0, "/health must not stall while evicted worker closes")
+            close_release.set()
+            t3.join(timeout=5.0)
+
+    @unittest.skipUnless(_has_lean(), "Lean toolchain not installed")
+    def test_socket_worker_resilience_kimina_parity_and_trymany_cleanup(self) -> None:
+        import socket as _socket
+
+        sysroot = find_lean_sysroot()
+        with tempfile.TemporaryDirectory(prefix="leanboost-worker-reg-") as td:
+            root = Path(td)
+            eng = UnixSocketEngine()
+            spec = WorkerSpec(
+                sysroot=sysroot,
+                lean_path=(),
+                header_src="",
+                init_rel_path="Reg.lean",
+                module_name="Reg",
+                package_name="",
+            )
+            worker = eng.start(spec)
+            self.addCleanup(worker.close)
+
+            # #9: Abruptly drop a malformed client connection — worker must stay alive and keep serving!
+            bad_s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            bad_s.connect(str(worker.sock_path))
+            bad_s.sendall(b"\x00\x00\x00\x20{broken")
+            bad_s.close()
+            time.sleep(0.05)
+            self.assertTrue(worker.alive(), "socket worker must survive a broken client connection")
+
+            # #14: kimina_check parity ("info" severity, term-mode sorry, "infotree" key)
+            k_info = worker.execute(
+                {
+                    "op": "kimina_check",
+                    "rel_path": "Info.lean",
+                    "cache_key": "k:info",
+                    "text": "#check Nat\n",
+                    "allow_empty_header": True,
+                }
+            )
+            self.assertIn("response", k_info, k_info)
+            sevs = [m["severity"] for m in k_info["response"]["messages"]]
+            self.assertIn("info", sevs, f"expected 'info' severity, got {sevs}")
+            self.assertNotIn("information", sevs)
+
+            k_term = worker.execute(
+                {
+                    "op": "kimina_check",
+                    "rel_path": "TermSorry.lean",
+                    "cache_key": "k:term",
+                    "text": "theorem ts : True := sorry\n",
+                    "allow_empty_header": True,
+                    "infotree": "substantive",
+                }
+            )
+            self.assertIn("response", k_term, k_term)
+            self.assertEqual(len(k_term["response"]["sorries"]), 1, f"term-mode sorry must be reported: {k_term}")
+            self.assertIn("infotree", k_term["response"])
+
+            # #2 & #8: Concurrent try-many with 6 tactics (no .tmp collision) + timeout kills child group cleanly
+            tm_src = "theorem tm_reg (n : Nat) : n + 0 = n := by\n  sorry\n"
+            tm_res = worker.execute(
+                {
+                    "op": "try_many",
+                    "rel_path": "TM.lean",
+                    "cache_key": "k:tm",
+                    "text": tm_src,
+                    "line": 2,
+                    "tactics": ["exact False", "intro x", "rfl", "simp", "omega", "exact Nat.add_zero n"],
+                    "tactic_timeout_ms": 5000,
+                    "stop_on_proved": False,
+                    "max_parallel": 6,
+                }
+            )
+            self.assertEqual(tm_res["status"], "proved", tm_res)
+            self.assertEqual(len(tm_res["results"]), 6)
+            self.assertEqual(tm_res["results"][0]["status"], "error")
+            self.assertEqual(tm_res["results"][2]["status"], "proved")
+            self.assertEqual(tm_res["results"][3]["status"], "proved")
+            self.assertEqual(tm_res["results"][5]["status"], "proved")
+
+            # Timeout on slow tactics leaves zero orphan child processes under worker PID
+            tm_to = worker.execute(
+                {
+                    "op": "try_many",
+                    "rel_path": "TM.lean",
+                    "cache_key": "k:tm",
+                    "text": tm_src,
+                    "line": 2,
+                    "tactics": ["sleep 5000", "sleep 5000"],
+                    "tactic_timeout_ms": 250,
+                    "stop_on_proved": False,
+                    "max_parallel": 2,
+                },
+                timeout=10.0,
+            )
+            self.assertEqual(tm_to["results"][0]["status"], "timeout", tm_to)
+            self.assertEqual(tm_to["results"][1]["status"], "timeout", tm_to)
+            time.sleep(0.15)
+            children_file = Path(f"/proc/{worker.pid}/task/{worker.pid}/children")
+            if children_file.is_file():
+                self.assertEqual(children_file.read_text(encoding="utf-8").strip(), "", "no orphan tactic children should remain")
+
+    def test_no_start_cli_exits_3(self) -> None:
+        from leanboost.session import main as session_main
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-nostart-cli-") as td:
+            root = Path(td)
+            f = root / "T.lean"
+            f.write_text("theorem t : True := by\n  sorry\n", encoding="utf-8")
+            sdir = root / "empty_session"
+            with patch.dict(os.environ, {"LEANBOOST_SESSION_NO_START": "1"}):
+                self.assertEqual(session_main(["goals", str(f), "2", "--session-dir", str(sdir)]), 3)
+                self.assertEqual(session_main(["try", str(f), "2", "trivial", "--session-dir", str(sdir)]), 3)
+                self.assertEqual(session_main(["try-many", str(f), "2", "trivial", "--session-dir", str(sdir)]), 3)
+
+    def test_firecracker_deps_key_prune_ctx_sweep_and_local_cone(self) -> None:
+        from leanboost.engine import default_engine
+        from leanboost.firecracker_engine import FirecrackerEngine, FirecrackerWorker, _collect_local_cone
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-fc-reg-") as td:
+            root = Path(td)
+
+            # #19: _deps_key changes when ANY .olean changes (not only Mathlib/Batteries)
+            dep_d = root / "dep_lib"
+            (dep_d / "CustomPkg").mkdir(parents=True)
+            o1 = dep_d / "CustomPkg" / "Alpha.olean"
+            o1.write_bytes(b"v1")
+            eng = FirecrackerEngine(work_dir=root / "fc", max_images=1)
+            k1 = eng._deps_key([dep_d], None)
+            o1.write_bytes(b"v2-modified")
+            os.utime(o1, (time.time() + 10, time.time() + 10))
+            k2 = eng._deps_key([dep_d], None)
+            self.assertNotEqual(k1, k2)
+
+            # #20: bad fc_bin leaks no clone_dir; _sweep_stale_dirs cleans up dead-PID temp dirs
+            spec = WorkerSpec(
+                sysroot=root,
+                lean_path=(),
+                header_src="",
+                init_rel_path="X.lean",
+                module_name="X",
+                package_name="",
+            )
+            with self.assertRaises(RuntimeError):
+                FirecrackerWorker(
+                    spec=spec,
+                    fc_bin=root / "nonexistent-fc",
+                    snap_dir=root,
+                    clones_root=eng.clones_dir,
+                    ready_info={},
+                    native=False,
+                )
+            self.assertEqual(list(eng.clones_dir.iterdir()), [], "failed FirecrackerWorker must not leak clone_dir")
+
+            stale_tmp = eng.snaps_dir / ".tmp-ctx-99999999-123"
+            stale_tmp.mkdir()
+            stale_clone = eng.clones_dir / "clone-99999999-abc"
+            stale_clone.mkdir()
+            eng._sweep_stale_dirs()
+            self.assertFalse(stale_tmp.exists(), "dead-PID .tmp-* snap dir should be swept")
+            self.assertFalse(stale_clone.exists(), "dead-PID clone dir should be swept")
+
+            # #21: prune_images deletes ctx-* referencing an evicted preimport-*
+            pre_old = eng.snaps_dir / "preimport-old"
+            pre_new = eng.snaps_dir / "preimport-new"
+            pre_old.mkdir()
+            pre_new.mkdir()
+            (pre_old / "meta.json").write_text("{}", encoding="utf-8")
+            (pre_new / "meta.json").write_text("{}", encoding="utf-8")
+            os.utime(pre_old / "meta.json", (1_700_000_100, 1_700_000_100))
+            os.utime(pre_new / "meta.json", (1_700_000_900, 1_700_000_900))
+            ctx_old = eng.snaps_dir / "ctx-linked-old"
+            ctx_new = eng.snaps_dir / "ctx-linked-new"
+            ctx_old.mkdir()
+            ctx_new.mkdir()
+            (ctx_old / "ready.json").write_text(json.dumps({"preimport": "preimport-old"}), encoding="utf-8")
+            (ctx_new / "ready.json").write_text(json.dumps({"preimport": "preimport-new"}), encoding="utf-8")
+            res = eng.prune_images()
+            self.assertEqual(res["preimports"], 1)
+            self.assertEqual(res["ctx"], 1)
+            self.assertFalse(ctx_old.exists(), "ctx tied to pruned preimport must be deleted")
+            self.assertTrue(ctx_new.exists(), "ctx tied to surviving preimport must remain")
+
+            # #23: _collect_local_cone collects only transitively imported modules
+            proj = root / "proj"
+            lib = proj / ".lake/build/lib/lean"
+            (proj / "Pkg").mkdir(parents=True)
+            (lib / "Pkg").mkdir(parents=True)
+            (proj / "Pkg" / "A.lean").write_text("import Pkg.B\ndef a := 1\n", encoding="utf-8")
+            (proj / "Pkg" / "B.lean").write_text("def b := 2\n", encoding="utf-8")
+            (proj / "Pkg" / "Unused.lean").write_text("def u := 3\n", encoding="utf-8")
+            for name in ("A", "B", "Unused"):
+                (lib / "Pkg" / f"{name}.olean").write_bytes(b"olean")
+            cone = _collect_local_cone(lib, proj, "import Pkg.A\n")
+            rels = [rel for rel, _ in cone]
+            self.assertEqual(rels, ["Pkg/A.olean", "Pkg/B.olean"])
+
+            # engine.py error message includes unix_socket
+            with patch.dict(os.environ, {"LEANBOOST_ENGINE": "bogus"}):
+                with self.assertRaises(RuntimeError) as ctx:
+                    default_engine()
+                self.assertIn("unix_socket", str(ctx.exception))
 
 
 if __name__ == "__main__":

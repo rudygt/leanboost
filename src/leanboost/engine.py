@@ -88,4 +88,4 @@ def default_engine() -> Engine:
         from .remote_engine import RemoteEngine
 
         return RemoteEngine()
-    raise RuntimeError(f"unknown LEANBOOST_ENGINE {name!r}; available: local, firecracker, remote")
+    raise RuntimeError(f"unknown LEANBOOST_ENGINE {name!r}; available: local, firecracker, unix_socket, remote")

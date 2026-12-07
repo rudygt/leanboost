@@ -120,7 +120,11 @@ def cli_check(args: argparse.Namespace) -> int:
             print(f"leanboost-check: no running session at {sdir}", file=sys.stderr)
             return 3
     else:
-        sock = ensure_daemon(sdir, root)
+        try:
+            sock = ensure_daemon(sdir, root)
+        except ConnectionError as exc:
+            print(f"leanboost-check: {exc}", file=sys.stderr)
+            return 3
     catalog = Path(os.environ.get("LEANBOOST_LEMMA_DB") or (store_path(root) if root else Path("/nonexistent")))
     home = package_name(root) if root else ""
     suggested: dict[str, list[tuple[str, str, str]]] = {}
