@@ -76,8 +76,8 @@ file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.2.0
-# or: pip install git+https://github.com/rudygt/leanboost@v0.2.0
+uv tool install git+https://github.com/rudygt/leanboost@v0.3.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.3.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`.
@@ -91,12 +91,13 @@ leanboost-session check MyProject/Foo.lean          # errors and warnings, as fi
 leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
+leanboost-session try-many MyProject/Foo.lean 42 "rfl" "simp" "omega" "ring"
 leanboost-session profile MyProject/Foo.lean        # per-command time, heartbeats, tactics, tokens
 leanboost-session fidelity MyProject/Foo.lean --save base.json
 leanboost-session fidelity MyProject/Foo.lean --baseline base.json
 leanboost-session native                            # once: Mathlib's tactics as native code
 leanboost-session remote setup my-server            # provision a remote SSH executor (zero open ports)
-leanboost-session remote status my-server
+leanboost-session remote status my-server --stats   # live latency, CAS hit rate, snapshot & host metrics
 leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
@@ -120,7 +121,9 @@ leanboost-session stop
   started afterwards load them; each worker then holds about 50 MB more memory. Until then,
   `check` says so once when it starts a worker that imports Mathlib.
 - `try` runs a tactic at a line in a throwaway copy of the session. It prints `PROVED`, or the
-  goals that remain, and the file is not changed.
+  goals that remain, and the file is not changed. `try-many` races multiple candidate tactics in
+  parallel against the same proof snapshot (cancelling slower siblings as soon as one closes all
+  goals, or evaluating all candidates with `--all`).
 - `--json` gives machine-readable output.
 - The first command starts a background daemon for the project. It keeps up to two warm
   workers, one for each set of imports, and stops after 15 idle minutes. A daemon started by
@@ -248,7 +251,8 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
   Exit 3: the file was not checked; run `lake build` instead.
 - When `check` lists fixes, it has edited the file. Read the file again before you edit it.
 - See the goals at a line: `leanboost-session goals FILE.lean LINE`.
-- Try a tactic without editing the file: `leanboost-session try FILE.lean LINE "TACTIC"`.
+- Try a tactic without editing the file: `leanboost-session try FILE.lean LINE "TACTIC"`, or
+  race several candidates in parallel: `leanboost-session try-many FILE.lean LINE "t1" "t2" "t3"`.
   It prints PROVED, or the goals that remain.
 - Before you prove a lemma, look for it: `leanboost-lemmas lookup --file FILE.lean "STATEMENT"`
   (write every variable as a binder), or by name: `leanboost-lemmas lookup --name SUBSTRING`.
@@ -354,16 +358,20 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
 | `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
 | `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
+| `LEANBOOST_SESSION_NO_START=1` | reuse an externally managed session daemon; never stop, replace, or spawn one |
 | `LEANBOOST_ENGINE` | where workers run: `local` (default), `firecracker`, or `remote` |
 | `LEANBOOST_REMOTE` | SSH host (or `unix:///path/to/server.sock`) when `LEANBOOST_ENGINE=remote` |
 | `LEANBOOST_REMOTE_SSH` | custom SSH command/flags for `remote` (for example `ssh -i /path/to/key`) |
+| `LEANBOOST_REMOTE_CAS_MAX_MIB` | LRU disk cap for uploaded CAS `.olean` blobs on the remote server (default 4096 MiB) |
+| `LEANBOOST_FC_MAX_SNAPS` | LRU disk cap for Firecracker context snapshots (default 20) |
+| `LEANBOOST_FC_MAX_IMAGES` | LRU disk cap for Firecracker `rootfs`/`deps`/`preimport` images (default 3) |
 | `LEAN_SYSROOT` | use this Lean toolchain |
 
 ## Status
 
-0.2.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
-lookups of the Tau Ceti agent worker described above. The commands and options may still
-change before 1.0.
+0.3.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+lookups of the Tau Ceti agent worker described above (locally or over SSH + Firecracker). The
+commands and options may still change before 1.0.
 
 ## Development
 

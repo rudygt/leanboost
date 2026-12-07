@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -320,6 +321,53 @@ class TestDeferredSocketAndRemoteWithLean(unittest.TestCase):
             self.assertTrue(g1["ok"], g1)
             tr1 = pools[0].try_tactic(files[0], 6, "simp")
             self.assertEqual(tr1["status"], "proved", tr1)
+
+            # Parallel try_many over remote engine: fast winner cancels slow `sleep 5000`
+            t0 = time.monotonic()
+            tm_race = pools[0].try_many(
+                files[0],
+                6,
+                ["exact False", "sleep 5000", "simp"],
+                timeout=3.0,
+                stop_on_proved=True,
+                max_parallel=4,
+            )
+            self.assertEqual(tm_race["status"], "proved", tm_race)
+            self.assertEqual(tm_race["proved_tactic"], "simp")
+            self.assertEqual(tm_race["proved_index"], 2)
+            self.assertLess(time.monotonic() - t0, 3.0, "winning tactic should cancel slow sibling immediately")
+            self.assertEqual(tm_race["results"][1]["status"], "cancelled")
+
+            # Parallel try_many with stop_on_proved=False evaluates all and isolates per-tactic timeout
+            tm_all = pools[0].try_many(
+                files[0],
+                6,
+                ["exact False", "simp", "sleep 5000"],
+                timeout=0.5,
+                stop_on_proved=False,
+                max_parallel=4,
+            )
+            self.assertEqual(tm_all["status"], "proved", tm_all)
+            self.assertEqual(tm_all["results"][0]["status"], "error")
+            self.assertEqual(tm_all["results"][1]["status"], "proved")
+            self.assertEqual(tm_all["results"][2]["status"], "timeout")
+
+            # Verify warm remote worker is still alive and serving after cancelled/timed-out sub-children
+            c_after = pools[0].check(files[0])
+            self.assertTrue(c_after["ok"], c_after)
+
+            # Verify local FileSessionPool `try_many` end-to-end
+            local_pool = FileSessionPool(root=files[0].parent)
+            self.addCleanup(local_pool.close)
+            loc_tm = local_pool.try_many(
+                files[0],
+                6,
+                ["exact False", "simp"],
+                timeout=5.0,
+                stop_on_proved=True,
+            )
+            self.assertEqual(loc_tm["status"], "proved", loc_tm)
+            self.assertEqual(loc_tm["proved_tactic"], "simp")
 
             prof1 = pools[0].profile(files[0])
             self.assertTrue(prof1["ok"], prof1)

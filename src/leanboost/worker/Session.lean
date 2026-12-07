@@ -13,6 +13,8 @@ open Lean Elab
 @[extern "leanboost_fork"] opaque leanboostFork : IO UInt32
 @[extern "leanboost_waitpid"] opaque leanboostWaitpid (pid : UInt32) : IO UInt32
 @[extern "leanboost_waitpid_timeout"] opaque leanboostWaitpidTimeout (pid : UInt32) (timeoutMs : UInt32) : IO UInt32
+@[extern "leanboost_try_waitpid"] opaque leanboostTryWaitpid (pid : UInt32) : IO UInt32
+@[extern "leanboost_kill_pid"] opaque leanboostKillPid (pid : UInt32) : IO Unit
 @[extern "leanboost_exit"] opaque leanboostExitNow (code : UInt32) : IO Unit
 @[extern "leanboost_reset_task_manager"] opaque leanboostResetTaskManager : IO Unit
 @[extern "leanboost_seal_heap"] opaque leanboostSealHeap : IO Bool
@@ -1189,11 +1191,56 @@ def tryDiagToFile (cand : TacticCandidate) (prefixed : Bool) (d : DiagEntry) : D
   let colOf (l c : Nat) := if l ≤ 1 && !prefixed then cand.startCol + c else c
   { d with line := lineOf d.line, col := colOf d.line d.col, endLine := lineOf d.endLine, endCol := colOf d.endLine d.endCol }
 
+def evalSingleTactic (snap : REPL.ProofSnapshot) (cand : TacticCandidate) (gBefore : Array String)
+    (tacticSrc : String) : IO Json := do
+  let t0 ← IO.monoNanosNow
+  let elapsed : IO Float := do return ((← IO.monoNanosNow) - t0).toFloat / 1000000.0
+  try
+    let (snap', failed, prefixed) ← runTryTactic snap tacticSrc cand.startCol
+    let mut msgDiags : Array DiagEntry := #[]
+    for m in snap'.newMessages (some snap) do
+      msgDiags := msgDiags.push (tryDiagToFile cand prefixed (← messageToDiag m))
+    let hasErr := failed || msgDiags.any (fun d => d.severity == "error")
+    let remGoals := (← snap'.ppGoals).toArray.map (fun f => (toString f).trimAscii.toString)
+    let common := [
+      ("line", toJson cand.startLine),
+      ("col", toJson cand.startCol),
+      ("goals_before", Json.arr (gBefore.map Json.str)),
+      ("diagnostics", Json.arr (msgDiags.map DiagEntry.encodeJson))]
+    if hasErr then
+      return Json.mkObj ([("ok", Json.bool false), ("status", Json.str "error")] ++ common ++
+        [("elab_ms", toJson (← elapsed))])
+    else if remGoals.isEmpty then
+      let (closedOk, reason) ← verifyClosedSubgoals snap' cand.info.goalsBefore
+      -- A tactic that closes the whole theorem also goes through the kernel, as the REPL does.
+      let kernelStatus ← if closedOk && cand.info.goalsBefore == cand.rootGoals then
+        checkRootGoalKernel snap'
+      else
+        pure (if closedOk then "Completed" else reason)
+      let isClean := closedOk && (kernelStatus == "Completed")
+      return Json.mkObj ([
+        ("ok", Json.bool isClean),
+        ("status", Json.str (if isClean then "proved" else "error")),
+        ("proof_status", Json.str kernelStatus),
+        ("goals_after", Json.arr #[])] ++ common ++ [("elab_ms", toJson (← elapsed))])
+    else
+      return Json.mkObj ([
+        ("ok", Json.bool true),
+        ("status", Json.str "ok"),
+        ("goals_after", Json.arr (remGoals.map Json.str))] ++ common ++ [("elab_ms", toJson (← elapsed))])
+  catch ex =>
+    return Json.mkObj [
+      ("ok", Json.bool false),
+      ("status", Json.str "error"),
+      ("line", toJson cand.startLine),
+      ("goals_before", Json.arr (gBefore.map Json.str)),
+      ("error", Json.str (ex.toString.trimAscii.toString)),
+      ("elab_ms", toJson (← elapsed))
+    ]
+
 def runTryChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat) (tacticSrc : String)
     (respPath : System.FilePath) : IO Unit := do
   leanboostResetTaskManager
-  let t0 ← IO.monoNanosNow
-  let elapsed : IO Float := do return ((← IO.monoNanosNow) - t0).toFloat / 1000000.0
   let cands := collectCandidates target.trees
   let out ← match pickCandidate cands targetLine targetCol? with
     | none =>
@@ -1207,50 +1254,168 @@ def runTryChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Na
       let gBefore ← formatGoalsBefore cand
       let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
       let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
-      try
-        let (snap', failed, prefixed) ← runTryTactic snap tacticSrc cand.startCol
-        let mut msgDiags : Array DiagEntry := #[]
-        for m in snap'.newMessages (some snap) do
-          msgDiags := msgDiags.push (tryDiagToFile cand prefixed (← messageToDiag m))
-        let hasErr := failed || msgDiags.any (fun d => d.severity == "error")
-        let remGoals := (← snap'.ppGoals).toArray.map (fun f => (toString f).trimAscii.toString)
-        let common := [
-          ("line", toJson cand.startLine),
-          ("col", toJson cand.startCol),
-          ("goals_before", Json.arr (gBefore.map Json.str)),
-          ("diagnostics", Json.arr (msgDiags.map DiagEntry.encodeJson))]
-        if hasErr then
-          pure <| Json.mkObj ([("ok", Json.bool false), ("status", Json.str "error")] ++ common ++
-            [("elab_ms", toJson (← elapsed))])
-        else if remGoals.isEmpty then
-          let (closedOk, reason) ← verifyClosedSubgoals snap' cand.info.goalsBefore
-          -- A tactic that closes the whole theorem also goes through the kernel, as the REPL does.
-          let kernelStatus ← if closedOk && cand.info.goalsBefore == cand.rootGoals then
-            checkRootGoalKernel snap'
-          else
-            pure (if closedOk then "Completed" else reason)
-          let isClean := closedOk && (kernelStatus == "Completed")
-          pure <| Json.mkObj ([
-            ("ok", Json.bool isClean),
-            ("status", Json.str (if isClean then "proved" else "error")),
-            ("proof_status", Json.str kernelStatus),
-            ("goals_after", Json.arr #[])] ++ common ++ [("elab_ms", toJson (← elapsed))])
-        else
-          pure <| Json.mkObj ([
-            ("ok", Json.bool true),
-            ("status", Json.str "ok"),
-            ("goals_after", Json.arr (remGoals.map Json.str))] ++ common ++ [("elab_ms", toJson (← elapsed))])
-      catch ex =>
-        pure <| Json.mkObj [
-          ("ok", Json.bool false),
-          ("status", Json.str "error"),
-          ("line", toJson cand.startLine),
-          ("goals_before", Json.arr (gBefore.map Json.str)),
-          ("error", Json.str (ex.toString.trimAscii.toString)),
-          ("elab_ms", toJson (← elapsed))
-        ]
+      evalSingleTactic snap cand gBefore tacticSrc
   writeResponse respPath out
   leanboostExitNow 0
+
+structure ActiveSubTry where
+  idx      : Nat
+  pid      : UInt32
+  tactic   : String
+  subPath  : System.FilePath
+  startNs  : Nat
+
+def compactSubTryResult (idx : Nat) (tactic : String) (raw : Json) : Json := Id.run do
+  let .ok obj := raw.getObj? | return Json.mkObj [
+    ("index", toJson idx), ("tactic", Json.str tactic),
+    ("ok", Json.bool false), ("status", Json.str "error"),
+    ("error", Json.str "malformed tactic result")]
+  -- Drop duplicated `goals_before`, `line`, `col` (reported once at top level)
+  let kept := obj.toArray.toList.filter fun (k, _) => k != "goals_before" && k != "line" && k != "col"
+  return Json.mkObj ([("index", toJson idx), ("tactic", Json.str tactic)] ++ kept)
+
+def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
+    (tactics : Array String) (perTacticTimeoutMs : Nat) (stopOnProved : Bool) (maxParallel : Nat)
+    (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  let t0 ← IO.monoNanosNow
+  let cands := collectCandidates target.trees
+  match pickCandidate cands targetLine targetCol? with
+  | none =>
+    writeResponse respPath <| Json.mkObj [
+      ("ok", Json.bool false),
+      ("status", Json.str "error"),
+      ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
+      ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson)),
+      ("results", Json.arr #[])
+    ]
+    leanboostExitNow 0
+  | some cand =>
+    if tactics.isEmpty then
+      writeResponse respPath <| Json.mkObj [
+        ("ok", Json.bool false),
+        ("status", Json.str "error"),
+        ("error", Json.str "try_many requires at least one tactic"),
+        ("results", Json.arr #[])
+      ]
+      leanboostExitNow 0
+    let gBefore ← formatGoalsBefore cand
+    let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
+    let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
+
+    let par := max 1 (min 8 maxParallel)
+    let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000
+    let mut slots : Array (Option Json) := Array.replicate tactics.size none
+    let mut active : Array ActiveSubTry := #[]
+    let mut nextIdx : Nat := 0
+    let mut provedIdx? : Option Nat := none
+    let mut provedTactic? : Option String := none
+
+    while (nextIdx < tactics.size && !(stopOnProved && provedIdx?.isSome)) || !active.isEmpty do
+      -- Launch new sub-children up to `par`
+      while nextIdx < tactics.size && active.size < par && !(stopOnProved && provedIdx?.isSome) do
+        let i := nextIdx
+        nextIdx := nextIdx + 1
+        let tac := tactics[i]!
+        let subPath := System.FilePath.mk s!"{respPath}.sub.{i}"
+        let cpid ← leanboostFork
+        if cpid == 0 then
+          leanboostResetTaskManager
+          let r ← evalSingleTactic snap cand gBefore tac
+          writeResponse subPath r
+          leanboostExitNow 0
+        let nowNs ← IO.monoNanosNow
+        active := active.push { idx := i, pid := cpid, tactic := tac, subPath, startNs := nowNs }
+
+      if active.isEmpty then
+        break
+
+      let nowNs ← IO.monoNanosNow
+      let mut stillActive : Array ActiveSubTry := #[]
+      let mut anyFinished := false
+      for job in active do
+        let st ← leanboostTryWaitpid job.pid
+        if st != 0 then
+          anyFinished := true
+          let mut item : Json := Json.mkObj [
+            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+            ("ok", Json.bool false), ("status", Json.str "crash"),
+            ("error", Json.str "tactic worker exited without output")
+          ]
+          if ← job.subPath.pathExists then
+            let rawStr ← IO.FS.readFile job.subPath
+            try IO.FS.removeFile job.subPath catch _ => pure ()
+            if let .ok parsed := Json.parse rawStr then
+              item := compactSubTryResult job.idx job.tactic parsed
+          slots := slots.set! job.idx (some item)
+          if provedIdx?.isNone && (item.getObjValAs? String "status").toOption == some "proved" then
+            provedIdx? := some job.idx
+            provedTactic? := some job.tactic
+        else if nowNs - job.startNs >= timeoutNs then
+          anyFinished := true
+          leanboostKillPid job.pid
+          try IO.FS.removeFile job.subPath catch _ => pure ()
+          let elapsedMs := (nowNs - job.startNs).toFloat / 1000000.0
+          slots := slots.set! job.idx (some <| Json.mkObj [
+            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+            ("ok", Json.bool false), ("status", Json.str "timeout"),
+            ("error", Json.str s!"Tactic timed out after {perTacticTimeoutMs} ms"),
+            ("elab_ms", toJson elapsedMs)
+          ])
+        else
+          stillActive := stillActive.push job
+      active := stillActive
+
+      -- If a proof closed all goals and stopOnProved is set, kill remaining active sub-children immediately
+      if stopOnProved && provedIdx?.isSome && !active.isEmpty then
+        for job in active do
+          leanboostKillPid job.pid
+          try IO.FS.removeFile job.subPath catch _ => pure ()
+          slots := slots.set! job.idx (some <| Json.mkObj [
+            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+            ("ok", Json.bool false), ("status", Json.str "cancelled")
+          ])
+        active := #[]
+        break
+
+      if !anyFinished && !active.isEmpty then
+        IO.sleep 5
+
+    let mut results : Array Json := #[]
+    let mut anyOk := false
+    let mut allTimeout := true
+    for i in [:tactics.size] do
+      let entry := match slots[i]! with
+        | some j => j
+        | none => Json.mkObj [
+            ("index", toJson i), ("tactic", Json.str tactics[i]!),
+            ("ok", Json.bool false), ("status", Json.str "cancelled")
+          ]
+      if (entry.getObjValAs? Bool "ok").toOption == some true then
+        anyOk := true
+      let st := (entry.getObjValAs? String "status").toOption.getD "error"
+      if st != "timeout" then
+        allTimeout := false
+      results := results.push entry
+
+    let overallStatus :=
+      if provedIdx?.isSome then "proved"
+      else if anyOk then "ok"
+      else if allTimeout then "timeout"
+      else "error"
+    let t1 ← IO.monoNanosNow
+    writeResponse respPath <| Json.mkObj [
+      ("ok", Json.bool (provedIdx?.isSome || anyOk)),
+      ("status", Json.str overallStatus),
+      ("line", toJson cand.startLine),
+      ("col", toJson cand.startCol),
+      ("goals_before", Json.arr (gBefore.map Json.str)),
+      ("proved_index", match provedIdx? with | some i => toJson i | none => Json.null),
+      ("proved_tactic", match provedTactic? with | some t => Json.str t | none => Json.null),
+      ("results", Json.arr results),
+      ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
+    ]
+    leanboostExitNow 0
 
 private def elabLookupOnce (env : Environment) (src : String) :
     IO (Bool × Array Json × Array DiagEntry) := do
@@ -1662,7 +1827,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       versions
   let opAllowSplice := sess.allowSplice && op != "interface"
   let targetLine? : Option Nat :=
-    if op == "goals" || op == "try" then (reqJson.getObjValAs? Nat "line").toOption else none
+    if op == "goals" || op == "try" || op == "try_many" then (reqJson.getObjValAs? Nat "line").toOption else none
   let tSync ← IO.monoNanosNow
   let res ← syncCheckpoints ictx fullText cacheKey hdrParser fileBase opVersions targetLine? opAllowSplice nextId
   let tSynced ← IO.monoNanosNow
@@ -1733,7 +1898,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs)) prefDiags
         respPath
     return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
-  | "goals", some lineNo | "try", some lineNo =>
+  | "goals", some lineNo | "try", some lineNo | "try_many", some lineNo =>
     -- The target is the first command that ends after `lineNo` (its successor starts later).
     let j := (cps.findIdx? (·.endLine > lineNo)).getD cps.size
     let prev? := if j == 0 then none else cps[j - 1]?
@@ -1767,8 +1932,16 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     if cpid == 0 then
       if op == "goals" then
         runGoalsChild target lineNo colNo? respPath
-      else
+      else if op == "try" then
         runTryChild target lineNo colNo? (str "tactic") respPath
+      else
+        let tacs := match reqJson.getObjVal? "tactics" with
+          | .ok (.arr xs) => xs.filterMap fun x => (x.getStr?).toOption
+          | _ => #[]
+        let perMs := (reqJson.getObjValAs? Nat "tactic_timeout_ms").toOption.getD 10000
+        let stopOnProved := (reqJson.getObjValAs? Bool "stop_on_proved").toOption.getD true
+        let maxPar := (reqJson.getObjValAs? Nat "max_parallel").toOption.getD 4
+        runTryManyChild target lineNo colNo? tacs perMs stopOnProved maxPar respPath
     return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat),
       ("target_cached", Json.bool targetHit)] ++ counts)
   | "lookup", _ =>

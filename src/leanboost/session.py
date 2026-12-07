@@ -701,6 +701,38 @@ class FileSessionPool:
             payload["col"] = int(col)
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
 
+    def try_many(
+        self,
+        file_path: Path,
+        line: int,
+        tactics: list[str] | tuple[str, ...],
+        *,
+        col: int | None = None,
+        timeout: float = 10.0,
+        stop_on_proved: bool = True,
+        max_parallel: int = 4,
+    ) -> dict[str, Any]:
+        """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`."""
+        p = file_path.resolve()
+        tac_list = [str(t) for t in tactics]
+        par = max(1, min(8, int(max_parallel)))
+        batches = max(1, (len(tac_list) + par - 1) // par)
+        outer_timeout = min(300.0, float(timeout) * batches + 10.0)
+        payload: dict[str, Any] = {
+            "op": "try_many",
+            "file_path": str(p),
+            "line": int(line),
+            "tactics": tac_list,
+            "tactic_timeout_ms": max(100, int(float(timeout) * 1000.0)),
+            "stop_on_proved": bool(stop_on_proved),
+            "max_parallel": par,
+        }
+        if col is not None:
+            payload["col"] = int(col)
+        return self._restoring_imports(
+            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout
+        )
+
     def try_tactic(
         self,
         file_path: Path,
@@ -720,6 +752,38 @@ class FileSessionPool:
         if col is not None:
             payload["col"] = int(col)
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
+
+    def try_many(
+        self,
+        file_path: Path,
+        line: int,
+        tactics: list[str] | tuple[str, ...],
+        *,
+        col: int | None = None,
+        timeout: float = 10.0,
+        stop_on_proved: bool = True,
+        max_parallel: int = 4,
+    ) -> dict[str, Any]:
+        """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`."""
+        p = file_path.resolve()
+        tac_list = [str(t) for t in tactics]
+        par = max(1, min(8, int(max_parallel)))
+        batches = max(1, (len(tac_list) + par - 1) // par)
+        outer_timeout = min(300.0, float(timeout) * batches + 10.0)
+        payload: dict[str, Any] = {
+            "op": "try_many",
+            "file_path": str(p),
+            "line": int(line),
+            "tactics": tac_list,
+            "tactic_timeout_ms": max(100, int(float(timeout) * 1000.0)),
+            "stop_on_proved": bool(stop_on_proved),
+            "max_parallel": par,
+        }
+        if col is not None:
+            payload["col"] = int(col)
+        return self._restoring_imports(
+            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout
+        )
 
     def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 300.0) -> dict[str, Any]:
         p = file_path.resolve()
@@ -1044,6 +1108,16 @@ def serve_daemon(
                         col=int(req["col"]) if req.get("col") is not None else None,
                         timeout=float(req.get("timeout", 10.0)),
                     )
+                elif op == "try_many":
+                    res = pool.try_many(
+                        Path(req["file_path"]),
+                        int(req["line"]),
+                        [str(t) for t in req.get("tactics") or []],
+                        col=int(req["col"]) if req.get("col") is not None else None,
+                        timeout=float(req.get("timeout", 10.0)),
+                        stop_on_proved=bool(req.get("stop_on_proved", True)),
+                        max_parallel=int(req.get("max_parallel", 4)),
+                    )
                 elif op == "profile":
                     res = pool.profile(
                         Path(req["file_path"]),
@@ -1310,6 +1384,62 @@ def cli_try(args: argparse.Namespace) -> int:
     return 1
 
 
+def cli_try_many(args: argparse.Namespace) -> int:
+    f = Path(args.file).resolve()
+    if not f.is_file():
+        print(f"leanboost-try-many: no such file: {args.file}", file=sys.stderr)
+        return 2
+    root = _resolve_root(args.root, f)
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    sock = ensure_daemon(sdir, root)
+    par = max(1, min(8, int(args.parallel)))
+    batches = max(1, (len(args.tactics) + par - 1) // par)
+    rpc_timeout = min(300.0, float(args.timeout) * batches + 40.0)
+    res = _rpc(
+        sock,
+        {
+            "op": "try_many",
+            "file_path": str(f),
+            "line": args.line,
+            "col": args.col,
+            "tactics": list(args.tactics),
+            "timeout": args.timeout,
+            "stop_on_proved": not bool(args.all),
+            "max_parallel": par,
+        },
+        timeout=rpc_timeout,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    ms = res.get("elab_ms") or res.get("wall_ms") or 0.0
+    if err := res.get("error"):
+        print(f"ERROR ({ms:.0f} ms): {err}", file=sys.stderr)
+        return 1
+    results = res.get("results") or []
+    proved_tac = res.get("proved_tactic")
+    if proved_tac is not None:
+        print(f"PROVED ({ms:.0f} ms) by `{proved_tac}` (#{res.get('proved_index')})")
+    else:
+        print(f"{str(res.get('status', 'error')).upper()} ({ms:.0f} ms): {len(results)} candidate(s)")
+    for item in results:
+        st = str(item.get("status", "error")).upper()
+        ims = item.get("elab_ms")
+        ms_part = f" ({ims:.0f} ms)" if isinstance(ims, (int, float)) else ""
+        extra = ""
+        if st == "OK":
+            ga = item.get("goals_after") or []
+            extra = f" -> {len(ga)} goal(s) left"
+        elif st in ("ERROR", "TIMEOUT", "CRASH"):
+            diags = item.get("diagnostics") or []
+            msg = item.get("error") or (diags[0]["message"] if diags else "")
+            if msg:
+                extra = f": {str(msg).splitlines()[0][:100]}"
+        print(f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}")
+    return 0 if res.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="leanboost-session", description="Incremental Lean file sessions: check, goals, try, statement lookup."
@@ -1368,6 +1498,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_try.add_argument("--root", default=None)
     p_try.add_argument("--session-dir", default=None)
     p_try.add_argument("--json", action="store_true")
+
+    p_try_many = sub.add_parser(
+        "try-many",
+        help="Try multiple candidate tactics in parallel at <file> <line> without editing <file>",
+    )
+    p_try_many.add_argument("file")
+    p_try_many.add_argument("line", type=int)
+    p_try_many.add_argument("tactics", nargs="+", help="One or more candidate tactics to test in parallel")
+    p_try_many.add_argument("--col", type=int, default=None)
+    p_try_many.add_argument("--timeout", type=float, default=10.0, help="Per-tactic timeout in seconds (default 10)")
+    p_try_many.add_argument("--all", action="store_true", help="Evaluate all tactics even after one closes all goals")
+    p_try_many.add_argument("--parallel", type=int, default=4, help="Max concurrent forked tactic children (1-8)")
+    p_try_many.add_argument("--root", default=None)
+    p_try_many.add_argument("--session-dir", default=None)
+    p_try_many.add_argument("--json", action="store_true")
 
     p_profile = sub.add_parser("profile", help="Per-command elaboration time and deterministic heartbeats")
     p_profile.add_argument("file")
@@ -1442,6 +1587,8 @@ def main(argv: list[str] | None = None) -> int:
         return cli_goals(args)
     if args.cmd == "try":
         return cli_try(args)
+    if args.cmd == "try-many":
+        return cli_try_many(args)
     if args.cmd == "profile":
         from .fidelity import cli_profile
 

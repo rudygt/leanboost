@@ -853,7 +853,19 @@ class RemoteSessionHub:
                     if isinstance(self.engine, LocalForkEngine):
                         # LocalForkWorker expects `file_path` on disk unless `text` is handled; Session.lean reads `text` directly!
                         payload["file_path"] = ""
-                for extra_k in ("line", "col", "tactic", "src", "fresh", "infotree", "allow_empty_header"):
+                for extra_k in (
+                    "line",
+                    "col",
+                    "tactic",
+                    "tactics",
+                    "tactic_timeout_ms",
+                    "stop_on_proved",
+                    "max_parallel",
+                    "src",
+                    "fresh",
+                    "infotree",
+                    "allow_empty_header",
+                ):
                     if req.get(extra_k) is not None:
                         payload[extra_k] = req[extra_k]
 

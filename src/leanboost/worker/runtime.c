@@ -208,6 +208,35 @@ LEAN_EXPORT lean_obj_res leanboost_waitpid_timeout(uint32_t pid, uint32_t timeou
     return lean_io_result_mk_ok(lean_box_uint32(out));
 }
 
+/* Non-blocking waitpid: 0 = still running, 1 = exited 0, 2 = non-zero exit / signal / error. */
+LEAN_EXPORT lean_obj_res leanboost_try_waitpid(uint32_t pid, lean_obj_arg w) {
+    (void)w;
+    int status = 0;
+    pid_t got;
+    do {
+        got = waitpid((pid_t)pid, &status, WNOHANG);
+    } while (got < 0 && errno == EINTR);
+    if (got == 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(0u));
+    }
+    if (got < 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(2u));
+    }
+    uint32_t ok = (status == 0) ? 1u : 2u;
+    return lean_io_result_mk_ok(lean_box_uint32(ok));
+}
+
+/* Send SIGKILL to `pid` and reap it synchronously. */
+LEAN_EXPORT lean_obj_res leanboost_kill_pid(uint32_t pid, lean_obj_arg w) {
+    (void)w;
+    if (pid > 0) {
+        kill((pid_t)pid, SIGKILL);
+        int status = 0;
+        while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
 /* Whether data or an incoming connection is waiting on `fd` (0 for stdin). */
 LEAN_EXPORT lean_obj_res leanboost_fd_ready(uint32_t fd, lean_obj_arg w) {
     (void)w;

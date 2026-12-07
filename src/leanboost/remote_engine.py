@@ -547,7 +547,17 @@ class RemoteWorker:
             "header_src": self.spec.header_src,
             "timeout": timeout,
         }
-        for extra_k in ("line", "col", "tactic", "src", "fresh"):
+        for extra_k in (
+            "line",
+            "col",
+            "tactic",
+            "tactics",
+            "tactic_timeout_ms",
+            "stop_on_proved",
+            "max_parallel",
+            "src",
+            "fresh",
+        ):
             if payload.get(extra_k) is not None:
                 req[extra_k] = payload[extra_k]
 
