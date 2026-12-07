@@ -1,0 +1,1078 @@
+"""Zero-public-port Unix-socket remote execution server for leanboost (and Kimina API clients).
+
+Binds strictly to a local `0700` Unix domain socket (`~/.cache/leanboost/remote/server.sock` by default),
+reached over SSH socket forwarding (`ssh -L local.sock:remote.sock host`) so the server exposes zero TCP
+ports. Serves two HTTP/1.1 layers over that socket:
+
+1. Kimina-compatible routes: `GET /health`, `POST /api/check`, `POST /verify`.
+2. leanboost routes: `POST /api/v1/manifests/ensure`, `POST /api/v1/cas/missing`,
+   `POST /api/v1/cas/upload`, and `POST /api/v1/session/execute`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+from .engine import Engine, Worker, WorkerSpec
+from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
+from .local_engine import LocalForkEngine
+from .session import BUILD_ID, _IMPORT_RE, machine_memory_kib
+from .toolchain import (
+    CACHE_ROOT,
+    dependency_dirs,
+    discover_native_preload,
+    elan_home,
+    find_lean_sysroot,
+    toolchain_slug,
+)
+
+DEFAULT_REMOTE_DIR = Path(os.environ.get("LEANBOOST_REMOTE_DIR") or CACHE_ROOT / "remote")
+DEFAULT_REMOTE_IDLE = float(os.environ.get("LEANBOOST_REMOTE_IDLE", "3600"))
+DEFAULT_REMOTE_MEM_PCT = float(os.environ.get("LEANBOOST_REMOTE_MEMORY_PERCENT", "65"))
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
+    """Extract `(header_src, is_module, imports)` from a raw Lean code string."""
+    lines = code.splitlines(keepends=True)
+    imports: list[str] = []
+    last_idx = -1
+    is_module = False
+    block_depth = 0
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
+            block_depth += s.count("/-") - s.count("-/")
+            continue
+        if not s or s.startswith("--"):
+            continue
+        if s in ("module", "prelude"):
+            if s == "module":
+                is_module = True
+            last_idx = idx
+            continue
+        if m := _IMPORT_RE.match(s):
+            imports.append(m.group(1))
+            last_idx = idx
+            continue
+        break
+    header_src = "".join(lines[: last_idx + 1]) if last_idx >= 0 else ""
+    return header_src, is_module, tuple(imports)
+
+
+class CASStore:
+    """Content-addressed store for uploaded project `.olean`, `.server`, `.private`, and `.ir` files."""
+
+    def __init__(self, root: Path) -> None:
+        self.objs_dir = root / "cas"
+        self.envs_dir = root / "envs"
+        self.objs_dir.mkdir(parents=True, exist_ok=True)
+        self.envs_dir.mkdir(parents=True, exist_ok=True)
+        self._env_lock = threading.Lock()
+
+    def path_for(self, digest: str) -> Path:
+        if not _HEX64_RE.match(digest):
+            raise ValueError(f"invalid sha256 digest: {digest!r}")
+        return self.objs_dir / digest[:2] / digest
+
+    def has(self, digest: str) -> bool:
+        return _HEX64_RE.match(digest) is not None and self.path_for(digest).is_file()
+
+    def missing(self, digests: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for d in digests:
+            if not _HEX64_RE.match(d):
+                raise ValueError(f"invalid sha256 digest: {d!r}")
+            if d not in seen:
+                seen.add(d)
+                if not self.path_for(d).is_file():
+                    out.append(d)
+        return out
+
+    def put_bytes(self, digest: str, data: bytes) -> Path:
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != digest:
+            raise ValueError(f"CAS digest mismatch: expected {digest}, got {actual}")
+        dst = self.path_for(digest)
+        if dst.is_file():
+            return dst
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_bytes(data)
+        os.replace(tmp, dst)
+        return dst
+
+    def ingest_framed(self, payload: bytes) -> int:
+        """Unpack `[u32 count]([64B hex][u32 zlen][zlib_bytes])*` and store verified blobs."""
+        if len(payload) < 4:
+            raise ValueError("truncated CAS upload header")
+        (count,) = struct.unpack_from("!I", payload, 0)
+        off = 4
+        stored = 0
+        for _ in range(count):
+            if off + 68 > len(payload):
+                raise ValueError("truncated CAS entry header")
+            digest = payload[off : off + 64].decode("ascii")
+            (zlen,) = struct.unpack_from("!I", payload, off + 64)
+            off += 68
+            if off + zlen > len(payload):
+                raise ValueError("truncated CAS entry body")
+            raw = zlib.decompress(payload[off : off + zlen])
+            off += zlen
+            self.put_bytes(digest, raw)
+            stored += 1
+        return stored
+
+    def object_count(self) -> int:
+        return sum(1 for p in self.objs_dir.glob("*/*") if p.is_file() and not p.name.endswith(".tmp"))
+
+    def resolve_env_files(
+        self,
+        env_files: list[dict[str, str]],
+        *,
+        materialize_dir: bool,
+    ) -> tuple[str, list[str], Path | None, list[tuple[str, Path]]]:
+        """Validate `env_files` (`[{path, sha256}]`), returning `(env_id, missing, lib_lean_dir, bundle_files)`."""
+        if not env_files:
+            return "empty", [], None, []
+        items = sorted((str(e["path"]), str(e["sha256"])) for e in env_files)
+        missing = self.missing([sha for _, sha in items])
+        if missing:
+            return "", missing, None, []
+
+        h = hashlib.sha256(b"env-v1\0")
+        bundle: list[tuple[str, Path]] = []
+        for rel, sha in items:
+            if rel.startswith("/") or ".." in rel.split("/"):
+                raise ValueError(f"unsafe env_file relative path: {rel!r}")
+            h.update(f"{rel}:{sha}\0".encode("utf-8"))
+            bundle.append((rel, self.path_for(sha)))
+        env_id = h.hexdigest()[:16]
+        if not materialize_dir:
+            return env_id, [], None, bundle
+
+        env_root = self.envs_dir / env_id
+        lib_lean = env_root / "lib" / "lean"
+        marker = env_root / ".ready"
+        if marker.is_file():
+            return env_id, [], lib_lean, bundle
+        with self._env_lock:
+            if marker.is_file():
+                return env_id, [], lib_lean, bundle
+            tmp_env = self.envs_dir / f".tmp-{env_id}-{os.getpid()}-{threading.get_ident()}"
+            shutil.rmtree(tmp_env, ignore_errors=True)
+            tmp_lib = tmp_env / "lib" / "lean"
+            tmp_lib.mkdir(parents=True, exist_ok=True)
+            for rel, src_path in bundle:
+                dst = tmp_lib / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(src_path, dst)
+                except OSError:
+                    shutil.copy2(src_path, dst)
+            (tmp_env / ".ready").write_text("ok\n", encoding="utf-8")
+            if env_root.exists():
+                shutil.rmtree(tmp_env, ignore_errors=True)
+            else:
+                tmp_env.rename(env_root)
+        return env_id, [], lib_lean, bundle
+
+
+class ManifestStore:
+    """Resolves toolchains and shared Lake dependency checkouts (e.g. Mathlib + `Mathlib:shared`)."""
+
+    def __init__(self, root: Path, *, default_project: Path | None = None, auto_toolchain: bool = True) -> None:
+        self.manifests_dir = root / "manifests"
+        self.manifests_dir.mkdir(parents=True, exist_ok=True)
+        self.default_project = default_project.resolve() if default_project else None
+        self.auto_toolchain = auto_toolchain
+        self._lock = threading.Lock()
+
+    def resolve_sysroot(self, toolchain: str) -> Path:
+        if not toolchain:
+            return find_lean_sysroot(self.default_project)
+        slug = toolchain_slug(toolchain)
+        sysroot = elan_home() / "toolchains" / slug
+        if (sysroot / "bin" / "lean").is_file():
+            return sysroot
+        if self.auto_toolchain and (elan_bin := shutil.which("elan") or str(elan_home() / "bin" / "elan")):
+            if Path(elan_bin).is_file():
+                subprocess.run([elan_bin, "toolchain", "install", toolchain.strip()], check=True)
+                if (sysroot / "bin" / "lean").is_file():
+                    return sysroot
+        raise RuntimeError(f"Lean toolchain {toolchain!r} is not installed on remote host")
+
+    @staticmethod
+    def manifest_id_of(toolchain: str, lake_manifest: dict[str, Any] | None) -> str:
+        if not lake_manifest or not lake_manifest.get("packages"):
+            return "none"
+        pkgs = sorted(
+            (str(p.get("name", "")), str(p.get("rev", "")), str(p.get("subDir") or ""))
+            for p in lake_manifest.get("packages") or []
+            if p.get("type") != "path"
+        )
+        if not pkgs:
+            return "none"
+        raw = json.dumps({"toolchain": toolchain.strip(), "packages": pkgs}, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _checkout_deps(self, checkout: Path) -> tuple[list[Path], str | None]:
+        dep_dirs = [
+            d / ".lake" / "build" / "lib" / "lean"
+            for _, d in dependency_dirs(checkout)
+            if (d / ".lake" / "build" / "lib" / "lean").is_dir()
+        ]
+        preload = discover_native_preload(project_dir=checkout)
+        return dep_dirs, preload
+
+    def resolve_manifest(
+        self,
+        toolchain: str,
+        lake_manifest: dict[str, Any] | None,
+        *,
+        bootstrap: bool = False,
+        build_native: bool = True,
+    ) -> dict[str, Any]:
+        mid = self.manifest_id_of(toolchain, lake_manifest)
+        if mid == "none":
+            if self.default_project and (self.default_project / "lake-manifest.json").is_file():
+                dep_dirs, preload = self._checkout_deps(self.default_project)
+                return {"ok": True, "manifest_id": "default", "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
+            return {"ok": True, "manifest_id": "none", "status": "ready", "dep_dirs": [], "native_preload": None}
+
+        if self.default_project and (self.default_project / "lake-manifest.json").is_file():
+            try:
+                def_man = json.loads((self.default_project / "lake-manifest.json").read_text(encoding="utf-8"))
+                if self.manifest_id_of(toolchain, def_man) == mid:
+                    dep_dirs, preload = self._checkout_deps(self.default_project)
+                    return {
+                        "ok": True,
+                        "manifest_id": mid,
+                        "status": "ready",
+                        "dep_dirs": dep_dirs,
+                        "native_preload": preload,
+                    }
+            except (OSError, ValueError):
+                pass
+
+        mdir = self.manifests_dir / mid
+        ready_marker = mdir / ".leanboost_ready.json"
+        if ready_marker.is_file():
+            dep_dirs, preload = self._checkout_deps(mdir)
+            return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
+
+        if not bootstrap:
+            return {"ok": True, "manifest_id": mid, "status": "missing", "dep_dirs": [], "native_preload": None}
+
+        with self._lock:
+            if ready_marker.is_file():
+                dep_dirs, preload = self._checkout_deps(mdir)
+                return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
+
+            sysroot = self.resolve_sysroot(toolchain)
+            lake = str(sysroot / "bin" / "lake")
+            mdir.mkdir(parents=True, exist_ok=True)
+            (mdir / "lean-toolchain").write_text(toolchain.strip() + "\n", encoding="utf-8")
+            git_pkgs = [p for p in (lake_manifest or {}).get("packages", []) if p.get("type") != "path"]
+            # Synthesize minimal lakefile.toml requiring top-level (non-inherited) git dependencies
+            top_pkgs = [p for p in git_pkgs if not p.get("inherited")] or git_pkgs
+            lines = ['name = "leanboost_deps"', 'defaultTargets = []', ""]
+            for p in top_pkgs:
+                lines += [
+                    "[[require]]",
+                    f'name = "{p["name"]}"',
+                    f'git = "{p["url"]}"',
+                    f'rev = "{p["rev"]}"',
+                ]
+                if p.get("subDir"):
+                    lines.append(f'subDir = "{p["subDir"]}"')
+                lines.append("")
+            (mdir / "lakefile.toml").write_text("\n".join(lines), encoding="utf-8")
+            clean_manifest = dict(lake_manifest or {}, packages=git_pkgs, packagesDir=".lake/packages", name="leanboost_deps")
+            (mdir / "lake-manifest.json").write_text(json.dumps(clean_manifest, indent=2) + "\n", encoding="utf-8")
+
+            env = {**os.environ, "ELAN_TOOLCHAIN": str(sysroot), "PATH": f"{sysroot / 'bin'}:{os.environ.get('PATH', '')}"}
+            has_mathlib = any(p.get("name") == "mathlib" for p in git_pkgs)
+            # Fetch packages according to locked manifest
+            subprocess.run([lake, " resolve-deps" if False else "build", "--no-build"], cwd=mdir, env=env, check=False)
+            if has_mathlib:
+                subprocess.run([lake, "exe", "cache", "get"], cwd=mdir, env=env, check=True)
+                if build_native:
+                    subprocess.run([lake, "build", "Mathlib:shared"], cwd=mdir, env=env, check=True)
+            else:
+                for p in top_pkgs:
+                    subprocess.run([lake, "build", str(p["name"])], cwd=mdir, env=env, check=True)
+
+            dep_dirs, preload = self._checkout_deps(mdir)
+            ready_marker.write_text(json.dumps({"manifest_id": mid, "native": bool(preload)}) + "\n", encoding="utf-8")
+            return {"ok": True, "manifest_id": mid, "status": "ready", "dep_dirs": dep_dirs, "native_preload": preload}
+
+
+def select_backend_engine(mode: str, fc_dir: Path | None = None) -> Engine:
+    fc_work = fc_dir or DEFAULT_FC_WORK
+    if mode == "local":
+        return LocalForkEngine()
+    if mode == "unix_socket":
+        return UnixSocketEngine()
+    if mode == "firecracker":
+        return FirecrackerEngine(work_dir=fc_work)
+    if mode == "auto":
+        kvm_ok = os.access("/dev/kvm", os.R_OK | os.W_OK)
+        fc = FirecrackerEngine(work_dir=fc_work)
+        try:
+            if kvm_ok and fc.firecracker_bin().is_file() and fc.kernel_image().is_file():
+                return fc
+        except RuntimeError:
+            pass
+        return LocalForkEngine()
+    raise ValueError(f"unknown remote backend engine mode: {mode!r}")
+
+
+class RemoteSessionHub:
+    """Server-side memory-governed worker pool, CAS store, and Kimina/leanboost request dispatcher."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        engine: Engine | None = None,
+        engine_mode: str = "auto",
+        default_project: Path | None = None,
+        max_open: int | None = None,
+        memory_percent: float = DEFAULT_REMOTE_MEM_PCT,
+        max_inflight: int | None = None,
+    ) -> None:
+        self.state_dir = state_dir.resolve()
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.engine = engine or select_backend_engine(engine_mode, fc_dir=self.state_dir / "firecracker")
+        self.cas = CASStore(self.state_dir)
+        self.manifests = ManifestStore(self.state_dir, default_project=default_project)
+        self.max_open = max_open or (6 if self.engine.name == "firecracker" else 2)
+        self.memory_budget_kib = int(machine_memory_kib() * memory_percent / 100.0)
+        self.max_inflight = max_inflight or min(max(1, os.cpu_count() or 4), 4)
+        self._inflight_sem = threading.Semaphore(self.max_inflight)
+        self._inflight_active = 0
+        self._inflight_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._workers: OrderedDict[str, Worker] = OrderedDict()
+        self._key_locks: dict[str, threading.Lock] = {}
+        self._texts_lock = threading.Lock()
+        self._texts: OrderedDict[str, str] = OrderedDict()
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(4, self.max_inflight * 2))
+
+    def remember_text(self, text: str) -> str:
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        with self._texts_lock:
+            self._texts[sha] = text
+            self._texts.move_to_end(sha)
+            while len(self._texts) > 128:
+                self._texts.popitem(last=False)
+        return sha
+
+    def lookup_text(self, sha: str) -> str | None:
+        with self._texts_lock:
+            txt = self._texts.get(sha)
+            if txt is not None:
+                self._texts.move_to_end(sha)
+            return txt
+
+    def _evict_over_budget(self, keep: Worker) -> tuple[list[Worker], bool]:
+        sizes = {k: w.parent_dirty_kib() for k, w in self._workers.items()}
+        total = sum(sizes.values())
+        evicted: list[Worker] = []
+        for k in [k for k, w in self._workers.items() if w is not keep]:
+            if total <= self.memory_budget_kib:
+                break
+            evicted.append(self._workers.pop(k))
+            total -= sizes[k]
+        return evicted, (self.memory_budget_kib > 0 and total > self.memory_budget_kib)
+
+    def _acquire_worker(
+        self,
+        *,
+        sysroot: Path,
+        manifest_id: str,
+        dep_dirs: list[Path],
+        native_preload: str | None,
+        env_id: str,
+        env_lib_dir: Path | None,
+        bundle_files: list[tuple[str, Path]],
+        header_src: str,
+        init_rel_path: str,
+        module_name: str,
+        package_name: str,
+        lean_options: dict[str, str],
+        force_restart: bool = False,
+    ) -> tuple[Worker, bool]:
+        kh = hashlib.sha256(
+            f"{self.engine.name}\0{sysroot}\0{manifest_id}\0{env_id}\0{header_src}\0"
+            f"{json.dumps(lean_options, sort_keys=True)}".encode("utf-8")
+        ).hexdigest()[:16]
+
+        with self._pool_lock:
+            key_lock = self._key_locks.setdefault(kh, threading.Lock())
+
+        with key_lock:
+            evicted: list[Worker] = []
+            reuse: Worker | None = None
+            with self._pool_lock:
+                existing = self._workers.get(kh)
+                if existing is not None:
+                    self._workers.move_to_end(kh)
+                    alone_too_big = False
+                    if not force_restart and existing.alive():
+                        evicted, alone_too_big = self._evict_over_budget(existing)
+                    if force_restart or not existing.alive() or alone_too_big:
+                        self._workers.pop(kh, None)
+                        evicted.append(existing)
+                    else:
+                        reuse = existing
+                if reuse is None:
+                    while len(self._workers) >= self.max_open:
+                        _, old_w = self._workers.popitem(last=False)
+                        evicted.append(old_w)
+            for w in evicted:
+                w.close()
+            if reuse is not None:
+                return reuse, False
+
+            lean_path_list: list[str] = []
+            if env_lib_dir is not None:
+                lean_path_list.append(str(env_lib_dir))
+            lean_path_list.extend(str(d) for d in dep_dirs)
+            spec = WorkerSpec(
+                sysroot=sysroot,
+                lean_path=tuple(lean_path_list),
+                header_src=header_src,
+                init_rel_path=init_rel_path,
+                module_name=module_name,
+                package_name=package_name,
+                lean_options=lean_options,
+                project_dir=self.manifests.default_project,
+                imports_sig=f"{manifest_id}:{env_id}",
+            )
+            if isinstance(self.engine, FirecrackerEngine):
+                new_w: Worker = self.engine.start(
+                    spec,
+                    bundle_files=[(rel, p) for rel, p in bundle_files],
+                    bundle_digest=env_id,
+                    dep_dirs=dep_dirs,
+                    native_preload=native_preload,
+                )
+            elif isinstance(self.engine, UnixSocketEngine):
+                new_w = self.engine.start(spec, bundle_files=[(rel, p) for rel, p in bundle_files])
+            else:
+                new_w = self.engine.start(spec)
+
+            with self._pool_lock:
+                while len(self._workers) >= self.max_open:
+                    _, old_w = self._workers.popitem(last=False)
+                    old_w.close()
+                self._workers[kh] = new_w
+            return new_w, True
+
+    def execute_session(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        op = str(req.get("op") or "")
+        toolchain = str(req.get("toolchain") or "")
+        lake_manifest = req.get("lake_manifest")
+        env_files = list(req.get("env_files") or [])
+        workspace_id = str(req.get("workspace_id") or "default")
+        rel_path = str(req.get("rel_path") or "<remote>")
+        module_name = str(req.get("module_name") or "")
+        package_name = str(req.get("package_name") or "")
+        lean_options = {str(k): str(v) for k, v in (req.get("lean_options") or {}).items()}
+        header_src = str(req.get("header_src") or "")
+        timeout = float(req.get("timeout", 60.0))
+
+        # Resolve inline or cached file text (except bare-imports lookup)
+        file_text: str | None = req.get("file_text")
+        file_sha = str(req.get("file_sha256") or "")
+        if file_text is not None:
+            actual_sha = self.remember_text(file_text)
+            if file_sha and actual_sha != file_sha:
+                return 400, {"ok": False, "error": f"file_sha256 mismatch ({actual_sha} != {file_sha})"}
+            file_sha = actual_sha
+        elif file_sha:
+            file_text = self.lookup_text(file_sha)
+            if file_text is None:
+                return 409, {"ok": False, "need_text": True, "file_sha256": file_sha}
+
+        if op != "lookup" and file_text is None:
+            return 400, {"ok": False, "error": "file_text or cached file_sha256 is required"}
+        if file_text is not None and not header_src:
+            header_src, _, _ = extract_snippet_header(file_text)
+
+        materialize = not isinstance(self.engine, (FirecrackerEngine, UnixSocketEngine))
+        try:
+            env_id, missing_digests, env_lib_dir, bundle_files = self.cas.resolve_env_files(
+                env_files, materialize_dir=materialize
+            )
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        if missing_digests:
+            return 409, {"ok": False, "missing_digests": missing_digests}
+
+        try:
+            sysroot = self.manifests.resolve_sysroot(toolchain)
+            minfo = self.manifests.resolve_manifest(toolchain, lake_manifest, bootstrap=False)
+        except Exception as exc:
+            return 500, {"ok": False, "error": str(exc)}
+
+        with self._inflight_sem:
+            with self._inflight_lock:
+                self._inflight_active += 1
+            try:
+                w, cold = self._acquire_worker(
+                    sysroot=sysroot,
+                    manifest_id=str(minfo["manifest_id"]),
+                    dep_dirs=list(minfo["dep_dirs"]),
+                    native_preload=minfo["native_preload"],
+                    env_id=env_id,
+                    env_lib_dir=env_lib_dir,
+                    bundle_files=bundle_files,
+                    header_src=header_src,
+                    init_rel_path=rel_path,
+                    module_name=module_name,
+                    package_name=package_name,
+                    lean_options=lean_options,
+                    force_restart=bool(req.get("force_restart", False)),
+                )
+                payload: dict[str, Any] = {
+                    "op": op,
+                    "rel_path": rel_path,
+                    "cache_key": f"{workspace_id}:{rel_path}",
+                    "module_name": module_name,
+                }
+                if file_text is not None:
+                    payload["text"] = file_text
+                    if isinstance(self.engine, LocalForkEngine):
+                        # LocalForkWorker expects `file_path` on disk unless `text` is handled; Session.lean reads `text` directly!
+                        payload["file_path"] = ""
+                for extra_k in ("line", "col", "tactic", "src", "fresh", "infotree", "allow_empty_header"):
+                    if req.get(extra_k) is not None:
+                        payload[extra_k] = req[extra_k]
+
+                res = w.execute(payload, timeout=timeout)
+                if res.get("header_changed") and file_text is not None:
+                    hdr2, _, _ = extract_snippet_header(file_text)
+                    w, cold = self._acquire_worker(
+                        sysroot=sysroot,
+                        manifest_id=str(minfo["manifest_id"]),
+                        dep_dirs=list(minfo["dep_dirs"]),
+                        native_preload=minfo["native_preload"],
+                        env_id=env_id,
+                        env_lib_dir=env_lib_dir,
+                        bundle_files=bundle_files,
+                        header_src=hdr2,
+                        init_rel_path=rel_path,
+                        module_name=module_name,
+                        package_name=package_name,
+                        lean_options=lean_options,
+                        force_restart=True,
+                    )
+                    res = w.execute(payload, timeout=timeout)
+
+                out = dict(
+                    res,
+                    cold_parent=cold,
+                    parent_startup_s=w.startup_s if cold else 0.0,
+                    native_preloaded=w.native,
+                    dirty_kib=w.parent_dirty_kib(),
+                    alive=w.alive(),
+                    remote_engine=self.engine.name,
+                )
+                if header_errors := w.ready_info.get("header_errors"):
+                    out.setdefault("header_errors", header_errors)
+                return 200, out
+            except Exception as exc:
+                return 500, {"ok": False, "error": str(exc)}
+            finally:
+                with self._inflight_lock:
+                    self._inflight_active -= 1
+
+    def _check_one_kimina(
+        self,
+        item_id: str,
+        code: str,
+        *,
+        timeout: float,
+        infotree: str,
+        id_field: str,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        hdr_src, _, imports = extract_snippet_header(code)
+        allow_empty = len(imports) == 0
+        if allow_empty and not hdr_src:
+            minfo = self.manifests.resolve_manifest("", None, bootstrap=False)
+            has_mathlib = any((d / "Mathlib.olean").is_file() for d in minfo["dep_dirs"])
+            hdr_src = "import Mathlib\n" if has_mathlib else ""
+
+        status_code, res = self.execute_session(
+            {
+                "op": "kimina_check",
+                "workspace_id": "kimina",
+                "rel_path": f"<snippet:{item_id}>",
+                "header_src": hdr_src,
+                "file_text": code,
+                "infotree": infotree,
+                "allow_empty_header": allow_empty,
+                "timeout": timeout,
+            }
+        )
+        elapsed = round(time.monotonic() - t0, 4)
+        if status_code == 200 and "response" in res:
+            return {id_field: item_id, "time": elapsed, "error": None, "response": res["response"]}
+        err_msg = str(res.get("error") or f"verification failed (status {status_code})")
+        return {id_field: item_id, "time": elapsed, "error": err_msg, "response": None}
+
+    def execute_kimina_batch(self, body: dict[str, Any], *, legacy_verify: bool = False) -> dict[str, Any]:
+        timeout = float(body.get("timeout") or 60.0)
+        infotree = str(body.get("infotree_type" if legacy_verify else "infotree") or "")
+        items = list(body.get("codes" if legacy_verify else "snippets") or [])
+        id_field = "custom_id" if legacy_verify else "id"
+        code_field = "proof" if legacy_verify else "code"
+
+        futures = [
+            self._executor.submit(
+                self._check_one_kimina,
+                str(it.get(id_field, idx)),
+                str(it.get(code_field, "")),
+                timeout=timeout,
+                infotree=infotree,
+                id_field=id_field,
+            )
+            for idx, it in enumerate(items)
+        ]
+        return {"results": [f.result() for f in futures]}
+
+    def health(self) -> dict[str, Any]:
+        with self._pool_lock:
+            workers = [
+                {
+                    "key": k,
+                    "engine": self.engine.name,
+                    "pid": w.ready_info.get("pid"),
+                    "alive": w.alive(),
+                    "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
+                    "native": w.native,
+                    "startup_s": w.startup_s,
+                }
+                for k, w in self._workers.items()
+            ]
+        return {
+            "ok": True,
+            "status": "ok",
+            "build": BUILD_ID,
+            "pid": os.getpid(),
+            "engine": self.engine.name,
+            "max_open": self.max_open,
+            "max_inflight": self.max_inflight,
+            "inflight": self._inflight_active,
+            "memory_budget_mib": self.memory_budget_kib // 1024,
+            "cas_objects": self.cas.object_count(),
+            "workers": workers,
+        }
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False)
+        with self._pool_lock:
+            ws = list(self._workers.values())
+            self._workers.clear()
+        for w in ws:
+            w.close()
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def _expected_token() -> str | None:
+    tok = os.environ.get("LEANBOOST_REMOTE_TOKEN") or os.environ.get("LEAN_SERVER_API_KEY")
+    return tok.strip() if tok and tok.strip() else None
+
+
+def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: threading.Event) -> type:
+    expected_tok = _expected_token()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def address_string(self) -> str:
+            return "unix"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _check_auth(self) -> bool:
+            if expected_tok is None:
+                return True
+            hdr = self.headers.get("Authorization") or ""
+            if hdr.startswith("Bearer ") and hmac.compare_digest(hdr[7:].strip(), expected_tok):
+                return True
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+
+        def _read_body(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or "0")
+            return self.rfile.read(length) if length > 0 else b""
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            last_activity[0] = time.monotonic()
+            if not self._check_auth():
+                return
+            if self.path in ("/health", "/api/health", "/api/v1/health"):
+                self._send_json(200, hub.health())
+                return
+            self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+
+        def do_POST(self) -> None:
+            last_activity[0] = time.monotonic()
+            if not self._check_auth():
+                return
+            try:
+                raw = self._read_body()
+                if self.path == "/api/v1/cas/upload":
+                    stored = hub.cas.ingest_framed(raw)
+                    self._send_json(200, {"ok": True, "stored": stored})
+                    return
+
+                body = json.loads(raw.decode("utf-8")) if raw else {}
+                if self.path == "/api/v1/quit":
+                    self._send_json(200, {"ok": True, "stopped": True})
+                    stop_event.set()
+                    return
+                if self.path == "/api/v1/cas/missing":
+                    missing = hub.cas.missing([str(d) for d in body.get("digests") or []])
+                    self._send_json(200, {"ok": True, "missing": missing})
+                    return
+                if self.path == "/api/v1/manifests/ensure":
+                    info = hub.manifests.resolve_manifest(
+                        str(body.get("toolchain") or ""),
+                        body.get("lake_manifest"),
+                        bootstrap=bool(body.get("bootstrap", False)),
+                        build_native=bool(body.get("native", True)),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "manifest_id": info["manifest_id"],
+                            "status": info["status"],
+                            "native": bool(info["native_preload"]),
+                        },
+                    )
+                    return
+                if self.path == "/api/v1/session/execute":
+                    code, res = hub.execute_session(body)
+                    last_activity[0] = time.monotonic()
+                    self._send_json(code, res)
+                    return
+                if self.path == "/api/check":
+                    res = hub.execute_kimina_batch(body, legacy_verify=False)
+                    last_activity[0] = time.monotonic()
+                    self._send_json(200, res)
+                    return
+                if self.path == "/verify":
+                    res = hub.execute_kimina_batch(body, legacy_verify=True)
+                    last_activity[0] = time.monotonic()
+                    self._send_json(200, res)
+                    return
+                self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+
+    return Handler
+
+
+def _remote_http(sock_path: Path, method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+    conn = UnixHTTPConnection(sock_path, timeout=timeout)
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if raw is not None:
+        headers["Content-Type"] = "application/json"
+    if tok := _expected_token():
+        headers["Authorization"] = f"Bearer {tok}"
+    try:
+        conn.request(method, path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        return json.loads(resp.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _remote_daemon_build(sock_path: Path) -> str | None:
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        res = _remote_http(sock_path, "GET", "/health", timeout=3.0)
+        if res.get("ok"):
+            return str(res.get("build", ""))
+    return None
+
+
+def serve_remote_daemon(
+    state_dir: Path,
+    *,
+    sock_path: Path | None = None,
+    engine_mode: str = "auto",
+    default_project: Path | None = None,
+    max_open: int | None = None,
+    memory_percent: float = DEFAULT_REMOTE_MEM_PCT,
+    max_inflight: int | None = None,
+    idle_seconds: float = DEFAULT_REMOTE_IDLE,
+) -> int:
+    with contextlib.suppress(ValueError, OSError):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft < 65536 and hard >= 4096:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (min(65536, hard), hard))
+    state_dir = state_dir.resolve()
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(state_dir, 0o700)
+    sock = (sock_path or state_dir / "server.sock").resolve()
+    sock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = sock.parent / f".server.sock.{os.getpid()}"
+    staging.unlink(missing_ok=True)
+
+    hub = RemoteSessionHub(
+        state_dir,
+        engine_mode=engine_mode,
+        default_project=default_project,
+        max_open=max_open,
+        memory_percent=memory_percent,
+        max_inflight=max_inflight,
+    )
+    stop_event = threading.Event()
+    last_activity = [time.monotonic()]
+    srv = ThreadingUnixHTTPServer(str(staging), make_handler(hub, last_activity, stop_event))
+    os.chmod(staging, 0o600)
+    os.replace(staging, sock)
+    inode = sock.stat().st_ino
+    pid_file = state_dir / "remote.pid"
+    pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    def on_sig(*_: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, on_sig)
+    signal.signal(signal.SIGINT, on_sig)
+    srv.timeout = 1.0
+    print(json.dumps({"state": "running", "pid": os.getpid(), "sock": str(sock), "engine": hub.engine.name}), flush=True)
+
+    try:
+        while not stop_event.is_set():
+            if idle_seconds > 0 and (time.monotonic() - last_activity[0]) >= idle_seconds:
+                break
+            srv.handle_request()
+    finally:
+        with contextlib.suppress(OSError):
+            srv.server_close()
+        with contextlib.suppress(OSError):
+            if sock.exists() and sock.stat().st_ino == inode:
+                sock.unlink()
+        with contextlib.suppress(OSError, ValueError):
+            if int(pid_file.read_text(encoding="utf-8")) == os.getpid():
+                pid_file.unlink()
+        hub.close()
+        print(json.dumps({"state": "stopped", "pid": os.getpid()}), flush=True)
+    return 0
+
+
+def stop_remote_daemon(state_dir: Path, *, sock_path: Path | None = None, timeout: float = 15.0) -> bool:
+    state_dir = state_dir.resolve()
+    sock = (sock_path or state_dir / "server.sock").resolve()
+    pid_file = state_dir / "remote.pid"
+    pid: int | None = None
+    with contextlib.suppress(OSError, ValueError):
+        cand = int(pid_file.read_text(encoding="utf-8").strip())
+        cmdline = Path(f"/proc/{cand}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+        if "leanboost.remote_server" in cmdline and "serve" in cmdline:
+            pid = cand
+        else:
+            pid_file.unlink(missing_ok=True)
+
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+        _remote_http(sock, "POST", "/api/v1/quit", {}, timeout=4.0)
+
+    if pid is not None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not Path(f"/proc/{pid}").exists():
+                break
+            st = ""
+            with contextlib.suppress(OSError):
+                st = Path(f"/proc/{pid}/stat").read_text()
+            if not st or ") Z " in st:
+                break
+            time.sleep(0.03)
+        else:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, sig)
+                time.sleep(0.15)
+    return True
+
+
+def ensure_remote_daemon(
+    state_dir: Path,
+    *,
+    sock_path: Path | None = None,
+    engine_mode: str = "auto",
+    default_project: Path | None = None,
+    idle_seconds: float = DEFAULT_REMOTE_IDLE,
+) -> Path:
+    """Start or reuse a `remote_server` daemon matching `BUILD_ID`, returning its absolute socket path."""
+    state_dir = state_dir.resolve()
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    sock = (sock_path or state_dir / "server.sock").resolve()
+    if _remote_daemon_build(sock) == BUILD_ID:
+        return sock
+
+    lock_path = state_dir / "remote.lock"
+    with lock_path.open("a+") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        cur = _remote_daemon_build(sock)
+        if cur == BUILD_ID:
+            return sock
+        if cur is not None:
+            stop_remote_daemon(state_dir, sock_path=sock)
+        sock.unlink(missing_ok=True)
+        log_path = state_dir / "remote.log"
+        cmd = [
+            sys.executable,
+            "-m",
+            "leanboost.remote_server",
+            "serve",
+            "--state-dir",
+            str(state_dir),
+            "--sock",
+            str(sock),
+            "--engine",
+            engine_mode,
+            "--idle",
+            str(idle_seconds),
+        ]
+        if default_project is not None:
+            cmd += ["--project", str(default_project)]
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        with log_path.open("ab") as log_fp:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                raise RuntimeError(f"leanboost remote server exited ({proc.returncode}):\n{tail}")
+            if _remote_daemon_build(sock) == BUILD_ID:
+                proc.returncode = 0
+                return sock
+            time.sleep(0.03)
+        proc.kill()
+        raise RuntimeError(f"leanboost remote server failed to start within 60s; see {log_path}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="python -m leanboost.remote_server")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    for name in ("serve", "ensure"):
+        p = sub.add_parser(name)
+        p.add_argument("--state-dir", default=str(DEFAULT_REMOTE_DIR))
+        p.add_argument("--sock", default=None)
+        p.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
+        p.add_argument("--project", default=None)
+        p.add_argument("--max-open", type=int, default=None)
+        p.add_argument("--memory-percent", type=float, default=DEFAULT_REMOTE_MEM_PCT)
+        p.add_argument("--max-inflight", type=int, default=None)
+        p.add_argument("--idle", type=float, default=DEFAULT_REMOTE_IDLE)
+        p.add_argument("--json", action="store_true")
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("--state-dir", default=str(DEFAULT_REMOTE_DIR))
+    p_stop.add_argument("--sock", default=None)
+
+    p_stat = sub.add_parser("status")
+    p_stat.add_argument("--state-dir", default=str(DEFAULT_REMOTE_DIR))
+    p_stat.add_argument("--sock", default=None)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    sdir = Path(args.state_dir).expanduser().resolve()
+    sock = Path(args.sock).expanduser().resolve() if args.sock else None
+
+    if args.cmd == "serve":
+        return serve_remote_daemon(
+            sdir,
+            sock_path=sock,
+            engine_mode=args.engine,
+            default_project=Path(args.project).expanduser().resolve() if args.project else None,
+            max_open=args.max_open,
+            memory_percent=args.memory_percent,
+            max_inflight=args.max_inflight,
+            idle_seconds=args.idle,
+        )
+    if args.cmd == "ensure":
+        ensured = ensure_remote_daemon(
+            sdir,
+            sock_path=sock,
+            engine_mode=args.engine,
+            default_project=Path(args.project).expanduser().resolve() if args.project else None,
+            idle_seconds=args.idle,
+        )
+        health = _remote_http(ensured, "GET", "/health", timeout=5.0)
+        print(json.dumps({"ok": True, "sock": str(ensured), "build": BUILD_ID, "engine": health.get("engine")}))
+        return 0
+    if args.cmd == "stop":
+        stop_remote_daemon(sdir, sock_path=sock)
+        print(json.dumps({"ok": True, "stopped": True}))
+        return 0
+    if args.cmd == "status":
+        target = sock or (sdir / "server.sock")
+        if not target.exists():
+            print(json.dumps({"ok": False, "running": False}))
+            return 1
+        print(json.dumps(_remote_http(target, "GET", "/health", timeout=5.0), indent=2))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,346 @@
+"""Tests for deferred-header socket workers, CAS `.olean` sync, Kimina routes, and `RemoteEngine`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from leanboost.engine import WorkerSpec
+from leanboost.firecracker_engine import UnixHTTPConnection, UnixSocketEngine, merge_diff_sparse
+from leanboost.remote_engine import RemoteEngine, _pack_cas_upload, collect_project_cone
+from leanboost.remote_server import CASStore, RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
+from leanboost.session import FileSessionPool, machine_memory_kib
+from leanboost.toolchain import compile_module, find_lean_sysroot, resolve_project_env
+
+
+def _has_lean() -> bool:
+    try:
+        find_lean_sysroot()
+        return True
+    except RuntimeError:
+        return False
+
+
+class TestCASAndSparseMerge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-cas-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_cas_upload_validates_digests_and_hardlinks_materialized_env(self) -> None:
+        cas = CASStore(self.tmp / "state")
+        f1 = self.tmp / "A.olean"
+        f2 = self.tmp / "Sub_B.olean"
+        f1.write_bytes(b"olean-alpha-" * 100)
+        f2.write_bytes(b"olean-beta-" * 100)
+        h1 = hashlib.sha256(f1.read_bytes()).hexdigest()
+        h2 = hashlib.sha256(f2.read_bytes()).hexdigest()
+
+        self.assertEqual(cas.missing([h1, h2]), [h1, h2])
+        framed = _pack_cas_upload([(h1, f1), (h2, f2)])
+        self.assertEqual(cas.ingest_framed(framed), 2)
+        self.assertEqual(cas.missing([h1, h2]), [])
+
+        env_files = [{"path": "Pkg/A.olean", "sha256": h1}, {"path": "Pkg/Sub/B.olean", "sha256": h2}]
+        env_id, missing, lib_dir, bundle = cas.resolve_env_files(env_files, materialize_dir=True)
+        self.assertTrue(env_id)
+        self.assertEqual(missing, [])
+        assert lib_dir is not None
+        self.assertEqual((lib_dir / "Pkg/A.olean").read_bytes(), f1.read_bytes())
+        self.assertEqual((lib_dir / "Pkg/Sub/B.olean").read_bytes(), f2.read_bytes())
+        self.assertEqual(len(bundle), 2)
+
+        with self.assertRaises(ValueError):
+            cas.put_bytes("0" * 64, b"wrong")
+        with self.assertRaises(ValueError):
+            cas.resolve_env_files([{"path": "../escape.olean", "sha256": h1}], materialize_dir=True)
+
+    def test_merge_diff_sparse_copies_only_data_extents(self) -> None:
+        base = self.tmp / "base.mem"
+        diff = self.tmp / "diff.mem"
+        page = 4096
+        base.write_bytes(b"A" * page + b"B" * page + b"C" * page)
+        with diff.open("wb") as fp:
+            fp.truncate(3 * page)
+            fp.seek(page)
+            fp.write(b"X" * page)
+        stats = merge_diff_sparse(base, diff)
+        self.assertGreaterEqual(stats["extents"], 1)
+        data = base.read_bytes()
+        self.assertEqual(data[:page], b"A" * page)
+        self.assertEqual(data[page : 2 * page], b"X" * page)
+        self.assertEqual(data[2 * page :], b"C" * page)
+
+
+class TestAncestorCgroupMemoryLimit(unittest.TestCase):
+    def test_reads_memory_max_from_ancestor_user_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cg_root = Path(td)
+            leaf = cg_root / "user.slice" / "user-1001.slice" / "session-5.scope"
+            leaf.mkdir(parents=True)
+            # Host root has "max", leaf has "max", middle `user-1001.slice` enforces 2 GiB
+            (cg_root / "memory.max").write_text("max\n")
+            (leaf / "memory.max").write_text("max\n")
+            (cg_root / "user.slice" / "user-1001.slice" / "memory.max").write_text(str(2 * (1 << 30)) + "\n")
+
+            with patch("leanboost.session._cgroup_dirs", return_value=[leaf, leaf.parent, leaf.parent.parent, cg_root]):
+                self.assertEqual(machine_memory_kib(), 2 * 1024 * 1024)
+
+
+class TestProjectConeCollection(unittest.TestCase):
+    def test_walks_transitive_local_imports_and_skips_pinned_git_dependencies(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "proj"
+            (proj / "Pkg").mkdir(parents=True)
+            (proj / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n")
+            (proj / "lake-manifest.json").write_text(
+                json.dumps({
+                    "version": "1.2.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [{"type": "git", "name": "mathlib", "rev": "abc123", "url": "https://example.invalid/m"}],
+                })
+            )
+            # Pinned git dependency `.olean` should NOT be included in uploaded project cone
+            mlib = proj / ".lake/packages/mathlib/.lake/build/lib/lean"
+            mlib.mkdir(parents=True)
+            (mlib / "Mathlib.olean").write_bytes(b"mathlib-olean")
+
+            # Local package build outputs: Top -> Mid -> Leaf, plus Unrelated (not imported!)
+            plib = proj / ".lake/build/lib/lean/Pkg"
+            plib.mkdir(parents=True)
+            (proj / "Pkg/Leaf.lean").write_text("import Mathlib\ndef leaf := 1\n")
+            (proj / "Pkg/Mid.lean").write_text("import Pkg.Leaf\ndef mid := leaf\n")
+            (proj / "Pkg/Unrelated.lean").write_text("def unrelated := 99\n")
+            for name in ("Leaf", "Mid", "Unrelated"):
+                (plib / f"{name}.olean").write_bytes(f"olean-{name}".encode())
+                (plib / f"{name}.olean.private").write_bytes(f"priv-{name}".encode())
+
+            sysroot = Path(td) / "sysroot"
+            (sysroot / "bin").mkdir(parents=True)
+            spec = WorkerSpec(
+                sysroot=sysroot,
+                lean_path=(str(proj / ".lake/build/lib/lean"), str(mlib)),
+                header_src="import Mathlib\nimport Pkg.Mid\n",
+                init_rel_path="Pkg/Top.lean",
+                module_name="Pkg.Top",
+                package_name="Pkg",
+                project_dir=proj,
+            )
+            tc, manifest, cone = collect_project_cone(spec)
+            self.assertEqual(tc, "leanprover/lean4:v4.37.0-rc1")
+            self.assertIsNotNone(manifest)
+            rels = [rel for rel, _, _ in cone]
+            self.assertEqual(
+                rels,
+                ["Pkg/Leaf.olean", "Pkg/Leaf.olean.private", "Pkg/Mid.olean", "Pkg/Mid.olean.private"],
+            )
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestDeferredSocketAndRemoteWithLean(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sysroot = find_lean_sysroot()
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-remote-lean-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _build_helper_module(self, mod_name: str, src: str) -> Path:
+        build_dir = self.tmp / "built"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        src_path = self.tmp / f"{mod_name}.lean"
+        src_path.write_text(src, encoding="utf-8")
+        _, env = resolve_project_env(project_dir=None, sysroot=self.sysroot)
+        env["LEAN_PATH"] = f"{build_dir}:{self.sysroot / 'lib/lean'}"
+        compile_module(self.sysroot, src_path, build_dir, env)
+        return build_dir / f"{mod_name}.olean"
+
+    def test_unix_socket_deferred_header_bundle_upload_and_child_timeout_survival(self) -> None:
+        helper_olean = self._build_helper_module("RemoteHelper", "def magicFortyTwo : Nat := 42\n")
+        engine = UnixSocketEngine()
+        spec = WorkerSpec(
+            sysroot=self.sysroot,
+            lean_path=(),  # Not on host LEAN_PATH: worker can only find it via `upload_bundle`!
+            header_src="import RemoteHelper\n",
+            init_rel_path="Use.lean",
+            module_name="Use",
+            package_name="",
+        )
+        worker = engine.start(spec, bundle_files=[("RemoteHelper.olean", helper_olean)])
+        self.addCleanup(worker.close)
+        self.assertTrue(worker.ready_info.get("ready"))
+        self.assertEqual(worker.ready_info.get("header_errors"), [])
+
+        # 1. Check inline text using the uploaded `.olean`
+        src1 = (
+            "import RemoteHelper\n\n"
+            "theorem t1 : magicFortyTwo = 42 := rfl\n\n"
+            "theorem t2 (n : Nat) : n + 0 = n := by\n"
+            "  sorry\n"
+        )
+        r1 = worker.execute({"op": "check", "rel_path": "Use.lean", "cache_key": "ws1:Use.lean", "text": src1})
+        self.assertTrue(r1["ok"], r1)
+
+        # 2. Goals & try on line 6
+        g = worker.execute({"op": "goals", "rel_path": "Use.lean", "cache_key": "ws1:Use.lean", "text": src1, "line": 6})
+        self.assertTrue(g["ok"], g)
+        self.assertIn("n + 0 = n", g["goals_before"][0])
+
+        tr = worker.execute({
+            "op": "try",
+            "rel_path": "Use.lean",
+            "cache_key": "ws1:Use.lean",
+            "text": src1,
+            "line": 6,
+            "tactic": "exact Nat.add_zero n",
+        })
+        self.assertEqual(tr["status"], "proved", tr)
+
+        # 3. Runaway tactic times out inside `leanboost_waitpid_timeout` without killing the warm socket worker
+        bad = worker.execute(
+            {
+                "op": "try",
+                "rel_path": "Use.lean",
+                "cache_key": "ws1:Use.lean",
+                "text": src1,
+                "line": 6,
+                "tactic": "sleep 5000",
+            },
+            timeout=0.5,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["status"], "timeout", bad)
+        self.assertTrue(worker.alive())
+
+        # 4. Warm checkpoints survive after the child timeout
+        src2 = src1.replace("  sorry\n", "  exact Nat.add_zero n\n")
+        r2 = worker.execute({"op": "check", "rel_path": "Use.lean", "cache_key": "ws1:Use.lean", "text": src2})
+        self.assertTrue(r2["ok"], r2)
+        self.assertGreaterEqual(r2.get("cached_cmds", 0), 1)
+
+    def test_remote_server_cas_sync_worktree_sharing_and_kimina_endpoints(self) -> None:
+        # Start a real `RemoteSessionHub` over a local Unix socket (`unix://...`) backed by `UnixSocketEngine`
+        state_dir = self.tmp / "server_state"
+        sock_path = self.tmp / "remote.sock"
+        hub = RemoteSessionHub(state_dir, engine=UnixSocketEngine(), max_open=2)
+        self.addCleanup(hub.close)
+        stop_ev = threading.Event()
+        srv = ThreadingUnixHTTPServer(str(sock_path), make_handler(hub, [0.0], stop_ev))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        # Create two simulated local Lake checkouts (`wt1` and `wt2`) with a built project module `SharedBase.olean`
+        helper_olean = self._build_helper_module("SharedBase", "def baseConst : Nat := 7\n")
+        tc_txt = f"leanprover/lean4:v{(self.sysroot / 'bin/lean') and ''}"
+        # Read actual toolchain version string so server resolves `self.sysroot`
+        ver_out = subprocess.run([str(self.sysroot / "bin/lean"), "--version"], capture_output=True, text=True, check=True).stdout
+        # Point default_project / LEAN_SYSROOT so server uses `self.sysroot`
+        with patch.dict(os.environ, {"LEAN_SYSROOT": str(self.sysroot)}):
+            pools: list[FileSessionPool] = []
+            files: list[Path] = []
+            for idx in (1, 2):
+                wt = self.tmp / f"wt{idx}"
+                lib_d = wt / ".lake/build/lib/lean"
+                lib_d.mkdir(parents=True)
+                (wt / "lean-toolchain").write_text(self.sysroot.name.replace("---", ":").replace("--", "/") + "\n")
+                (wt / "SharedBase.lean").write_text("def baseConst : Nat := 7\n")
+                shutil.copyfile(helper_olean, lib_d / "SharedBase.olean")
+                f = wt / "Work.lean"
+                f.write_text(
+                    f"import SharedBase\n\n"
+                    f"theorem wt_thm_{idx} : baseConst = 7 := rfl\n\n"
+                    f"theorem goal_thm_{idx} (k : Nat) : 0 + k = k := by\n"
+                    f"  sorry\n",
+                    encoding="utf-8",
+                )
+                eng = RemoteEngine(target=f"unix://{sock_path}")
+                self.addCleanup(eng.close)
+                pool = FileSessionPool(root=wt, engine=eng)
+                self.addCleanup(pool.close)
+                pools.append(pool)
+                files.append(f)
+
+            # Both worktrees check, query goals, try tactics, profile, interface, and lookup against ONE shared remote worker!
+            c1 = pools[0].check(files[0])
+            c2 = pools[1].check(files[1])
+            self.assertTrue(c1["ok"], c1)
+            self.assertTrue(c2["ok"], c2)
+            self.assertEqual(len(hub.health()["workers"]), 1, "both worktrees should share one warm remote worker")
+            self.assertEqual(hub.health()["cas_objects"], 1, "SharedBase.olean uploaded once to CAS")
+
+            # Follow-up `goals`, `try`, `profile`, `interface`, and `statement_key` reuse cached `file_sha256` on server
+            g1 = pools[0].goals(files[0], 6)
+            self.assertTrue(g1["ok"], g1)
+            tr1 = pools[0].try_tactic(files[0], 6, "simp")
+            self.assertEqual(tr1["status"], "proved", tr1)
+
+            prof1 = pools[0].profile(files[0])
+            self.assertTrue(prof1["ok"], prof1)
+            self.assertEqual(len(prof1["commands"]), 2)
+
+            iface1 = pools[0].interface(files[0])
+            self.assertTrue(iface1["ok"], iface1)
+            decl_names = [d["name"] for d in iface1["declarations"]]
+            self.assertIn("wt_thm_1", decl_names)
+
+            skey = pools[0].statement_key("(k : Nat) : 0 + k = k", imports=("SharedBase",), file_path=files[0])
+            self.assertTrue(skey["ok"], skey)
+            self.assertEqual(len(skey["norm_key"]), 32)
+
+            # Test Kimina `/api/check` & `/verify` endpoints over the exact same Unix socket!
+            def http_post(path: str, body: dict[str, Any]) -> dict[str, Any]:
+                conn = UnixHTTPConnection(sock_path, timeout=60.0)
+                try:
+                    conn.request(
+                        "POST",
+                        path,
+                        body=json.dumps(body).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    return json.loads(resp.read().decode("utf-8"))
+                finally:
+                    conn.close()
+
+            k_res = http_post(
+                "/api/check",
+                {
+                    "snippets": [
+                        {"id": "ok1", "code": "theorem k1 (a : Nat) : a = a := by\n  rfl\n"},
+                        {"id": "sor1", "code": "theorem k2 (n : Nat) : n = n := by\n  sorry\n"},
+                        {"id": "err1", "code": "theorem k3 : 1 = 2 := rfl\n"},
+                    ],
+                    "timeout": 30,
+                    "infotree": "substantive",
+                },
+            )
+            by_id = {r["id"]: r for r in k_res["results"]}
+            self.assertIsNone(by_id["ok1"]["error"])
+            self.assertEqual(by_id["ok1"]["response"]["sorries"], [])
+            self.assertTrue(len(by_id["ok1"]["response"]["tactics"]) >= 1)
+
+            self.assertEqual(len(by_id["sor1"]["response"]["sorries"]), 1)
+            self.assertIn("n = n", by_id["sor1"]["response"]["sorries"][0]["goal"])
+
+            err_msgs = [m for m in by_id["err1"]["response"]["messages"] if m["severity"] == "error"]
+            self.assertTrue(len(err_msgs) >= 1)
+
+            v_res = http_post("/verify", {"codes": [{"custom_id": "v1", "proof": "#check Nat\n"}]})
+            self.assertEqual(v_res["results"][0]["custom_id"], "v1")
+            self.assertIsNone(v_res["results"][0]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -95,6 +95,8 @@ leanboost-session profile MyProject/Foo.lean        # per-command time, heartbea
 leanboost-session fidelity MyProject/Foo.lean --save base.json
 leanboost-session fidelity MyProject/Foo.lean --baseline base.json
 leanboost-session native                            # once: Mathlib's tactics as native code
+leanboost-session remote setup my-server            # provision a remote SSH executor (zero open ports)
+leanboost-session remote status my-server
 leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
@@ -312,10 +314,15 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
     heap. Forked children then share that memory with the parent instead of copying it.
 - **Engines.** Where a worker runs is behind a small interface (`leanboost/engine.py`): start a
   worker for a header, send it requests, and report whether it is alive and how much memory it has
-  written. Today's engine, `local`, runs workers as child processes and forks one per request.
-  Other engines can implement the same interface without changes to the session code, for example
-  a pool of VM clones restored from a snapshot of a warm worker, for isolation or for checking
-  proofs in bulk on a server.
+  written:
+  - `local` (default): child processes on this machine, one `fork()` per request.
+  - `firecracker`: networkless KVM microVM clones restored in ~2.6 ms (`MAP_PRIVATE`) from
+    XFS-reflinked (or sparse ext4) memory snapshots, communicating over `AF_VSOCK`.
+  - `remote`: forwards worker execution over SSH Unix-socket forwarding (`LEANBOOST_REMOTE=my-server`,
+    zero TCP ports opened on the server), syncing only the file's transitive project `.olean` cone by
+    SHA-256 and sharing warm workers across local worktrees. The remote Unix socket also speaks
+    Kimina's `POST /api/check` and `POST /verify` endpoints (`leanboost-session remote tunnel my-server`
+    forwards `127.0.0.1:8000` locally).
 - **Native tactics.** If the project has built Mathlib's shared library
   (`leanboost-session native`), workers load it, so tactics run compiled code.
   - For a file that is a `module`, Lean runs only part of each import's native initialization,
@@ -347,7 +354,9 @@ if not autofix.no_new_diagnostics(before["diagnostics"], fixed, after["diagnosti
 | `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
 | `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
 | `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
-| `LEANBOOST_ENGINE` | where workers run (default and only engine for now: `local`) |
+| `LEANBOOST_ENGINE` | where workers run: `local` (default), `firecracker`, or `remote` |
+| `LEANBOOST_REMOTE` | SSH host (or `unix:///path/to/server.sock`) when `LEANBOOST_ENGINE=remote` |
+| `LEANBOOST_REMOTE_SSH` | custom SSH command/flags for `remote` (for example `ssh -i /path/to/key`) |
 | `LEAN_SYSROOT` | use this Lean toolchain |
 
 ## Status

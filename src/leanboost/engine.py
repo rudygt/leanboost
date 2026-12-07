@@ -76,4 +76,16 @@ def default_engine() -> Engine:
         from .local_engine import LocalForkEngine
 
         return LocalForkEngine()
-    raise RuntimeError(f"unknown LEANBOOST_ENGINE {name!r}; available: local")
+    if name == "firecracker":
+        from .firecracker_engine import FirecrackerEngine
+
+        return FirecrackerEngine()
+    if name == "unix_socket":
+        from .firecracker_engine import UnixSocketEngine
+
+        return UnixSocketEngine()
+    if name == "remote":
+        from .remote_engine import RemoteEngine
+
+        return RemoteEngine()
+    raise RuntimeError(f"unknown LEANBOOST_ENGINE {name!r}; available: local, firecracker, remote")

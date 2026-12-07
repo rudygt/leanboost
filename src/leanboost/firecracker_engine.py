@@ -1,0 +1,1077 @@
+"""Firecracker microVM snapshot-clone engine (`LEANBOOST_ENGINE=firecracker`) and framed socket client.
+
+Each warm import header is captured once as an XFS-reflinked Firecracker memory snapshot:
+
+1. A `preimport` snapshot boots a networkless 6 GiB guest (`vda` read-only worker rootfs, optional `vdb`
+   read-only Lake dependency/native-Mathlib image at `/mnt/deps`, and a 1 GiB `/mnt/project` tmpfs) with
+   `Session.lean` waiting on `AF_VSOCK` before `importModules`.
+2. For each `(toolchain, deps_image, project_oleans, header_src, lean_options)`, a short-lived builder
+   clone restores `preimport`, streams the transitive project `.olean*` files into `/mnt/project/lib/lean`
+   over `vsock` without touching Lean's heap, runs `init_header` (import + tactic warmup + `markDeep` +
+   `sealHeap`), captures a `Diff` snapshot, and merges its sparse extents onto a `cp --reflink=always`
+   copy of `preimport/mem`.
+3. `FirecrackerWorker` restores a `File`-backed (`MAP_PRIVATE`) clone in ~2.6 ms (~20-150 MiB private
+   dirty memory) and drives `Session.lean` over `AF_VSOCK`. `UnixSocketEngine` speaks the identical framed
+   protocol over `AF_UNIX` so tests and non-KVM hosts exercise the full deferred-header worker path.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import http.client
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from .engine import WorkerSpec
+from .local_engine import _private_dirty_kib, ensure_session_binary
+from .toolchain import CACHE_ROOT, discover_native_preload, lean_version
+
+DEFAULT_VSOCK_PORT = 5001
+DEFAULT_VCPUS = int(os.environ.get("LEANBOOST_FC_VCPUS", "2"))
+DEFAULT_MEM_MIB = int(os.environ.get("LEANBOOST_FC_MEM_MIB", "5120"))
+DEFAULT_FC_WORK = Path(os.environ.get("LEANBOOST_FC_DIR") or CACHE_ROOT / "firecracker")
+
+FC_INIT_SCRIPT = """\
+#!/bin/sh
+set -e
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /tmp /run /mnt/deps /mnt/project/lib/lean
+echo 262144 > /proc/sys/vm/max_map_count 2>/dev/null || true
+
+mount -t tmpfs -o size=1024m tmpfs /mnt/project
+mount -t tmpfs -o size=256m tmpfs /tmp
+mkdir -p /mnt/project/lib/lean
+
+if [ -b /dev/vdb ]; then
+    mount -o ro /dev/vdb /mnt/deps
+fi
+
+export LEAN_SYSROOT=/opt/lean
+export LEAN_PATH=/mnt/project/lib/lean:/mnt/deps/lib/lean:/opt/lean/lib/lean
+export LD_LIBRARY_PATH=/mnt/deps/lib/lean:/opt/lean/lib/lean
+export MIMALLOC_ALLOW_THP=0
+export LEANBOOST_DEFER_HEADER=1
+export LEANBOOST_VSOCK_PORT=5001
+
+if [ -f /mnt/deps/lib/native-libs.txt ]; then
+    export LD_PRELOAD="$(cat /mnt/deps/lib/native-libs.txt)"
+fi
+
+exec /opt/leanboost/worker
+"""
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"socket closed after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class SocketSessionClient:
+    """Length-prefixed JSON + binary-bundle client over `AF_UNIX` or Firecracker's `AF_VSOCK` UDS mux."""
+
+    def __init__(
+        self,
+        uds_path: Path,
+        *,
+        vsock_port: int | None = None,
+        connect_timeout: float = 15.0,
+    ) -> None:
+        self.uds_path = uds_path
+        self.vsock_port = vsock_port
+        self.connect_timeout = connect_timeout
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+
+    def _connect(self, timeout: float) -> socket.socket:
+        if self._sock is not None:
+            self._sock.settimeout(timeout)
+            return self._sock
+        deadline = time.monotonic() + self.connect_timeout
+        last_err: Exception | None = None
+        while time.monotonic() < deadline:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+            try:
+                s.connect(str(self.uds_path))
+                if self.vsock_port is not None:
+                    s.sendall(f"CONNECT {self.vsock_port}\n".encode("ascii"))
+                    line = bytearray()
+                    while not line.endswith(b"\n"):
+                        ch = s.recv(1)
+                        if not ch:
+                            raise EOFError("vsock closed before OK")
+                        line.extend(ch)
+                        if len(line) > 256:
+                            raise RuntimeError(f"invalid vsock handshake: {bytes(line)!r}")
+                    if not line.startswith(b"OK "):
+                        raise RuntimeError(f"vsock handshake rejected: {bytes(line)!r}")
+                s.settimeout(timeout)
+                self._sock = s
+                return s
+            except (OSError, EOFError, RuntimeError) as exc:
+                s.close()
+                last_err = exc
+                time.sleep(0.004)
+        raise ConnectionError(f"failed to connect to worker socket {self.uds_path}: {last_err}")
+
+    def _reset(self) -> None:
+        if self._sock is not None:
+            with contextlib.suppress(OSError):
+                self._sock.close()
+            self._sock = None
+
+    def _send_frame(self, sock: socket.socket, payload: dict[str, Any]) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        sock.sendall(struct.pack("!I", len(raw)) + raw)
+
+    def _recv_frame(self, sock: socket.socket) -> dict[str, Any]:
+        header = _recv_exact(sock, 4)
+        (length,) = struct.unpack("!I", header)
+        body = _recv_exact(sock, length)
+        return json.loads(body.decode("utf-8"))
+
+    def rpc(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    sock = self._connect(timeout)
+                    self._send_frame(sock, payload)
+                    return self._recv_frame(sock)
+                except (BrokenPipeError, ConnectionResetError, EOFError) as exc:
+                    self._reset()
+                    if attempt == 1:
+                        raise ConnectionError(str(exc)) from exc
+            raise ConnectionError("worker RPC failed")
+
+    def upload_bundle(
+        self,
+        dest_dir: str,
+        files: list[tuple[str, Path | bytes]],
+        *,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """Stream `(rel_path, source_path_or_bytes)` records directly into `dest_dir` in the worker."""
+        if not files:
+            return {"ok": True, "written_bytes": 0}
+        with self._lock:
+            sock = self._connect(timeout)
+            try:
+                self._send_frame(sock, {"op": "upload_bundle", "dest_dir": dest_dir, "count": len(files)})
+                for rel_path, src in files:
+                    rel_bytes = rel_path.encode("utf-8")
+                    if isinstance(src, (bytes, bytearray)):
+                        sock.sendall(struct.pack("!I", len(rel_bytes)) + rel_bytes + struct.pack("!Q", len(src)))
+                        if src:
+                            sock.sendall(src)
+                    else:
+                        p = Path(src)
+                        size = p.stat().st_size
+                        sock.sendall(struct.pack("!I", len(rel_bytes)) + rel_bytes + struct.pack("!Q", size))
+                        with p.open("rb") as fp:
+                            while chunk := fp.read(65536):
+                                sock.sendall(chunk)
+                return self._recv_frame(sock)
+            except Exception:
+                self._reset()
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset()
+
+
+# ---------------------------------------------------------------------------
+# UnixSocketEngine: exercises the exact deferred-header socket worker on any Linux/WSL2 host
+# ---------------------------------------------------------------------------
+
+
+class UnixSocketWorker:
+    """A `Session.lean` worker running in deferred-header `AF_UNIX` socket mode."""
+
+    def __init__(
+        self,
+        spec: WorkerSpec,
+        session_bin: Path,
+        *,
+        bundle_files: list[tuple[str, Path | bytes]] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.tmp_dir = Path(tempfile.mkdtemp(prefix="leanboost-usw-"))
+        self.sock_path = self.tmp_dir / "worker.sock"
+        self._stderr_path = self.tmp_dir / "stderr.log"
+        self._stderr_fp = self._stderr_path.open("wb")
+
+        sysroot = spec.sysroot
+        lib_lean = str(sysroot / "lib" / "lean")
+        full_lp = ":".join([*spec.lean_path, lib_lean])
+        env = dict(os.environ)
+        env["LEAN_SYSROOT"] = str(sysroot)
+        env["LEAN_PATH"] = full_lp
+        env["LD_LIBRARY_PATH"] = f"{lib_lean}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_lean
+        env["MIMALLOC_ALLOW_THP"] = "0"
+        env["LEANBOOST_UNIX_SOCK"] = str(self.sock_path)
+        env["LEANBOOST_DEFER_HEADER"] = "1"
+        if "LD_PRELOAD" not in env:
+            if preload := discover_native_preload(project_dir=spec.project_dir, lean_path=full_lp, env=env):
+                env["LD_PRELOAD"] = preload
+        self.native = bool(env.get("LD_PRELOAD"))
+
+        t0 = time.monotonic()
+        self.proc = subprocess.Popen(
+            [str(session_bin)],
+            cwd=str(spec.project_dir or self.tmp_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=self._stderr_fp,
+            text=True,
+            bufsize=1,
+        )
+        assert self.proc.stdout is not None
+        banner = self.proc.stdout.readline().strip()
+        if not banner.startswith("LISTENING "):
+            err_tail = self._stderr_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+            self.close()
+            raise RuntimeError(f"socket worker failed to listen: {banner!r}\n{err_tail}")
+
+        self.client = SocketSessionClient(self.sock_path)
+        try:
+            lean_paths = list(spec.lean_path)
+            if bundle_files:
+                bundle_dir = self.tmp_dir / "bundle" / "lib" / "lean"
+                bundle_dir.mkdir(parents=True, exist_ok=True)
+                up = self.client.upload_bundle(str(bundle_dir), bundle_files)
+                if not up.get("ok"):
+                    raise RuntimeError(f"bundle upload failed: {up}")
+                lean_paths = [str(bundle_dir), *lean_paths]
+            ready = self.client.rpc(
+                {
+                    "op": "init_header",
+                    "lean_path": lean_paths,
+                    "header_src": spec.header_src,
+                    "file_name": spec.init_rel_path,
+                    "module_name": spec.module_name,
+                    "package_name": spec.package_name,
+                    "lean_options": spec.lean_options,
+                },
+                timeout=300.0,
+            )
+            if not ready.get("ready"):
+                raise RuntimeError(f"init_header failed: {ready.get('error', ready)}")
+            self.ready_info = ready
+            self.pid = int(ready.get("pid") or self.proc.pid)
+            self.startup_s = round(time.monotonic() - t0, 3)
+        except Exception:
+            self.close()
+            raise
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def parent_dirty_kib(self) -> int:
+        return _private_dirty_kib(self.pid)
+
+    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        req = dict(payload, timeout=timeout)
+        if "text" not in req and req.get("file_path"):
+            try:
+                req["text"] = Path(req["file_path"]).read_text(encoding="utf-8")
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+        t0 = time.monotonic()
+        try:
+            return self.client.rpc(req, timeout=timeout + 10.0)
+        except TimeoutError:
+            # Parent hung while elaborating prefix; kill worker so pool starts a fresh one.
+            self.proc.kill()
+            return {
+                "ok": False,
+                "status": "timeout",
+                "error": f"Socket worker did not answer within {timeout:.1f}s",
+                "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+        except (ConnectionError, OSError) as exc:
+            return {
+                "ok": False,
+                "status": "crash",
+                "error": f"Socket worker disconnected: {exc}",
+                "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+
+    def close(self) -> None:
+        if hasattr(self, "client"):
+            with contextlib.suppress(Exception):
+                if self.proc.poll() is None:
+                    self.client.rpc({"op": "quit"}, timeout=2.0)
+            self.client.close()
+        if self.proc.poll() is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=3.0)
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+        if self.proc.stdout is not None:
+            with contextlib.suppress(OSError):
+                self.proc.stdout.close()
+        with contextlib.suppress(OSError):
+            self._stderr_fp.close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+
+class UnixSocketEngine:
+    name = "unix_socket"
+
+    def __init__(self, session_bin: Path | None = None) -> None:
+        self._session_bin = session_bin
+        self._built: dict[Path, Path] = {}
+
+    def start(
+        self,
+        spec: WorkerSpec,
+        *,
+        bundle_files: list[tuple[str, Path | bytes]] | None = None,
+    ) -> UnixSocketWorker:
+        session_bin = self._session_bin or self._built.get(spec.sysroot)
+        if session_bin is None:
+            session_bin = self._built[spec.sysroot] = ensure_session_binary(sysroot=spec.sysroot)
+        return UnixSocketWorker(spec, session_bin, bundle_files=bundle_files)
+
+
+# ---------------------------------------------------------------------------
+# Firecracker REST API, XFS reflink helpers, and FirecrackerEngine
+# ---------------------------------------------------------------------------
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """`http.client.HTTPConnection` dialed over a local `AF_UNIX` socket."""
+
+    def __init__(self, uds_path: str | Path, timeout: float = 60.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.uds_path = str(uds_path)
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.uds_path)
+        self.sock = sock
+
+
+def fc_api(
+    api_sock: Path,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    *,
+    timeout: float = 120.0,
+) -> tuple[int, str]:
+    conn = UnixHTTPConnection(api_sock, timeout=timeout)
+    raw = json.dumps(body).encode("utf-8") if body is not None else b""
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    try:
+        conn.request(method, path, body=raw, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read().decode("utf-8", errors="replace")
+    finally:
+        conn.close()
+    if resp.status >= 300:
+        raise RuntimeError(f"Firecracker API {method} {path} -> {resp.status}: {data}")
+    return resp.status, data
+
+
+def wait_for_file(path: Path, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return
+        time.sleep(0.003)
+    raise TimeoutError(f"timed out waiting for {path}")
+
+
+def check_reflink_support(directory: Path) -> bool:
+    """Whether `cp --reflink=always` succeeds on `directory` (XFS `reflink=1` or Btrfs)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    src = directory / f".reflink_src_{os.getpid()}"
+    dst = directory / f".reflink_dst_{os.getpid()}"
+    src.write_bytes(b"leanboost-reflink-probe" * 256)
+    try:
+        res = subprocess.run(["cp", "--reflink=always", str(src), str(dst)], capture_output=True, check=False)
+        return res.returncode == 0
+    finally:
+        src.unlink(missing_ok=True)
+        dst.unlink(missing_ok=True)
+
+
+def merge_diff_sparse(target_mem: Path, diff_mem: Path) -> dict[str, Any]:
+    """Merge Firecracker's sparse `Diff` memory file onto a reflinked `target_mem` via `SEEK_DATA`/`SEEK_HOLE`."""
+    t0 = time.monotonic()
+    size = diff_mem.stat().st_size
+    dirty_bytes = 0
+    extents = 0
+    chunk_limit = 4 * 1024 * 1024
+    with diff_mem.open("rb") as df, target_mem.open("r+b") as tf:
+        dfd, tfd = df.fileno(), tf.fileno()
+        off = 0
+        while off < size:
+            try:
+                data_off = os.lseek(dfd, off, os.SEEK_DATA)
+            except OSError:
+                break
+            try:
+                hole_off = os.lseek(dfd, data_off, os.SEEK_HOLE)
+            except OSError:
+                hole_off = size
+            if hole_off <= data_off:
+                break
+            extents += 1
+            dirty_bytes += hole_off - data_off
+            pos = data_off
+            while pos < hole_off:
+                n = min(chunk_limit, hole_off - pos)
+                copied = 0
+                if hasattr(os, "copy_file_range"):
+                    with contextlib.suppress(OSError):
+                        copied = os.copy_file_range(dfd, tfd, n, offset_src=pos, offset_dst=pos)
+                if copied == 0:
+                    buf = os.pread(dfd, n, pos)
+                    os.pwrite(tfd, buf, pos)
+                    copied = len(buf)
+                pos += copied
+            off = hole_off
+    return {
+        "dirty_mib": round(dirty_bytes / (1 << 20), 2),
+        "extents": extents,
+        "merge_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+
+
+def _copy_elf_and_interp(binary: Path, stage: Path) -> None:
+    """Copy minimal shared-library dependencies (`ldd`) of `binary` and `/bin/sh` into `stage`."""
+    out = subprocess.run(["ldd", str(binary)], capture_output=True, text=True, check=True).stdout
+    for line in out.splitlines():
+        for tok in line.split():
+            if tok.startswith("/") and Path(tok).is_file():
+                rel = tok.lstrip("/")
+                dst = stage / rel
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(tok, dst)
+
+
+def _punch_holes(path: Path) -> None:
+    """Punch zero-page holes on ext4/XFS (`fallocate -d`) so sparse snapshots occupy only touched pages."""
+    if falloc := shutil.which("fallocate"):
+        subprocess.run([falloc, "-d", str(path)], capture_output=True, check=False)
+
+
+def build_worker_rootfs(
+    out_img: Path,
+    *,
+    sysroot: Path,
+    session_bin: Path,
+    base_rootfs_dir: Path | None = None,
+    base_squashfs: Path | None = None,
+) -> Path:
+    """Build the read-only guest rootfs (`vda`) carrying `/sbin/fc-init`, `session_bin`, and the Lean toolchain."""
+    with tempfile.TemporaryDirectory(prefix="leanboost-fc-rootfs-") as td:
+        stage = Path(td) / "stage"
+        if base_rootfs_dir and base_rootfs_dir.is_dir():
+            subprocess.run(["cp", "-a", str(base_rootfs_dir), str(stage)], check=True)
+        elif base_squashfs and base_squashfs.is_file() and shutil.which("unsquashfs"):
+            subprocess.run(["unsquashfs", "-q", "-f", "-d", str(stage), str(base_squashfs)], check=True)
+        else:
+            stage.mkdir(parents=True)
+            for d in ("bin", "sbin", "lib", "lib64", "usr/bin", "proc", "sys", "dev", "tmp", "run", "mnt"):
+                (stage / d).mkdir(parents=True, exist_ok=True)
+            sh_bin = Path(shutil.which("dash") or shutil.which("sh") or "/bin/sh").resolve()
+            shutil.copy2(sh_bin, stage / "bin/sh")
+            (stage / "bin/sh").chmod(0o755)
+            _copy_elf_and_interp(sh_bin, stage)
+            for tool in ("mount", "mkdir", "cat", "echo"):
+                tp = shutil.which(tool)
+                if tp and not (stage / "bin" / tool).exists():
+                    rp = Path(tp).resolve()
+                    shutil.copy2(rp, stage / "bin" / tool)
+                    (stage / "bin" / tool).chmod(0o755)
+                    _copy_elf_and_interp(rp, stage)
+
+        (stage / "opt/leanboost").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(session_bin, stage / "opt/leanboost/worker")
+        (stage / "opt/leanboost/worker").chmod(0o755)
+        _copy_elf_and_interp(session_bin, stage)
+
+        lean_dst = stage / "opt/lean/lib/lean"
+        lean_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(sysroot / "lib" / "lean", lean_dst, dirs_exist_ok=True)
+
+        init_path = stage / "sbin/fc-init"
+        init_path.parent.mkdir(parents=True, exist_ok=True)
+        init_path.unlink(missing_ok=True)
+        init_path.write_text(FC_INIT_SCRIPT, encoding="utf-8")
+        init_path.chmod(0o755)
+
+        tree_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file() and not p.is_symlink())
+        size_mib = max(512, int((tree_bytes / (1 << 20)) * 1.25) + 128)
+        out_img.parent.mkdir(parents=True, exist_ok=True)
+        tmp_img = out_img.with_suffix(f".tmp.{os.getpid()}")
+        subprocess.run(
+            ["mkfs.ext4", "-F", "-q", "-d", str(stage), "-L", "leanboost-root", str(tmp_img), f"{size_mib}M"],
+            check=True,
+        )
+        os.replace(tmp_img, out_img)
+    return out_img
+
+
+def build_deps_ext4(
+    out_img: Path,
+    *,
+    dep_lean_dirs: list[Path],
+    native_preload: str | None = None,
+) -> Path:
+    """Build a read-only ext4 drive (`vdb`, mounted at `/mnt/deps`) for shared Lake dependencies (e.g. Mathlib)."""
+    with tempfile.TemporaryDirectory(prefix="leanboost-fc-deps-") as td:
+        stage = Path(td) / "deps"
+        lib_lean = stage / "lib/lean"
+        lib_lean.mkdir(parents=True, exist_ok=True)
+        for d in dep_lean_dirs:
+            if d.is_dir():
+                for src in d.rglob("*"):
+                    if src.is_file():
+                        rel = src.relative_to(d)
+                        dst = lib_lean / rel
+                        if not dst.exists():
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            try:
+                                os.link(src, dst)
+                            except OSError:
+                                shutil.copy2(src, dst)
+        if native_preload:
+            guest_paths = []
+            for p_str in native_preload.split(":"):
+                p = Path(p_str)
+                if p.is_file():
+                    dst = lib_lean / p.name
+                    if not dst.exists():
+                        try:
+                            os.link(p, dst)
+                        except OSError:
+                            shutil.copy2(p, dst)
+                    guest_paths.append(f"/mnt/deps/lib/lean/{p.name}")
+            if guest_paths:
+                (stage / "lib/native-libs.txt").write_text(":".join(guest_paths), encoding="utf-8")
+
+        tree_bytes = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file() and not p.is_symlink())
+        size_mib = max(256, int((tree_bytes / (1 << 20)) * 1.15) + 128)
+        out_img.parent.mkdir(parents=True, exist_ok=True)
+        tmp_img = out_img.with_suffix(f".tmp.{os.getpid()}")
+        subprocess.run(
+            ["mkfs.ext4", "-F", "-q", "-d", str(stage), "-L", "leanboost-deps", str(tmp_img), f"{size_mib}M"],
+            check=True,
+        )
+        os.replace(tmp_img, out_img)
+    return out_img
+
+
+class FirecrackerWorker:
+    """One live Firecracker microVM clone restored `MAP_PRIVATE` from an XFS context snapshot."""
+
+    def __init__(
+        self,
+        *,
+        spec: WorkerSpec,
+        fc_bin: Path,
+        snap_dir: Path,
+        clones_root: Path,
+        ready_info: dict[str, Any],
+        native: bool,
+    ) -> None:
+        self.spec = spec
+        self.ready_info = ready_info
+        self.native = native
+        self.clone_dir = Path(tempfile.mkdtemp(prefix="clone-", dir=str(clones_root)))
+        self.api_sock = self.clone_dir / "api.sock"
+        self.vsock_uds = self.clone_dir / "vsock.sock"
+        self._log_fp = (self.clone_dir / "fc.log").open("wb")
+        self._lock = threading.Lock()
+        self._closed = False
+
+        t0 = time.monotonic()
+        self.proc = subprocess.Popen(
+            [str(fc_bin), "--api-sock", str(self.api_sock)],
+            cwd=str(self.clone_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=self._log_fp,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_file(self.api_sock, timeout=10.0)
+            fc_api(
+                self.api_sock,
+                "PUT",
+                "/snapshot/load",
+                {
+                    "snapshot_path": str(snap_dir / "vmstate"),
+                    "mem_backend": {"backend_type": "File", "backend_path": str(snap_dir / "mem")},
+                    "enable_diff_snapshots": False,
+                    "resume_vm": True,
+                },
+                timeout=30.0,
+            )
+            self.startup_s = round(time.monotonic() - t0, 4)
+            self.client = SocketSessionClient(self.vsock_uds, vsock_port=DEFAULT_VSOCK_PORT)
+        except Exception:
+            self.close()
+            raise
+
+    def alive(self) -> bool:
+        return not self._closed and self.proc.poll() is None
+
+    def parent_dirty_kib(self) -> int:
+        if not self.alive():
+            return 0
+        return _private_dirty_kib(self.proc.pid)
+
+    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        with self._lock:
+            if not self.alive():
+                return {"ok": False, "status": "crash", "error": "Firecracker clone is not running"}
+            req = dict(payload, timeout=timeout)
+            if "text" not in req and req.get("file_path"):
+                try:
+                    req["text"] = Path(req["file_path"]).read_text(encoding="utf-8")
+                except OSError as exc:
+                    return {"ok": False, "error": str(exc)}
+            t0 = time.monotonic()
+            try:
+                return self.client.rpc(req, timeout=timeout + 10.0)
+            except TimeoutError:
+                self.close()
+                return {
+                    "ok": False,
+                    "status": "timeout",
+                    "error": f"Firecracker clone timed out after {timeout:.1f}s",
+                    "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                }
+            except (ConnectionError, OSError) as exc:
+                self.close()
+                return {
+                    "ok": False,
+                    "status": "crash",
+                    "error": f"Firecracker clone failed: {exc}",
+                    "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+                }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if hasattr(self, "client"):
+            self.client.close()
+        if self.proc.poll() is None:
+            self.proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                self.proc.wait(timeout=5.0)
+        with contextlib.suppress(OSError):
+            self._log_fp.close()
+        shutil.rmtree(self.clone_dir, ignore_errors=True)
+
+
+class FirecrackerEngine:
+    """Snapshot-clone engine over Firecracker + XFS `reflink=1`."""
+
+    name = "firecracker"
+
+    def __init__(
+        self,
+        *,
+        work_dir: Path | None = None,
+        snaps_dir: Path | None = None,
+        fc_bin: Path | None = None,
+        kernel_path: Path | None = None,
+        vcpu_count: int = DEFAULT_VCPUS,
+        mem_size_mib: int = DEFAULT_MEM_MIB,
+    ) -> None:
+        self.work_dir = (work_dir or DEFAULT_FC_WORK).resolve()
+        self.snaps_dir = (snaps_dir or self.work_dir / "snaps").resolve()
+        self.images_dir = self.work_dir / "images"
+        self.clones_dir = self.work_dir / "clones"
+        for d in (self.work_dir, self.snaps_dir, self.images_dir, self.clones_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self._fc_bin = fc_bin
+        self._kernel_path = kernel_path
+        self.vcpu_count = vcpu_count
+        self.mem_size_mib = mem_size_mib
+        self._build_lock = threading.Lock()
+        self._session_bins: dict[Path, Path] = {}
+
+    def firecracker_bin(self) -> Path:
+        if self._fc_bin and self._fc_bin.is_file():
+            return self._fc_bin
+        if env_fc := os.environ.get("LEANBOOST_FC_BIN"):
+            return Path(env_fc)
+        if which_fc := shutil.which("firecracker"):
+            return Path(which_fc)
+        arch = os.uname().machine
+        cands = sorted(self.work_dir.glob(f"**/firecracker-v*-{arch}"))
+        if cands:
+            return cands[-1]
+        raise RuntimeError(f"firecracker binary not found under {self.work_dir} or PATH")
+
+    def kernel_image(self) -> Path:
+        if self._kernel_path and self._kernel_path.is_file():
+            return self._kernel_path
+        if env_k := os.environ.get("LEANBOOST_FC_KERNEL"):
+            return Path(env_k)
+        search_roots = [self.work_dir, Path.home() / "fc"]
+        for root in search_roots:
+            if root.is_dir():
+                cands = sorted(root.glob("**/vmlinux*"))
+                if cands:
+                    return cands[-1]
+        raise RuntimeError(f"Firecracker guest kernel (vmlinux*) not found under {self.work_dir} or ~/fc")
+
+    def _find_base_squashfs(self) -> Path | None:
+        if env_sq := os.environ.get("LEANBOOST_FC_SQUASHFS"):
+            p = Path(env_sq)
+            return p if p.is_file() else None
+        for root in (self.work_dir, Path.home() / "fc"):
+            if root.is_dir():
+                cands = sorted(root.glob("*squashfs*"))
+                if cands:
+                    return cands[-1]
+        return None
+
+    def _ensure_rootfs(self, sysroot: Path, session_bin: Path) -> Path:
+        h = hashlib.sha256(f"rootfs-v1\0{lean_version(sysroot)}\0".encode())
+        st = session_bin.stat()
+        h.update(f"{session_bin.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+        key = h.hexdigest()[:16]
+        img = self.images_dir / f"rootfs-{key}.ext4"
+        if img.is_file():
+            return img
+        base_dir = Path(os.environ["LEANBOOST_FC_BASE_ROOTFS"]) if os.environ.get("LEANBOOST_FC_BASE_ROOTFS") else None
+        return build_worker_rootfs(
+            img,
+            sysroot=sysroot,
+            session_bin=session_bin,
+            base_rootfs_dir=base_dir,
+            base_squashfs=self._find_base_squashfs(),
+        )
+
+    def _ensure_deps_image(self, spec: WorkerSpec, dep_dirs: list[Path], native_preload: str | None) -> tuple[Path | None, str, bool]:
+        if not dep_dirs and not native_preload:
+            return None, "nodeps", False
+        h = hashlib.sha256(b"deps-v1\0")
+        for d in dep_dirs:
+            # Fingerprint by package path + lake-manifest or mathlib olean stamp
+            h.update(str(d).encode() + b"\0")
+            for probe in (d / "Mathlib.olean", d / "Batteries.olean"):
+                if probe.is_file():
+                    pst = probe.stat()
+                    h.update(f"{probe.name}:{pst.st_size}:{pst.st_mtime_ns}\0".encode())
+        if native_preload:
+            for p_str in native_preload.split(":"):
+                p = Path(p_str)
+                if p.is_file():
+                    pst = p.stat()
+                    h.update(f"SO:{p.name}:{pst.st_size}:{pst.st_mtime_ns}\0".encode())
+        key = h.hexdigest()[:16]
+        img = self.images_dir / f"deps-{key}.ext4"
+        if not img.is_file():
+            build_deps_ext4(img, dep_lean_dirs=dep_dirs, native_preload=native_preload)
+        return img, key, bool(native_preload)
+
+    def _ensure_preimport_snapshot(self, rootfs_img: Path, deps_img: Path | None, deps_key: str) -> Path:
+        h = hashlib.sha256(f"preimport-v1\0{rootfs_img.name}\0{deps_key}\0{self.vcpu_count}\0{self.mem_size_mib}".encode())
+        pre_dir = self.snaps_dir / f"preimport-{h.hexdigest()[:16]}"
+        if (pre_dir / "meta.json").is_file() and (pre_dir / "mem").is_file() and (pre_dir / "vmstate").is_file():
+            return pre_dir
+
+        fc_bin = self.firecracker_bin()
+        kernel = self.kernel_image()
+        tmp_build = Path(tempfile.mkdtemp(prefix="prebuild-", dir=str(self.clones_dir)))
+        tmp_snap = self.snaps_dir / f".tmp-pre-{os.getpid()}-{time.monotonic_ns()}"
+        tmp_snap.mkdir(parents=True, exist_ok=True)
+        api_sock = tmp_build / "api.sock"
+        vsock_uds = tmp_build / "vsock.sock"
+        console_path = tmp_build / "console.log"
+        log_fp = console_path.open("wb")
+        proc = subprocess.Popen(
+            [str(fc_bin), "--api-sock", str(api_sock)],
+            cwd=str(tmp_build),
+            stdin=subprocess.DEVNULL,
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_file(api_sock, timeout=10.0)
+            fc_api(api_sock, "PUT", "/machine-config", {
+                "vcpu_count": self.vcpu_count,
+                "mem_size_mib": self.mem_size_mib,
+                "smt": False,
+                "track_dirty_pages": True,
+            })
+            arch = os.uname().machine
+            boot_args = ("keep_bootcon " if arch == "aarch64" else "") + "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/fc-init"
+            fc_api(api_sock, "PUT", "/boot-source", {
+                "kernel_image_path": str(kernel),
+                "boot_args": boot_args,
+            })
+            fc_api(api_sock, "PUT", "/drives/rootfs", {
+                "drive_id": "rootfs",
+                "path_on_host": str(rootfs_img),
+                "is_root_device": True,
+                "is_read_only": True,
+            })
+            if deps_img is not None:
+                fc_api(api_sock, "PUT", "/drives/deps", {
+                    "drive_id": "deps",
+                    "path_on_host": str(deps_img),
+                    "is_root_device": False,
+                    "is_read_only": True,
+                })
+            fc_api(api_sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": "vsock.sock"})
+            fc_api(api_sock, "PUT", "/actions", {"action_type": "InstanceStart"})
+
+            # Wait until guest worker answers preimport ping over vsock
+            client = SocketSessionClient(vsock_uds, vsock_port=DEFAULT_VSOCK_PORT, connect_timeout=60.0)
+            try:
+                pong = client.rpc({"op": "ping"}, timeout=15.0)
+                if pong.get("state") != "preimport":
+                    raise RuntimeError(f"unexpected preimport worker state: {pong}")
+            finally:
+                client.close()
+            time.sleep(0.05)
+
+            fc_api(api_sock, "PATCH", "/vm", {"state": "Paused"})
+            fc_api(
+                api_sock,
+                "PUT",
+                "/snapshot/create",
+                {
+                    "snapshot_type": "Full",
+                    "snapshot_path": str(tmp_snap / "vmstate"),
+                    "mem_file_path": str(tmp_snap / "mem"),
+                },
+                timeout=180.0,
+            )
+            _punch_holes(tmp_snap / "mem")
+            (tmp_snap / "meta.json").write_text(
+                json.dumps({"rootfs": str(rootfs_img), "deps": str(deps_img) if deps_img else None, "mem_mib": self.mem_size_mib}),
+                encoding="utf-8",
+            )
+            if pre_dir.exists():
+                shutil.rmtree(tmp_snap, ignore_errors=True)
+            else:
+                tmp_snap.rename(pre_dir)
+            return pre_dir
+        except Exception:
+            shutil.rmtree(tmp_snap, ignore_errors=True)
+            raise
+        finally:
+            proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5.0)
+            log_fp.close()
+            shutil.rmtree(tmp_build, ignore_errors=True)
+
+    def ensure_context_snapshot(
+        self,
+        spec: WorkerSpec,
+        *,
+        bundle_files: list[tuple[str, Path | bytes]] | None = None,
+        bundle_digest: str = "",
+        dep_dirs: list[Path] | None = None,
+        native_preload: str | None = None,
+    ) -> tuple[Path, dict[str, Any], bool]:
+        """Ensure an XFS-reflinked context snapshot for `spec` exists, building it via `Diff` on miss."""
+        with self._build_lock:
+            session_bin = self._session_bins.get(spec.sysroot)
+            if session_bin is None:
+                session_bin = self._session_bins[spec.sysroot] = ensure_session_binary(sysroot=spec.sysroot)
+
+            if dep_dirs is None and bundle_files is None:
+                # Local Firecracker invocation: split root checkout build dir vs dependency dirs
+                root_build = (spec.project_dir / ".lake/build/lib/lean").resolve() if spec.project_dir else None
+                dep_dirs = []
+                bundle_files = []
+                for lp_str in spec.lean_path:
+                    lp = Path(lp_str).resolve()
+                    if root_build and lp == root_build and lp.is_dir():
+                        for f in sorted(lp.rglob("*")):
+                            if f.is_file() and f.suffix in (".olean", ".server", ".private", ".ir", ".sig"):
+                                bundle_files.append((f.relative_to(lp).as_posix(), f))
+                    elif lp.is_dir():
+                        dep_dirs.append(lp)
+                full_lp = ":".join([*spec.lean_path, str(spec.sysroot / "lib/lean")])
+                native_preload = discover_native_preload(project_dir=spec.project_dir, lean_path=full_lp)
+
+            if not bundle_digest and bundle_files:
+                bh = hashlib.sha256()
+                for rel, src in sorted(bundle_files, key=lambda it: it[0]):
+                    if isinstance(src, (bytes, bytearray)):
+                        bh.update(f"{rel}:{len(src)}:".encode() + hashlib.sha256(src).digest())
+                    else:
+                        st = Path(src).stat()
+                        bh.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\0".encode())
+                bundle_digest = bh.hexdigest()[:16]
+
+            rootfs_img = self._ensure_rootfs(spec.sysroot, session_bin)
+            deps_img, deps_key, native = self._ensure_deps_image(spec, dep_dirs or [], native_preload)
+            pre_dir = self._ensure_preimport_snapshot(rootfs_img, deps_img, deps_key)
+
+            kh = hashlib.sha256(
+                f"ctx-v1\0{pre_dir.name}\0{bundle_digest}\0{spec.header_src}\0"
+                f"{json.dumps(spec.lean_options, sort_keys=True)}".encode()
+            )
+            ctx_dir = self.snaps_dir / f"ctx-{kh.hexdigest()[:16]}"
+            ready_file = ctx_dir / "ready.json"
+            if ready_file.is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file():
+                meta = json.loads(ready_file.read_text(encoding="utf-8"))
+                return ctx_dir, meta["ready_info"], bool(meta.get("native", native))
+
+            fc_bin = self.firecracker_bin()
+            tmp_build = Path(tempfile.mkdtemp(prefix="ctxbuild-", dir=str(self.clones_dir)))
+            tmp_ctx = self.snaps_dir / f".tmp-ctx-{os.getpid()}-{time.monotonic_ns()}"
+            tmp_ctx.mkdir(parents=True, exist_ok=True)
+            api_sock = tmp_build / "api.sock"
+            vsock_uds = tmp_build / "vsock.sock"
+            log_fp = (tmp_build / "fc.log").open("wb")
+            proc = subprocess.Popen(
+                [str(fc_bin), "--api-sock", str(api_sock)],
+                cwd=str(tmp_build),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                wait_for_file(api_sock, timeout=10.0)
+                fc_api(
+                    api_sock,
+                    "PUT",
+                    "/snapshot/load",
+                    {
+                        "snapshot_path": str(pre_dir / "vmstate"),
+                        "mem_backend": {"backend_type": "File", "backend_path": str(pre_dir / "mem")},
+                        "enable_diff_snapshots": True,
+                        "resume_vm": True,
+                    },
+                    timeout=30.0,
+                )
+                client = SocketSessionClient(vsock_uds, vsock_port=DEFAULT_VSOCK_PORT)
+                try:
+                    if bundle_files:
+                        up = client.upload_bundle("/mnt/project/lib/lean", bundle_files, timeout=180.0)
+                        if not up.get("ok"):
+                            raise RuntimeError(f"guest bundle upload failed: {up}")
+                    guest_lp = ["/mnt/project/lib/lean"]
+                    if deps_img is not None:
+                        guest_lp.append("/mnt/deps/lib/lean")
+                    ready_info = client.rpc(
+                        {
+                            "op": "init_header",
+                            "lean_path": guest_lp,
+                            "header_src": spec.header_src,
+                            "file_name": spec.init_rel_path,
+                            "module_name": spec.module_name,
+                            "package_name": spec.package_name,
+                            "lean_options": spec.lean_options,
+                        },
+                        timeout=300.0,
+                    )
+                    if not ready_info.get("ready"):
+                        raise RuntimeError(f"guest init_header failed: {ready_info}")
+                finally:
+                    client.close()
+                time.sleep(0.05)
+
+                fc_api(api_sock, "PATCH", "/vm", {"state": "Paused"})
+                diff_mem = tmp_ctx / "diff.mem"
+                fc_api(
+                    api_sock,
+                    "PUT",
+                    "/snapshot/create",
+                    {
+                        "snapshot_type": "Diff",
+                        "snapshot_path": str(tmp_ctx / "vmstate"),
+                        "mem_file_path": str(diff_mem),
+                    },
+                    timeout=180.0,
+                )
+                target_mem = tmp_ctx / "mem"
+                cp_res = subprocess.run(
+                    ["cp", "--reflink=auto", "--sparse=always", str(pre_dir / "mem"), str(target_mem)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if cp_res.returncode != 0:
+                    shutil.copyfile(pre_dir / "mem", target_mem)
+                merge_stats = merge_diff_sparse(target_mem, diff_mem)
+                diff_mem.unlink(missing_ok=True)
+                _punch_holes(target_mem)
+                (tmp_ctx / "ready.json").write_text(
+                    json.dumps({"ready_info": ready_info, "native": native, "merge": merge_stats}, indent=2),
+                    encoding="utf-8",
+                )
+                if ctx_dir.exists():
+                    shutil.rmtree(tmp_ctx, ignore_errors=True)
+                else:
+                    tmp_ctx.rename(ctx_dir)
+                return ctx_dir, ready_info, native
+            except Exception:
+                shutil.rmtree(tmp_ctx, ignore_errors=True)
+                raise
+            finally:
+                proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5.0)
+                log_fp.close()
+                shutil.rmtree(tmp_build, ignore_errors=True)
+
+    def start(
+        self,
+        spec: WorkerSpec,
+        *,
+        bundle_files: list[tuple[str, Path | bytes]] | None = None,
+        bundle_digest: str = "",
+        dep_dirs: list[Path] | None = None,
+        native_preload: str | None = None,
+    ) -> FirecrackerWorker:
+        snap_dir, ready_info, native = self.ensure_context_snapshot(
+            spec,
+            bundle_files=bundle_files,
+            bundle_digest=bundle_digest,
+            dep_dirs=dep_dirs,
+            native_preload=native_preload,
+        )
+        return FirecrackerWorker(
+            spec=spec,
+            fc_bin=self.firecracker_bin(),
+            snap_dir=snap_dir,
+            clones_root=self.clones_dir,
+            ready_info=ready_info,
+            native=native,
+        )

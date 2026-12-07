@@ -1,0 +1,738 @@
+"""SSH-tunneled `RemoteEngine` (`LEANBOOST_ENGINE=remote`) and `leanboost-session remote` CLI.
+
+Connects to a remote `leanboost.remote_server` Unix domain socket over OpenSSH local socket forwarding
+(`ssh -N -L local.sock:remote.sock <target>`), exposing zero TCP ports on the remote machine. Also
+accepts `LEANBOOST_REMOTE=unix:///path/to/server.sock` for pre-forwarded or local shared sockets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import http.client
+import io
+import json
+import os
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+from .engine import WorkerSpec
+from .firecracker_engine import UnixHTTPConnection
+from .remote_server import extract_snippet_header
+from .session import BUILD_ID, _resolve_root, read_lakefile
+from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, lean_version
+
+_HASH_CACHE_LOCK = threading.Lock()
+_FILE_SHA_CACHE: dict[tuple[int, int, int, int], str] = {}
+_SOURCE_IMPORTS_CACHE: dict[tuple[str, int, int], tuple[str, ...]] = {}
+
+
+def _sha256_file_cached(path: Path) -> str:
+    st = path.stat()
+    key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _HASH_CACHE_LOCK:
+        hit = _FILE_SHA_CACHE.get(key)
+    if hit is not None:
+        return hit
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        while chunk := fp.read(1 << 18):
+            h.update(chunk)
+    digest = h.hexdigest()
+    with _HASH_CACHE_LOCK:
+        if len(_FILE_SHA_CACHE) > 65536:
+            _FILE_SHA_CACHE.clear()
+        _FILE_SHA_CACHE[key] = digest
+    return digest
+
+
+def _cached_file_imports(source: Path) -> tuple[str, ...]:
+    st = source.stat()
+    key = (str(source), st.st_mtime_ns, st.st_size)
+    with _HASH_CACHE_LOCK:
+        hit = _SOURCE_IMPORTS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    imps = file_imports(source)
+    with _HASH_CACHE_LOCK:
+        if len(_SOURCE_IMPORTS_CACHE) > 65536:
+            _SOURCE_IMPORTS_CACHE.clear()
+        _SOURCE_IMPORTS_CACHE[key] = imps
+    return imps
+
+
+def _package_tar_gz() -> bytes:
+    """Pack `src/leanboost` sources (`.py`, `.lean`, `.c`) into an in-memory `.tar.gz` for SSH bootstrap."""
+    pkg_dir = Path(__file__).resolve().parent
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for p in sorted(pkg_dir.rglob("*")):
+            if p.is_file() and p.suffix in (".py", ".lean", ".c") and "__pycache__" not in p.parts:
+                arc = "leanboost/" + p.relative_to(pkg_dir).as_posix()
+                ti = tarfile.TarInfo(arc)
+                data = p.read_bytes()
+                ti.size = len(data)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _ssh_base_cmd(ssh_override: str | None = None) -> list[str]:
+    raw = ssh_override or os.environ.get("LEANBOOST_REMOTE_SSH") or "ssh"
+    return shlex.split(raw)
+
+
+_REMOTE_BOOTSTRAP_PY = """\
+import base64, io, json, os, subprocess, sys, tarfile
+from pathlib import Path
+
+build_id, engine_mode, b64_tar = sys.argv[1], sys.argv[2], sys.stdin.read().strip()
+home = Path.home()
+elan_bin = home / ".elan" / "bin"
+if elan_bin.is_dir():
+    os.environ["PATH"] = f"{elan_bin}:{os.environ.get('PATH', '')}"
+tmp_dir = home / "tmp"
+if tmp_dir.is_dir():
+    os.environ.setdefault("TMPDIR", str(tmp_dir))
+
+cache = Path(os.environ.get("LEANBOOST_CACHE") or (home / ".cache" / "leanboost"))
+pkg_root = cache / "remote-pkg" / build_id
+ready = pkg_root / ".ready"
+if not ready.is_file():
+    if not b64_tar:
+        print(json.dumps({"ok": False, "need_pkg": True}))
+        sys.exit(0)
+    tmp_pkg = cache / "remote-pkg" / f".tmp-{build_id}-{os.getpid()}"
+    tmp_pkg.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(b64_tar)), mode="r:gz") as tf:
+        tf.extractall(tmp_pkg)
+    (tmp_pkg / ".ready").write_text("ok\\n")
+    if not pkg_root.exists():
+        tmp_pkg.rename(pkg_root)
+
+sys.path.insert(0, str(pkg_root))
+from leanboost.remote_server import _remote_http, ensure_remote_daemon, DEFAULT_REMOTE_DIR
+
+sock = ensure_remote_daemon(DEFAULT_REMOTE_DIR, engine_mode=engine_mode)
+health = _remote_http(sock, "GET", "/health", timeout=5.0)
+print(json.dumps({"ok": True, "sock": str(sock), "build": build_id, "health": health}))
+"""
+
+
+class RemoteTransport:
+    """Persistent HTTP/1.1 client over a direct or SSH-forwarded Unix domain socket."""
+
+    def __init__(
+        self,
+        target: str,
+        *,
+        ssh_cmd: str | None = None,
+        remote_engine_mode: str = "auto",
+    ) -> None:
+        self.target = target.strip()
+        self.ssh_cmd = ssh_cmd
+        self.remote_engine_mode = remote_engine_mode
+        self._lock = threading.Lock()
+        self._local_sock: Path | None = None
+        self._remote_sock_str: str | None = None
+        self._tunnel_dir: Path | None = None
+        self._ssh_proc: subprocess.Popen[bytes] | None = None
+        self._closed = False
+
+    @property
+    def is_direct_unix(self) -> bool:
+        return self.target.startswith(("unix://", "/"))
+
+    @property
+    def ssh_host(self) -> str:
+        if self.target.startswith("ssh://"):
+            return self.target[6:].rstrip("/")
+        return self.target
+
+    def _ensure_remote_deployed(self) -> str:
+        base = _ssh_base_cmd(self.ssh_cmd)
+        host = self.ssh_host
+        # First probe without uploading tarball in case BUILD_ID is already deployed
+        for send_tar in (False, True):
+            payload = base64.b64encode(_package_tar_gz()).decode("ascii") if send_tar else ""
+            proc = subprocess.run(
+                [*base, "-o", "BatchMode=yes", host, "python3", "-", BUILD_ID, self.remote_engine_mode],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=90.0,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()[-800:]
+                raise RuntimeError(f"SSH connection to {host!r} failed ({proc.returncode}): {err}")
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+            if not lines:
+                raise RuntimeError(f"unexpected remote bootstrap output from {host!r}: {proc.stdout!r}")
+            info = json.loads(lines[-1])
+            if info.get("need_pkg") and not send_tar:
+                continue
+            if not info.get("ok"):
+                raise RuntimeError(f"remote daemon bootstrap failed on {host!r}: {info}")
+            return str(info["sock"])
+        raise RuntimeError(f"failed to deploy leanboost {BUILD_ID} to {host!r}")
+
+    def ensure_connected(self) -> Path:
+        if self.is_direct_unix:
+            p = Path(self.target[7:] if self.target.startswith("unix://") else self.target)
+            if not p.exists():
+                raise RuntimeError(f"remote unix socket does not exist: {p}")
+            return p
+
+        with self._lock:
+            if (
+                self._local_sock is not None
+                and self._local_sock.exists()
+                and self._ssh_proc is not None
+                and self._ssh_proc.poll() is None
+            ):
+                return self._local_sock
+
+            self._stop_tunnel_locked()
+            remote_sock = self._ensure_remote_deployed()
+            self._remote_sock_str = remote_sock
+            tdir = Path(tempfile.mkdtemp(prefix="leanboost-ssh-"))
+            os.chmod(tdir, 0o700)
+            local_sock = tdir / "remote.sock"
+            base = _ssh_base_cmd(self.ssh_cmd)
+            cmd = [
+                *base,
+                "-N",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-L",
+                f"{local_sock}:{remote_sock}",
+                self.ssh_host,
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
+                    shutil.rmtree(tdir, ignore_errors=True)
+                    raise RuntimeError(f"SSH socket forward to {self.ssh_host!r} exited ({proc.returncode}): {out.strip()}")
+                if local_sock.exists():
+                    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+                        conn = UnixHTTPConnection(local_sock, timeout=3.0)
+                        try:
+                            conn.request("GET", "/health")
+                            resp = conn.getresponse()
+                            data = json.loads(resp.read().decode("utf-8"))
+                            if data.get("ok"):
+                                self._tunnel_dir = tdir
+                                self._local_sock = local_sock
+                                self._ssh_proc = proc
+                                return local_sock
+                        finally:
+                            conn.close()
+                time.sleep(0.03)
+            proc.kill()
+            proc.wait()
+            shutil.rmtree(tdir, ignore_errors=True)
+            raise RuntimeError(f"SSH socket forward to {self.ssh_host!r} timed out waiting for /health")
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        timeout: float = 60.0,
+    ) -> tuple[int, dict[str, Any]]:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        return self.request_raw(method, path, raw, content_type="application/json" if raw is not None else None, timeout=timeout)
+
+    def request_raw(
+        self,
+        method: str,
+        path: str,
+        raw: bytes | None = None,
+        *,
+        content_type: str | None = None,
+        timeout: float = 60.0,
+    ) -> tuple[int, dict[str, Any]]:
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            sock_path = self.ensure_connected()
+            conn = UnixHTTPConnection(sock_path, timeout=timeout)
+            headers: dict[str, str] = {"Accept": "application/json"}
+            if content_type:
+                headers["Content-Type"] = content_type
+            if tok := (os.environ.get("LEANBOOST_REMOTE_TOKEN") or os.environ.get("LEAN_SERVER_API_KEY")):
+                headers["Authorization"] = f"Bearer {tok.strip()}"
+            try:
+                conn.request(method, path, body=raw, headers=headers)
+                resp = conn.getresponse()
+                resp_bytes = resp.read()
+                return resp.status, json.loads(resp_bytes.decode("utf-8"))
+            except (OSError, EOFError, http.client.HTTPException) as exc:
+                last_exc = exc
+                if not self.is_direct_unix and attempt == 0:
+                    with self._lock:
+                        self._stop_tunnel_locked()
+                    continue
+                raise
+            finally:
+                conn.close()
+        raise ConnectionError(f"remote request {method} {path} failed: {last_exc}")
+
+    def _stop_tunnel_locked(self) -> None:
+        if self._ssh_proc is not None:
+            if self._ssh_proc.poll() is None:
+                self._ssh_proc.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._ssh_proc.wait(timeout=3.0)
+                if self._ssh_proc.poll() is None:
+                    self._ssh_proc.kill()
+                    self._ssh_proc.wait()
+            if self._ssh_proc.stdout:
+                with contextlib.suppress(OSError):
+                    self._ssh_proc.stdout.close()
+            self._ssh_proc = None
+        if self._tunnel_dir is not None:
+            import shutil as _shutil
+
+            _shutil.rmtree(self._tunnel_dir, ignore_errors=True)
+            self._tunnel_dir = None
+        self._local_sock = None
+
+    def close(self) -> None:
+        self._closed = True
+        with self._lock:
+            self._stop_tunnel_locked()
+
+
+def _project_src_roots(project_dir: Path | None) -> list[Path]:
+    if project_dir is None:
+        return []
+    roots = [project_dir]
+    with contextlib.suppress(Exception):
+        lf = read_lakefile(project_dir)
+        if pkg_src := lf.get("srcDir"):
+            p = (project_dir / str(pkg_src)).resolve()
+            if p.is_dir() and p not in roots:
+                roots.append(p)
+        for lib in lf.get("lean_lib") or []:
+            if lsrc := lib.get("srcDir"):
+                p = (project_dir / str(lsrc)).resolve()
+                if p.is_dir() and p not in roots:
+                    roots.append(p)
+    return roots
+
+
+def collect_project_cone(spec: WorkerSpec) -> tuple[str, dict[str, Any] | None, list[tuple[str, Path, str]]]:
+    """Return `(toolchain_str, lake_manifest, [(rel_path, local_path, sha256), ...])` for `spec`.
+
+    Pinned git dependencies in `lake-manifest.json` are excluded from the uploaded `.olean` cone (the
+    remote server resolves them from its shared manifest store); only local checkout and `path`-dependency
+    `.olean*` artifacts reachable from `spec.header_src` are synced.
+    """
+    toolchain = ""
+    lake_manifest: dict[str, Any] | None = None
+    git_dep_lib_dirs: set[Path] = set()
+
+    if spec.project_dir is not None:
+        tc_file = spec.project_dir / "lean-toolchain"
+        if tc_file.is_file():
+            toolchain = tc_file.read_text(encoding="utf-8").strip()
+        man_file = spec.project_dir / "lake-manifest.json"
+        if man_file.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                lake_manifest = json.loads(man_file.read_text(encoding="utf-8"))
+                git_names = {
+                    str(p.get("name"))
+                    for p in (lake_manifest.get("packages") or [])
+                    if p.get("type") != "path"
+                }
+                for name, d in dependency_dirs(spec.project_dir):
+                    if name in git_names:
+                        lib_d = (d / ".lake" / "build" / "lib" / "lean").resolve()
+                        git_dep_lib_dirs.add(lib_d)
+
+    if not toolchain and (spec.sysroot / "bin" / "lean").is_file():
+        toolchain = f"leanprover/lean4:v{lean_version(spec.sysroot)}"
+
+    local_lib_dirs: list[Path] = []
+    for lp_str in spec.lean_path:
+        lp = Path(lp_str).resolve()
+        if lp.is_dir() and lp not in git_dep_lib_dirs:
+            local_lib_dirs.append(lp)
+
+    if not local_lib_dirs:
+        return toolchain, lake_manifest, []
+
+    src_roots = _project_src_roots(spec.project_dir)
+    for lp in local_lib_dirs:
+        # Also include parent checkout of any local `path` dependency (`<pkg>/.lake/build/lib/lean` -> `<pkg>`)
+        if lp.parts[-4:] == (".lake", "build", "lib", "lean"):
+            dep_root = lp.parents[3]
+            for r in _project_src_roots(dep_root):
+                if r not in src_roots:
+                    src_roots.append(r)
+
+    _, _, root_imports = extract_snippet_header(spec.header_src)
+    visited: set[str] = set()
+    queue = list(root_imports)
+    local_modules: list[tuple[str, Path, Path]] = []  # (mod, lib_dir, olean_path)
+
+    while queue:
+        mod = queue.pop()
+        if mod in visited or mod.split(".", 1)[0] in ("Init", "Std", "Lean"):
+            continue
+        visited.add(mod)
+        rel_olean = Path(*mod.split(".")).with_suffix(".olean")
+        found_olean: tuple[Path, Path] | None = None
+        for lib_d in local_lib_dirs:
+            cand = lib_d / rel_olean
+            if cand.is_file():
+                found_olean = (lib_d, cand)
+                break
+        if found_olean is None:
+            continue
+        local_modules.append((mod, found_olean[0], found_olean[1]))
+
+        rel_lean = Path(*mod.split(".")).with_suffix(".lean")
+        for sroot in src_roots:
+            src_file = sroot / rel_lean
+            if src_file.is_file():
+                for child_imp in _cached_file_imports(src_file):
+                    if child_imp not in visited:
+                        queue.append(child_imp)
+                break
+
+    artifacts: dict[str, Path] = {}
+    for _, lib_d, olean_path in local_modules:
+        rel_base = olean_path.relative_to(lib_d).as_posix()
+        for suf in ("", ".server", ".private"):
+            p = Path(str(olean_path) + suf)
+            if p.is_file():
+                artifacts.setdefault(rel_base + suf, p)
+        for ir_suf in (".ir", ".ir.sig"):
+            p = olean_path.with_suffix(ir_suf)
+            if p.is_file():
+                artifacts.setdefault(Path(rel_base).with_suffix(ir_suf).as_posix(), p)
+
+    cone = [(rel, p, _sha256_file_cached(p)) for rel, p in sorted(artifacts.items())]
+    return toolchain, lake_manifest, cone
+
+
+def _pack_cas_upload(entries: list[tuple[str, Path]]) -> bytes:
+    parts = [struct.pack("!I", len(entries))]
+    for digest, path in entries:
+        compressed = zlib.compress(path.read_bytes(), level=1)
+        parts.append(digest.encode("ascii"))
+        parts.append(struct.pack("!I", len(compressed)))
+        parts.append(compressed)
+    return b"".join(parts)
+
+
+class RemoteWorker:
+    """Client-side `Worker` forwarding requests to `RemoteSessionHub` over SSH."""
+
+    def __init__(
+        self,
+        spec: WorkerSpec,
+        transport: RemoteTransport,
+        *,
+        toolchain: str,
+        lake_manifest: dict[str, Any] | None,
+        cone: list[tuple[str, Path, str]],
+    ) -> None:
+        self.spec = spec
+        self.transport = transport
+        self.toolchain = toolchain
+        self.lake_manifest = lake_manifest
+        self._cone_by_sha: dict[str, Path] = {sha: p for _, p, sha in cone}
+        self._env_files = [{"path": rel, "sha256": sha} for rel, _, sha in cone]
+        ws_seed = str(spec.project_dir or os.getcwd())
+        self.workspace_id = hashlib.sha256(ws_seed.encode("utf-8")).hexdigest()[:12]
+        self._sent_shas: set[str] = set()
+        self._alive = True
+        self._dirty_kib = 0
+        self.startup_s = 0.0
+        self.native = False
+        self.ready_info: dict[str, Any] = {"pid": 0, "is_module": spec.header_src.lstrip().startswith("module")}
+
+        t0 = time.monotonic()
+        self._sync_missing_cas([sha for _, _, sha in cone])
+        self.startup_s = round(time.monotonic() - t0, 3)
+
+    def _sync_missing_cas(self, digests: list[str]) -> None:
+        if not digests:
+            return
+        code, res = self.transport.request_json("POST", "/api/v1/cas/missing", {"digests": digests}, timeout=60.0)
+        if code != 200 or not res.get("ok"):
+            raise RuntimeError(f"remote CAS missing check failed ({code}): {res}")
+        missing = [str(d) for d in res.get("missing") or []]
+        if not missing:
+            return
+        to_send = [(d, self._cone_by_sha[d]) for d in missing if d in self._cone_by_sha]
+        # Upload in bounded batches of up to 64 files so frames stay crisp
+        for i in range(0, len(to_send), 64):
+            batch = _pack_cas_upload(to_send[i : i + 64])
+            ucode, ures = self.transport.request_raw(
+                "POST",
+                "/api/v1/cas/upload",
+                batch,
+                content_type="application/octet-stream",
+                timeout=180.0,
+            )
+            if ucode != 200 or not ures.get("ok"):
+                raise RuntimeError(f"remote CAS upload failed ({ucode}): {ures}")
+
+    def alive(self) -> bool:
+        return self._alive
+
+    def parent_dirty_kib(self) -> int:
+        # Remote server enforces its own memory budget; returning 0 prevents local machine RAM from evicting remote workers.
+        return 0
+
+    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        op = str(payload.get("op") or "")
+        file_path_str = str(payload.get("file_path") or "")
+        file_text: str | None = payload.get("text")
+        file_sha = ""
+        if file_text is None and file_path_str:
+            try:
+                file_text = Path(file_path_str).read_text(encoding="utf-8")
+            except OSError as exc:
+                return {"ok": False, "error": str(exc)}
+        if file_text is not None:
+            file_sha = hashlib.sha256(file_text.encode("utf-8")).hexdigest()
+
+        req: dict[str, Any] = {
+            "op": op,
+            "toolchain": self.toolchain,
+            "lake_manifest": self.lake_manifest,
+            "env_files": self._env_files,
+            "workspace_id": self.workspace_id,
+            "rel_path": str(payload.get("rel_path") or file_path_str or "<lookup>"),
+            "module_name": str(payload.get("module_name") or self.spec.module_name),
+            "package_name": self.spec.package_name,
+            "lean_options": self.spec.lean_options,
+            "header_src": self.spec.header_src,
+            "timeout": timeout,
+        }
+        for extra_k in ("line", "col", "tactic", "src", "fresh"):
+            if payload.get(extra_k) is not None:
+                req[extra_k] = payload[extra_k]
+
+        if file_text is not None:
+            req["file_sha256"] = file_sha
+            if file_sha not in self._sent_shas:
+                req["file_text"] = file_text
+
+        t0 = time.monotonic()
+        try:
+            for _ in range(3):
+                code, res = self.transport.request_json(
+                    "POST", "/api/v1/session/execute", req, timeout=timeout + 30.0
+                )
+                if code == 409 and res.get("need_text") and file_text is not None:
+                    req["file_text"] = file_text
+                    continue
+                if code == 409 and res.get("missing_digests"):
+                    self._sync_missing_cas([str(d) for d in res["missing_digests"]])
+                    continue
+                if code != 200:
+                    return {"ok": False, "error": str(res.get("error") or f"remote status {code}")}
+                if file_sha:
+                    self._sent_shas.add(file_sha)
+                self.native = bool(res.get("native_preloaded", self.native))
+                self._dirty_kib = int(res.get("dirty_kib") or 0)
+                if res.get("cold_parent") and res.get("parent_startup_s"):
+                    self.startup_s = float(res["parent_startup_s"])
+                if hdr_errs := res.get("header_errors"):
+                    self.ready_info["header_errors"] = hdr_errs
+                return res
+            return {"ok": False, "error": "remote execution exceeded sync retries"}
+        except TimeoutError:
+            return {
+                "ok": False,
+                "status": "timeout",
+                "error": f"Remote request timed out after {timeout:.1f}s",
+                "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"remote execution failed: {exc}"}
+
+    def close(self) -> None:
+        self._alive = False
+
+
+class RemoteEngine:
+    """`Engine` forwarding worker execution over SSH (or a Unix domain socket) to `remote_server`."""
+
+    name = "remote"
+
+    def __init__(self, target: str | None = None, *, ssh_cmd: str | None = None) -> None:
+        resolved = (target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
+        if not resolved:
+            raise RuntimeError("LEANBOOST_ENGINE=remote requires LEANBOOST_REMOTE=<ssh-host> (or unix:///path/to/sock)")
+        self.transport = RemoteTransport(
+            resolved,
+            ssh_cmd=ssh_cmd,
+            remote_engine_mode=os.environ.get("LEANBOOST_REMOTE_BACKEND", "auto"),
+        )
+
+    def start(self, spec: WorkerSpec) -> RemoteWorker:
+        toolchain, lake_manifest, cone = collect_project_cone(spec)
+        return RemoteWorker(
+            spec,
+            self.transport,
+            toolchain=toolchain,
+            lake_manifest=lake_manifest,
+            cone=cone,
+        )
+
+    def close(self) -> None:
+        self.transport.close()
+
+
+_REMOTE_SETUP_PY = """\
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+toolchain_req = sys.argv[1]
+home = Path.home()
+elan_bin = home / ".elan" / "bin" / "elan"
+if not elan_bin.is_file():
+    installer = home / "tmp" / "elan-init.sh"
+    installer.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["curl", "-sSf", "https://elan.lean-lang.org/elan-init.sh", "-o", str(installer)], check=True)
+    subprocess.run(["sh", str(installer), "-y", "--default-toolchain", "none"], check=True)
+    installer.unlink(missing_ok=True)
+
+if toolchain_req:
+    subprocess.run([str(elan_bin), "toolchain", "install", toolchain_req], check=True)
+
+kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
+fc = shutil.which("firecracker")
+print(json.dumps({"ok": True, "elan": str(elan_bin), "toolchain": toolchain_req, "kvm": kvm, "firecracker": fc}))
+"""
+
+
+def cli_remote(args: argparse.Namespace) -> int:
+    target = (args.target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
+    if not target:
+        print("leanboost-remote: specify an SSH target or set LEANBOOST_REMOTE", file=sys.stderr)
+        return 2
+
+    root = _resolve_root(args.root)
+    cmd = args.remote_cmd
+    transport = RemoteTransport(target, ssh_cmd=args.ssh, remote_engine_mode=args.engine)
+    try:
+        if cmd == "setup":
+            toolchain = ""
+            lake_manifest = None
+            if root is not None:
+                if (root / "lean-toolchain").is_file():
+                    toolchain = (root / "lean-toolchain").read_text(encoding="utf-8").strip()
+                if (root / "lake-manifest.json").is_file():
+                    lake_manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
+
+            if not transport.is_direct_unix:
+                base = _ssh_base_cmd(args.ssh)
+                proc = subprocess.run(
+                    [*base, "-o", "BatchMode=yes", transport.ssh_host, "python3", "-", toolchain],
+                    input=_REMOTE_SETUP_PY,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    print(f"leanboost-remote setup failed:\n{proc.stderr or proc.stdout}", file=sys.stderr)
+                    return 1
+
+            _, health = transport.request_json("GET", "/health", timeout=30.0)
+            manifest_res = None
+            if toolchain and lake_manifest:
+                _, manifest_res = transport.request_json(
+                    "POST",
+                    "/api/v1/manifests/ensure",
+                    {"toolchain": toolchain, "lake_manifest": lake_manifest, "bootstrap": True, "native": True},
+                    timeout=900.0,
+                )
+            out = {"ok": True, "target": target, "health": health, "manifest": manifest_res}
+            if args.json:
+                print(json.dumps(out))
+            else:
+                print(
+                    f"remote ready ({target}): engine={health.get('engine')}, "
+                    f"budget={health.get('memory_budget_mib')} MiB, max_open={health.get('max_open')}"
+                )
+                if manifest_res:
+                    print(f"manifest {manifest_res.get('manifest_id')}: {manifest_res.get('status')} (native={manifest_res.get('native')})")
+            return 0
+
+        if cmd == "status":
+            _, health = transport.request_json("GET", "/health", timeout=15.0)
+            if args.json:
+                print(json.dumps(health))
+            else:
+                print(json.dumps(health, indent=2))
+            return 0 if health.get("ok") else 1
+
+        if cmd == "stop":
+            with contextlib.suppress(Exception):
+                transport.request_json("POST", "/api/v1/quit", {}, timeout=10.0)
+            if args.json:
+                print(json.dumps({"ok": True, "stopped": True}))
+            else:
+                print(f"stopped remote server on {target}")
+            return 0
+
+        if cmd == "tunnel":
+            if transport.is_direct_unix:
+                print("leanboost-remote tunnel requires an SSH target", file=sys.stderr)
+                return 2
+            remote_sock = transport._ensure_remote_deployed()
+            base = _ssh_base_cmd(args.ssh)
+            bind_spec = f"127.0.0.1:{args.port}:{remote_sock}"
+            print(f"forwarding http://127.0.0.1:{args.port} -> {transport.ssh_host}:{remote_sock} (Ctrl+C to stop)", file=sys.stderr)
+            return subprocess.call(
+                [
+                    *base,
+                    "-N",
+                    "-o",
+                    "ExitOnForwardFailure=yes",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-L",
+                    bind_spec,
+                    transport.ssh_host,
+                ]
+            )
+    finally:
+        transport.close()
+    return 2

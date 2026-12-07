@@ -305,7 +305,9 @@ class TestDefaultEngine(unittest.TestCase):
     def test_local_by_default_and_unknown_names_are_refused(self) -> None:
         with patch.dict(os.environ, {"LEANBOOST_ENGINE": "local"}):
             self.assertEqual(default_engine().name, "local")
-        with patch.dict(os.environ, {"LEANBOOST_ENGINE": "firecracker"}), self.assertRaises(RuntimeError):
+        with patch.dict(os.environ, {"LEANBOOST_ENGINE": "firecracker"}):
+            self.assertEqual(default_engine().name, "firecracker")
+        with patch.dict(os.environ, {"LEANBOOST_ENGINE": "unknown-engine"}), self.assertRaises(RuntimeError):
             default_engine()
 
 

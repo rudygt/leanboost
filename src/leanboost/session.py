@@ -65,18 +65,41 @@ def _build_id() -> str:
 BUILD_ID = _build_id()
 
 
+def _cgroup_dirs() -> list[Path]:
+    """The process's cgroup v2 directory and every ancestor up to `/sys/fs/cgroup`."""
+    root = Path("/sys/fs/cgroup")
+    dirs: list[Path] = []
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0":
+                rel = parts[2].strip().lstrip("/")
+                cur = (root / rel) if rel else root
+                while True:
+                    if cur not in dirs:
+                        dirs.append(cur)
+                    if cur == root or cur.parent == cur:
+                        break
+                    cur = cur.parent
+    if root not in dirs:
+        dirs.append(root)
+    return dirs
+
+
 def machine_memory_kib() -> int:
-    """Physical memory (`MemTotal`), or the cgroup's memory limit when this runs in a smaller container."""
+    """Physical memory (`MemTotal`), bounded by the tightest cgroup v2 `memory.max` in the process's hierarchy."""
     total = 0
     with contextlib.suppress(OSError, ValueError):
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemTotal:"):
                 total = int(line.split()[1])
                 break
-    with contextlib.suppress(OSError, ValueError):
-        limit = Path("/sys/fs/cgroup/memory.max").read_text().strip()
-        if limit != "max":
-            total = min(total, int(limit) // 1024) if total else int(limit) // 1024
+    for cg in _cgroup_dirs():
+        with contextlib.suppress(OSError, ValueError):
+            limit = (cg / "memory.max").read_text().strip()
+            if limit and limit != "max":
+                lim_kib = int(limit) // 1024
+                total = min(total, lim_kib) if total else lim_kib
     return total
 
 _IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]+)")
@@ -1335,6 +1358,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fidelity.add_argument("--session-dir", default=None)
     p_fidelity.add_argument("--json", action="store_true")
 
+    p_remote = sub.add_parser("remote", help="Manage an SSH-forwarded remote execution server (setup, status, stop, tunnel)")
+    p_remote.add_argument("remote_cmd", choices=("setup", "status", "stop", "tunnel"))
+    p_remote.add_argument("target", nargs="?", default=None, help="SSH target (or LEANBOOST_REMOTE)")
+    p_remote.add_argument("--ssh", default=None, help="SSH command/flags override (or LEANBOOST_REMOTE_SSH)")
+    p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
+    p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
+    p_remote.add_argument("--root", default=None)
+    p_remote.add_argument("--json", action="store_true")
+
     return ap
 
 
@@ -1380,6 +1412,10 @@ def main(argv: list[str] | None = None) -> int:
         from .fidelity import cli_fidelity
 
         return cli_fidelity(args)
+    if args.cmd == "remote":
+        from .remote_engine import cli_remote
+
+        return cli_remote(args)
     return 2
 
 
