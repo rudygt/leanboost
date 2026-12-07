@@ -40,6 +40,37 @@ _FILE_SHA_CACHE: dict[tuple[int, int, int, int], str] = {}
 _SOURCE_IMPORTS_CACHE: dict[tuple[str, int, int], tuple[str, ...]] = {}
 
 
+# Run with `python3 -` on the server by `remote stop` when its socket is not forwarded. It signals the PID in
+# `remote.pid` only if that process is still the server: after a crash or reboot the PID may be another process.
+REMOTE_STOP_SCRIPT = (
+    "import http.client,json,os,signal,socket,sys,time\n"
+    "from pathlib import Path\n"
+    "sdir=Path(os.environ.get('LEANBOOST_REMOTE_DIR') or Path.home()/'.cache/leanboost/remote')\n"
+    "sock=sdir/'server.sock'\n"
+    "if sock.exists():\n"
+    "  class U(http.client.HTTPConnection):\n"
+    "    def connect(self): s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(5); s.connect(str(sock)); self.sock=s\n"
+    "  try:\n"
+    "    c=U('localhost'); hdrs={'Content-Type':'application/json'}\n"
+    "    tok=os.environ.get('LEANBOOST_REMOTE_TOKEN') or os.environ.get('LEAN_SERVER_API_KEY')\n"
+    "    if tok: hdrs['Authorization']=f'Bearer {tok.strip()}'\n"
+    "    c.request('POST','/api/v1/quit',body=b'{}',headers=hdrs); c.getresponse().read()\n"
+    "  except Exception: pass\n"
+    "pidf=sdir/'remote.pid'\n"
+    "if pidf.is_file():\n"
+    "  try:\n"
+    "    pid=int(pidf.read_text().strip())\n"
+    "    cmd=Path(f'/proc/{pid}/cmdline').read_bytes().split(bytes(1))\n"
+    "    if b'leanboost.remote_server' in cmd and b'serve' in cmd:\n"
+    "      for _ in range(50):\n"
+    "        if not Path(f'/proc/{pid}').exists(): break\n"
+    "        time.sleep(0.05)\n"
+    "      else: os.kill(pid, signal.SIGTERM)\n"
+    "  except Exception: pass\n"
+    "print(json.dumps({'ok':True,'stopped':True}))\n"
+)
+
+
 def _sha256_file_cached(path: Path) -> str:
     st = path.stat()
     key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
@@ -861,31 +892,7 @@ def cli_remote(args: argparse.Namespace) -> int:
                     print(f"leanboost-remote stop failed: {exc}", file=sys.stderr)
                     return 1
             else:
-                stop_py = (
-                    "import http.client,json,os,signal,socket,sys,time\n"
-                    "from pathlib import Path\n"
-                    "sdir=Path(os.environ.get('LEANBOOST_REMOTE_DIR') or Path.home()/'.cache/leanboost/remote')\n"
-                    "sock=sdir/'server.sock'\n"
-                    "if sock.exists():\n"
-                    "  class U(http.client.HTTPConnection):\n"
-                    "    def connect(self): s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.settimeout(5); s.connect(str(sock)); self.sock=s\n"
-                    "  try:\n"
-                    "    c=U('localhost'); hdrs={'Content-Type':'application/json'}\n"
-                    "    tok=os.environ.get('LEANBOOST_REMOTE_TOKEN') or os.environ.get('LEAN_SERVER_API_KEY')\n"
-                    "    if tok: hdrs['Authorization']=f'Bearer {tok.strip()}'\n"
-                    "    c.request('POST','/api/v1/quit',body=b'{}',headers=hdrs); c.getresponse().read()\n"
-                    "  except Exception: pass\n"
-                    "pidf=sdir/'remote.pid'\n"
-                    "if pidf.is_file():\n"
-                    "  try:\n"
-                    "    pid=int(pidf.read_text().strip())\n"
-                    "    for _ in range(50):\n"
-                    "      if not Path(f'/proc/{pid}').exists(): break\n"
-                    "      time.sleep(0.05)\n"
-                    "    else: os.kill(pid, signal.SIGTERM)\n"
-                    "  except Exception: pass\n"
-                    "print(json.dumps({'ok':True,'stopped':True}))\n"
-                )
+                stop_py = REMOTE_STOP_SCRIPT
                 proc = subprocess.run(
                     [*transport._ssh_cmd_prefix(), "-o", "BatchMode=yes", transport.ssh_host, "python3", "-"],
                     input=stop_py,

@@ -779,7 +779,10 @@ class RemoteSessionHub:
                 continue
             evicted.append(self._workers.pop(k))
             total -= sizes[k]
-        return evicted, (self.memory_budget_kib > 0 and total > self.memory_budget_kib)
+        # Restart `keep` only when it alone is over the budget: a busy worker's memory cannot be freed now,
+        # and restarting a worker that fits would only make it cold.
+        keep_kib = next((sizes[k] for k, w in self._workers.items() if w is keep), 0)
+        return evicted, (self.memory_budget_kib > 0 and keep_kib > self.memory_budget_kib)
 
     def _acquire_worker(
         self,

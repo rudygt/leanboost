@@ -280,6 +280,10 @@ class SocketSessionClient:
                     self._reset()
                     if attempt == 1:
                         raise ConnectionError(str(exc)) from exc
+                except BaseException:
+                    # A timeout or a half-read frame leaves a late reply on the stream: never reuse it.
+                    self._reset()
+                    raise
             raise ConnectionError("worker RPC failed")
 
     def upload_bundle(
@@ -423,12 +427,12 @@ class UnixSocketWorker:
         try:
             return self.client.rpc(req, timeout=timeout + 10.0)
         except TimeoutError:
-            # Parent hung while elaborating prefix; close client and kill worker so pool starts a fresh one.
-            self.client.close()
+            # Parent hung while elaborating prefix; kill the worker so the pool starts a fresh one.
             if self.proc is not None:
                 self.proc.kill()
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     self.proc.wait(timeout=2.0)
+            self.client.close()
             return {
                 "ok": False,
                 "status": "timeout",
@@ -953,6 +957,8 @@ class LazyFirecrackerWorker:
                     native=self.native,
                 )
             except Exception as exc:  # noqa: BLE001 - the builder still works: keep answering from it
+                if self._closed:
+                    return  # close() killed the builder mid-snapshot: a shutdown, not a snapshot failure
                 engine._record_snapshot_error(exc)
                 with contextlib.suppress(Exception):
                     fc_api(builder.api_sock, "PATCH", "/vm", {"state": "Resumed"})

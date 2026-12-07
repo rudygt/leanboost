@@ -2047,12 +2047,14 @@ def envHeaderConfig : IO HeaderConfig := do
 
 unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
   let defer := (← IO.getEnv "LEANBOOST_DEFER_HEADER") == some "1"
-  let mut sess? : Option ReadySession := none
+  -- Refs, not `let mut`: `do` drops `let mut` changes made inside a `try` that throws, and each connection
+  -- runs inside one, so a connection error used to forget the session (and a pending quit).
+  let sessRef ← IO.mkRef (none : Option ReadySession)
   if !defer then
     let s ← initSession (← envHeaderConfig)
     IO.println s!"READY {s.readyJson.compress}"
     (← IO.getStdout).flush
-    sess? := some s
+    sessRef.set (some s)
   else
     IO.println s!"LISTENING {listenInfo.compress}"
     (← IO.getStdout).flush
@@ -2061,10 +2063,10 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
   let tmpBase := (← IO.getEnv "TMPDIR").getD "/tmp"
   let nextId ← IO.mkRef 1
   let stateRef ← IO.mkRef ({} : SessionMut)
-  let mut reqSeq : Nat := 0
-  let mut quitAll := false
+  let reqSeqRef ← IO.mkRef (0 : Nat)
+  let quitRef ← IO.mkRef false
 
-  while !quitAll do
+  while !(← quitRef.get) do
     let cfd? ← try
       let fd ← leanboostSockAccept listenFd
       pure (some fd)
@@ -2075,7 +2077,7 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
     let some cfd := cfd? | continue
     try
       let mut connOpen := true
-      while connOpen && !quitAll do
+      while connOpen && !(← quitRef.get) do
         let msg ← try leanboostFdReadMsg cfd catch _ => pure ""
         if msg.isEmpty then
           connOpen := false
@@ -2087,14 +2089,14 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
             let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
             let op := str "op"
             if op == "ping" then
-              let stateStr := if sess?.isSome then "ready" else "preimport"
+              let stateStr := if (← sessRef.get).isSome then "ready" else "preimport"
               leanboostFdWriteMsg cfd (Json.mkObj [
                 ("ok", Json.bool true), ("state", Json.str stateStr), ("pid", toJson pid.toNat)]).compress
             else if op == "quit" then
               leanboostFdWriteMsg cfd (Json.mkObj [("ok", Json.bool true), ("bye", Json.bool true)]).compress
-              quitAll := true
+              quitRef.set true
             else if op == "upload_bundle" then
-              if sess?.isSome then
+              if (← sessRef.get).isSome then
                 leanboostFdWriteMsg cfd (Json.mkObj [
                   ("ok", Json.bool false), ("error", Json.str "upload_bundle is only allowed before init_header")]).compress
                 connOpen := false
@@ -2114,7 +2116,7 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
                     ("ok", Json.bool false), ("error", Json.str ex.toString)]).compress
                   connOpen := false
             else if op == "init_header" then
-              if sess?.isSome then
+              if (← sessRef.get).isSome then
                 leanboostFdWriteMsg cfd (Json.mkObj [
                   ("ok", Json.bool false), ("error", Json.str "header already initialized")]).compress
               else
@@ -2135,18 +2137,18 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
                     fullImports := (reqJson.getObjValAs? Bool "full_imports").toOption.getD false
                   }
                   let s ← initSession cfg
-                  sess? := some s
+                  sessRef.set (some s)
                   leanboostFdWriteMsg cfd s.readyJson.compress
                 catch ex =>
                   leanboostFdWriteMsg cfd (Json.mkObj [
                     ("ok", Json.bool false), ("error", Json.str ex.toString)]).compress
             else
-              match sess? with
+              match ← sessRef.get with
               | none =>
                 leanboostFdWriteMsg cfd (Json.mkObj [
                   ("ok", Json.bool false), ("error", Json.str "worker is in preimport state; call init_header first")]).compress
               | some sess =>
-                reqSeq := reqSeq + 1
+                let reqSeq ← reqSeqRef.modifyGet fun n => (n + 1, n + 1)
                 let respPath := System.FilePath.mk s!"{tmpBase}/leanboost_sresp_{pid}_{reqSeq}.json"
                 let t0 ← IO.monoNanosNow
                 let ack ← dispatchRequest sess stateRef nextId reqJson respPath
@@ -2201,6 +2203,9 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
                     postWaitMaintenance stateRef nextId cpid waitStatus readyCheck
     catch ex =>
       IO.eprintln s!"serveSocket connection error: {ex}"
+      -- A forked child that throws must exit, not fall back into this loop as a second server.
+      if (← IO.Process.getPID) != pid then
+        leanboostExitNow 1
     finally
       try leanboostFdClose cfd catch _ => pure ()
       leanboostReapAny

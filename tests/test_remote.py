@@ -602,6 +602,117 @@ class TestRemoteHardening(unittest.TestCase):
             w.close()
             self.assertTrue(b.killed)
 
+            # close() during the snapshot (eviction, shutdown) kills the builder: not a snapshot error.
+            eng = FakeEngine(fail=True)
+            b = FakeBuilder()
+            w = fe.LazyFirecrackerWorker(engine=eng, spec=spec, builder=b, ctx=ctx)  # type: ignore[arg-type]
+            eng._snapshot_lazy = lambda builder, ctx: (w.close(), eng.__class__._snapshot_lazy(eng, builder, ctx))  # type: ignore[method-assign]
+            with patch.object(fe, "fc_api") as fc_api:
+                w.execute({"op": "check"})
+                wait_for(lambda: eng.snapshots == 1)
+                with w._lock:  # the snapshot thread has finished
+                    pass
+                fc_api.assert_not_called()
+            self.assertEqual(eng.errors, [])
+            self.assertFalse(w.alive())
+
+    def test_socket_client_never_reads_the_reply_of_a_timed_out_request(self) -> None:
+        import socket
+        import struct
+
+        from leanboost.firecracker_engine import SocketSessionClient, _recv_exact
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-stale-") as td:
+            sp = Path(td) / "w.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sp))
+            srv.listen(4)
+
+            def handle(c: socket.socket) -> None:
+                with c:
+                    while True:
+                        try:
+                            (n,) = struct.unpack("!I", _recv_exact(c, 4))
+                            req = json.loads(_recv_exact(c, n))
+                        except Exception:  # noqa: BLE001
+                            return
+                        time.sleep(0.4 if req["id"] == "A" else 0.0)
+                        raw = json.dumps({"reply_to": req["id"]}).encode()
+                        with contextlib.suppress(OSError):
+                            c.sendall(struct.pack("!I", len(raw)) + raw)
+
+            def serve() -> None:
+                while True:
+                    try:
+                        c, _ = srv.accept()
+                    except OSError:
+                        return
+                    threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+            threading.Thread(target=serve, daemon=True).start()
+            client = SocketSessionClient(sp)
+            try:
+                with self.assertRaises(TimeoutError):
+                    client.rpc({"id": "A"}, timeout=0.1)
+                time.sleep(0.5)  # A's late reply has reached the old connection
+                self.assertEqual(client.rpc({"id": "B"}, timeout=2.0), {"reply_to": "B"})
+            finally:
+                client.close()
+                srv.close()
+
+    def test_memory_budget_keeps_a_warm_worker_that_fits_while_another_is_busy(self) -> None:
+        class Sized:
+            def __init__(self, kib: int) -> None:
+                self.kib = kib
+
+            def parent_dirty_kib(self) -> int:
+                return self.kib
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-budget-") as td:
+            hub = RemoteSessionHub(Path(td) / "srv", engine=UnixSocketEngine())
+            try:
+                hub.memory_budget_kib = 1000
+                a, b, c = Sized(600), Sized(600), Sized(1200)
+                hub._workers.update({"a": a, "b": b})
+                hub._busy_workers[id(b)] = 1
+                # b is busy, so nothing can be freed; a fits the budget alone, so it stays warm.
+                self.assertEqual(hub._evict_over_budget(a), ([], False))
+                hub._busy_workers.clear()
+                self.assertEqual(hub._evict_over_budget(a), ([b], False))
+                # A worker that alone is over the budget is restarted to give its memory back.
+                hub._workers["c"] = c
+                self.assertEqual(hub._evict_over_budget(c), ([a], True))
+            finally:
+                hub._workers.clear()
+                hub.close()
+
+    def test_remote_stop_script_signals_only_the_server(self) -> None:
+        import sys
+
+        from leanboost.remote_engine import REMOTE_STOP_SCRIPT
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-stop-") as td:
+            env = dict(os.environ, LEANBOOST_REMOTE_DIR=td)
+            other = subprocess.Popen(["sleep", "30"])
+            server = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)", "-m", "leanboost.remote_server", "serve"]
+            )
+            try:
+                # A stale remote.pid naming an unrelated process (after a crash or reboot) must not be signalled.
+                for proc, survives in ((other, True), (server, False)):
+                    Path(td, "remote.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+                    out = subprocess.run(
+                        [sys.executable, "-"], input=REMOTE_STOP_SCRIPT, text=True, capture_output=True, env=env, timeout=30
+                    )
+                    self.assertIn('"stopped": true', out.stdout)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=2.0)
+                    self.assertEqual(proc.poll() is None, survives)
+            finally:
+                for proc in (other, server):
+                    proc.kill()
+                    proc.wait()
+
     def test_firecracker_context_snapshot_lru_prunes_oldest_and_keeps_preimport(self) -> None:
         from leanboost.firecracker_engine import FirecrackerEngine
 
@@ -1176,6 +1287,43 @@ class TestReviewRegressions(unittest.TestCase):
             t3.join(timeout=5.0)
 
     @unittest.skipUnless(_has_lean(), "Lean toolchain not installed")
+    def test_socket_worker_survives_a_failed_reply_and_a_failing_child_exits(self) -> None:
+        import struct
+
+        sysroot = find_lean_sysroot()
+        check = {"op": "check", "rel_path": "C.lean", "cache_key": "c", "text": "def x := 1\n", "allow_empty_header": True}
+        spec = WorkerSpec(sysroot=sysroot, lean_path=(), header_src="", init_rel_path="Reg.lean", module_name="Reg", package_name="")
+        with tempfile.TemporaryDirectory(prefix="leanboost-worker-n2-") as td:
+            child_tmp = Path(td) / "tmp"
+            child_tmp.mkdir()
+            with patch.dict(os.environ, {"TMPDIR": str(child_tmp)}):
+                worker = UnixSocketEngine().start(spec)
+            try:
+
+                # The client leaves before a reply on the connection that ran init_header, so the worker's write
+                # fails. The session must survive it: it used to live in a `let mut` that Lean drops when the
+                # per-connection `try` throws, and every later request got "worker is in preimport state".
+                sock = worker.client._connect(5.0)  # the persistent connection init_header ran on
+                raw = json.dumps(dict(check, timeout=8)).encode()
+                sock.sendall(struct.pack("!I", len(raw)) + raw)
+                worker.client.close()
+                time.sleep(1.5)
+                res = worker.execute(check, timeout=30.0)
+                self.assertTrue(res.get("ok"), res)
+
+                # A forked child that cannot write its response must exit: the request fails at once as a crash,
+                # instead of waiting out its timeout while the child serves the socket as a second server.
+                os.chmod(child_tmp, 0o555)
+                t0 = time.monotonic()
+                res = worker.execute(dict(check, cache_key="c2"), timeout=8.0)
+                self.assertEqual(res.get("status"), "crash", res)
+                self.assertLess(time.monotonic() - t0, 6.0)
+                os.chmod(child_tmp, 0o755)
+                self.assertTrue(worker.execute(dict(check, cache_key="c3"), timeout=30.0).get("ok"))
+            finally:
+                os.chmod(child_tmp, 0o755)
+                worker.close()
+
     def test_socket_worker_resilience_kimina_parity_and_trymany_cleanup(self) -> None:
         import socket as _socket
 
