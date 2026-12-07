@@ -12,12 +12,21 @@ open Lean Elab
 
 @[extern "leanboost_fork"] opaque leanboostFork : IO UInt32
 @[extern "leanboost_waitpid"] opaque leanboostWaitpid (pid : UInt32) : IO UInt32
+@[extern "leanboost_waitpid_timeout"] opaque leanboostWaitpidTimeout (pid : UInt32) (timeoutMs : UInt32) : IO UInt32
 @[extern "leanboost_exit"] opaque leanboostExitNow (code : UInt32) : IO Unit
 @[extern "leanboost_reset_task_manager"] opaque leanboostResetTaskManager : IO Unit
 @[extern "leanboost_seal_heap"] opaque leanboostSealHeap : IO Bool
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeep (env : @& Environment) : IO UInt64
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeepAll (envs : @& Array Environment) : IO UInt64
 @[extern "leanboost_stdin_ready"] opaque leanboostStdinReady : IO Bool
+@[extern "leanboost_fd_ready"] opaque leanboostFdReady (fd : UInt32) : IO Bool
+@[extern "leanboost_vsock_listen"] opaque leanboostVsockListen (port : UInt32) : IO UInt32
+@[extern "leanboost_unix_listen"] opaque leanboostUnixListen (path : @& String) : IO UInt32
+@[extern "leanboost_sock_accept"] opaque leanboostSockAccept (listenFd : UInt32) : IO UInt32
+@[extern "leanboost_fd_read_msg"] opaque leanboostFdReadMsg (fd : UInt32) : IO String
+@[extern "leanboost_fd_write_msg"] opaque leanboostFdWriteMsg (fd : UInt32) (s : @& String) : IO Unit
+@[extern "leanboost_fd_close"] opaque leanboostFdClose (fd : UInt32) : IO Unit
+@[extern "leanboost_recv_bundle"] opaque leanboostRecvBundle (fd : UInt32) (count : UInt32) (destDir : @& String) : IO UInt64
 
 namespace LeanBoostSession
 
@@ -362,7 +371,7 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
 /-- The command holding a `goals`/`try` target, elaborated in the parent with info trees. Requests
 at any line of the same unchanged command, from the same checkpoint, reuse it. -/
 structure TargetElab where
-  relPath   : String
+  cacheKey  : String
   prevId    : Nat
   startByte : Nat
   cmdSlice  : String
@@ -449,9 +458,9 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     staleProofs }
   return (cp, step.trees)
 
-def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (relPath : String) (prevId : Nat)
+def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (cacheKey : String) (prevId : Nat)
     (envBefore : Environment) (cp : CmdCheckpoint) (trees : List InfoTree) : TargetElab :=
-  { relPath, prevId, startByte := cp.startByte, cmdSlice := cp.cmdSlice, envBefore, trees, diags := cp.diags
+  { cacheKey, prevId, startByte := cp.startByte, cmdSlice := cp.cmdSlice, envBefore, trees, diags := cp.diags
     startLine := (ictx.fileMap.toPosition ⟨cp.startByte⟩).line, endLine := cp.endLine }
 
 structure SyncResult where
@@ -475,7 +484,7 @@ from the result (its child, the tail job, a `goals`/`try` target): before one wo
 the first such state on are dropped and elaborated again. -/
 def syncCheckpoints
     (ictx : Parser.InputContext)
-    (fullText relPath : String)
+    (fullText cacheKey : String)
     (hdrParser : Parser.ModuleParserState)
     (baseCmdState : Command.State)
     (versions : Array FileCache)
@@ -533,7 +542,7 @@ def syncCheckpoints
     let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate stale nextId
     let hasErr := cp.diags.any (·.severity == "error")
     if target?.isNone || (hasErr && !targetHasErr) then
-      target? := some (TargetElab.ofCheckpoint ictx relPath prevId cstate.env cp trees)
+      target? := some (TargetElab.ofCheckpoint ictx cacheKey prevId cstate.env cp trees)
       targetHasErr := hasErr
     let first := added == 0
     cps := cps.push cp
@@ -556,7 +565,7 @@ reuses it, and it becomes the `goals`/`try` target. -/
 structure TailJob where
   pid      : UInt32
   forkedAt : Nat
-  relPath  : String
+  cacheKey : String
   text     : String
   ictx     : Parser.InputContext
   pstate   : Parser.ModuleParserState
@@ -997,14 +1006,95 @@ def runCheckChild
   ]
   leanboostExitNow 0
 
-def elaborateTarget (ictx : Parser.InputContext) (fullText relPath : String) (prevId : Nat)
+def runKiminaChild
+    (ictx : Parser.InputContext)
+    (pstate0 : Parser.ModuleParserState)
+    (cstate0 : Command.State)
+    (prefixDiags : Array DiagEntry)
+    (infotreeMode : String)
+    (respPath : System.FilePath) : IO Unit := do
+  leanboostResetTaskManager
+  let t0 ← IO.monoNanosNow
+  let mut pstate := pstate0
+  let mut cstate := cstate0
+  let mut allDiags := prefixDiags
+  let mut allTrees : List InfoTree := []
+  while true do
+    let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+    allDiags := allDiags ++ step.diags
+    allTrees := allTrees ++ step.trees
+    pstate := step.parserAfter
+    cstate := cleanStateForCache step.stateAfter
+    if step.isTerm then
+      break
+  let cands := collectCandidates allTrees
+  let mut seenSorries : Std.HashSet (Nat × Nat × Nat × Nat) := {}
+  let mut sorries : Array Json := #[]
+  let mut sIdx : Nat := 0
+  for c in cands do
+    if c.isSorry && !c.info.goalsBefore.isEmpty then
+      let span := (c.startLine, c.startCol, c.endLine, c.endCol)
+      if !seenSorries.contains span then
+        seenSorries := seenSorries.insert span
+        let gs ← formatGoalsBefore c
+        let goalTxt := String.intercalate "\n\n" gs.toList
+        sorries := sorries.push <| Json.mkObj [
+          ("pos", Json.mkObj [("line", toJson c.startLine), ("column", toJson c.startCol)]),
+          ("endPos", Json.mkObj [("line", toJson c.endLine), ("column", toJson c.endCol)]),
+          ("goal", Json.str goalTxt),
+          ("proofState", toJson sIdx)
+        ]
+        sIdx := sIdx + 1
+  let wantTactics := !infotreeMode.isEmpty && infotreeMode != "none"
+  let wantAllTactics := infotreeMode == "full" || infotreeMode == "original"
+  let mut seenTacs : Std.HashSet (Nat × Nat × Nat × Nat) := {}
+  let mut tactics : Array Json := #[]
+  if wantTactics then
+    for c in cands do
+      if (wantAllTactics || c.substantive) && !c.info.goalsBefore.isEmpty then
+        let span := (c.startLine, c.startCol, c.endLine, c.endCol)
+        if !seenTacs.contains span then
+          seenTacs := seenTacs.insert span
+          let gs ← formatGoalsBefore c
+          let tacStr := Format.pretty (← c.info.pp c.ctx)
+          tactics := tactics.push <| Json.mkObj [
+            ("pos", Json.mkObj [("line", toJson c.startLine), ("column", toJson c.startCol)]),
+            ("endPos", Json.mkObj [("line", toJson c.endLine), ("column", toJson c.endCol)]),
+            ("goals", Json.str (String.intercalate "\n\n" gs.toList)),
+            ("tactic", Json.str tacStr)
+          ]
+  let msgs := allDiags.map fun d => Json.mkObj [
+    ("severity", Json.str d.severity),
+    ("pos", Json.mkObj [("line", toJson d.line), ("column", toJson d.col)]),
+    ("endPos", Json.mkObj [("line", toJson d.endLine), ("column", toJson d.endCol)]),
+    ("data", Json.str d.message)
+  ]
+  let t1 ← IO.monoNanosNow
+  let hasErr := allDiags.any (fun d => d.severity == "error")
+  let mut respFields : List (String × Json) := [
+    ("env", toJson (0 : Nat)),
+    ("messages", Json.arr msgs),
+    ("sorries", Json.arr sorries)
+  ]
+  if wantTactics then
+    respFields := respFields ++ [("tactics", Json.arr tactics)]
+  writeResponse respPath <| Json.mkObj [
+    ("ok", Json.bool (!hasErr)),
+    ("has_errors", Json.bool hasErr),
+    ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
+    ("response", Json.mkObj respFields),
+    ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
+  ]
+  leanboostExitNow 0
+
+def elaborateTarget (ictx : Parser.InputContext) (fullText cacheKey : String) (prevId : Nat)
     (pstate : Parser.ModuleParserState) (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) :
     IO (Option TargetElab) := do
   let (stx, _, _) := peekNextCommand ictx pstate cstate
   if Parser.isTerminalCommand stx then
     return none
   let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate staleProofs nextId
-  return some (TargetElab.ofCheckpoint ictx relPath prevId cstate.env cp trees)
+  return some (TargetElab.ofCheckpoint ictx cacheKey prevId cstate.env cp trees)
 
 def runGoalsChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
     (respPath : System.FilePath) : IO Unit := do
@@ -1390,41 +1480,43 @@ def storeVersions (caches : Array (String × Array FileCache)) (maxFiles : Nat) 
   let caches := (caches.filter (·.1 != relPath)).push (relPath, vs)
   caches.extract (caches.size - maxFiles) caches.size
 
-end LeanBoostSession
+structure HeaderConfig where
+  headerSrc    : String
+  initFileName : String := "<header>"
+  mainModName  : Name := .anonymous
+  pkgId?       : Option PkgId := none
+  rawOpts      : Options := {}
+  fullImports  : Bool := false
 
-open LeanBoostSession
+structure ReadySession where
+  baseEnv      : Environment
+  baseSpec     : HeaderSpec
+  headerDiags  : Array DiagEntry
+  baseCmdState : Command.State
+  allowSplice  : Bool
+  readyJson    : Json
 
-unsafe def main (_ : List String) : IO Unit := do
-  initSearchPath (← findSysroot)
-  enableInitializersExecution
+structure SessionMut where
+  fileCaches       : Array (String × Array FileCache) := #[]
+  target?          : Option TargetElab := none
+  tailJob?         : Option TailJob := none
+  toMark           : Array Environment := #[]
+  unsealedAdvances : Nat := 0
 
-  let headerFile ← match ← IO.getEnv "LEANBOOST_HEADER_FILE" with
-    | some p => pure (System.FilePath.mk p)
-    | none => throw <| IO.userError "LEANBOOST_HEADER_FILE is required"
-  let headerSrc ← IO.FS.readFile headerFile
-  let initFileName := (← IO.getEnv "LEANBOOST_FILE_NAME").getD "<header>"
-  let mainModName := ((← IO.getEnv "LEANBOOST_MODULE_NAME").getD "").toName
-  let pkgId? : Option PkgId := match ← IO.getEnv "LEANBOOST_PACKAGE" with
-    | some p => if p.isEmpty then none else some p
-    | none => none
-  let rawOpts := match Json.parse ((← IO.getEnv "LEANBOOST_OPTIONS").getD "{}") with
-    | .ok j => rawOptionsFromJson j
-    | .error _ => {}
-
+unsafe def initSession (cfg : HeaderConfig) : IO ReadySession := do
   let t0 ← IO.monoNanosNow
-  let initCtx := Parser.mkInputContext headerSrc initFileName
+  let initCtx := Parser.mkInputContext cfg.headerSrc cfg.initFileName
   let (hdrStx, _, hdrParseMsgs) ← Parser.parseHeader initCtx
   let hdrStx : HeaderSyntax := hdrStx
   let baseSpec := makeHeaderSpec hdrStx
-  let fullImports := (← IO.getEnv "LEANBOOST_FULL_IMPORTS") == some "1"
-  let importArts ← if fullImports then pure ({} : NameMap ImportArtifacts) else buildImportArts hdrStx
+  let importArts ← if cfg.fullImports then pure ({} : NameMap ImportArtifacts) else buildImportArts hdrStx
   -- Native code comes only from `LD_PRELOAD` (see `local_engine.py`).
   let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty
-  let hdrOpts := syncOpts rawOpts
+  let hdrOpts := syncOpts cfg.rawOpts
   let initOpts := if native && hdrStx.isModule then Elab.inServer.set hdrOpts true else hdrOpts
   let (baseEnv, hdrElabMsgs) ← processHeader hdrStx.startPos hdrStx.imports hdrStx.isModule hdrOpts
-    initOpts hdrParseMsgs initCtx mainModName pkgId? importArts hdrStx
-  let parentOpts := syncOpts (← Language.Lean.reparseOptions rawOpts)
+    initOpts hdrParseMsgs initCtx cfg.mainModName cfg.pkgId? importArts hdrStx
+  let parentOpts := syncOpts (← Language.Lean.reparseOptions cfg.rawOpts)
   let mut headerDiags : Array DiagEntry := #[]
   for m in hdrElabMsgs.toList do
     headerDiags := headerDiags.push (← messageToDiag m)
@@ -1446,6 +1538,7 @@ unsafe def main (_ : List String) : IO Unit := do
   let pid ← IO.Process.getPID
 
   let readyJson := Json.mkObj [
+    ("ok", Json.bool true),
     ("ready", Json.bool true),
     ("pid", toJson pid.toNat),
     ("is_module", Json.bool hdrStx.isModule),
@@ -1456,27 +1549,433 @@ unsafe def main (_ : List String) : IO Unit := do
     ("marked", toJson marked0),
     ("sealed", Json.bool sealed0)
   ]
-  IO.println s!"READY {readyJson.compress}"
-  (← IO.getStdout).flush
-
   let baseCmdState := cleanStateForCache (Command.mkState baseEnv {} parentOpts)
-  let fileBaseState (modName : Name) : Command.State :=
-    if modName.isAnonymous then baseCmdState
-    else { baseCmdState with env := baseCmdState.env.setMainModule modName }
   let allowSplice := (← IO.getEnv "LEANBOOST_CHECK_EXACT") != some "1"
-  let nextId ← IO.mkRef 1
-  -- Per file, the checkpoints of its last few versions, newest first, for the `maxFiles` files sharing
-  -- this import header that were checked last.
+  return { baseEnv, baseSpec, headerDiags, baseCmdState, allowSplice, readyJson }
+
+def ReadySession.fileBaseState (s : ReadySession) (modName : Name) : Command.State :=
+  if modName.isAnonymous then s.baseCmdState
+  else { s.baseCmdState with env := s.baseCmdState.env.setMainModule modName }
+
+def postWaitMaintenance (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat) (cpid : UInt32) (st : UInt32)
+    (inputReady : IO Bool) : IO Unit := do
+  let maxFiles := 4
+  let tailBudgetNs : Nat := 10_000_000_000
+  let mut stMut ← stateRef.get
+  if let some job := stMut.tailJob? then
+    if job.pid == cpid then
+      stMut := { stMut with tailJob? := none }
+      let ranNs := (← IO.monoNanosNow) - job.forkedAt
+      if st == 0 && ranNs ≤ tailBudgetNs && !(← inputReady) then
+        let vs := cachedVersions stMut.fileCaches job.cacheKey
+        if let some v := vs[0]? then
+          if v.text == job.text && ((v.cps.back?.map (·.id)).getD 0) == job.prevId then
+            if let some (cp, trees) ← elabTail job nextId then
+              stMut := { stMut with
+                fileCaches := storeVersions stMut.fileCaches maxFiles job.cacheKey (vs.set! 0 { v with cps := v.cps.push cp })
+                target? := some (TargetElab.ofCheckpoint job.ictx job.cacheKey job.prevId job.cstate.env cp trees)
+                toMark := stMut.toMark.push cp.stateAfter.env
+                unsealedAdvances := stMut.unsealedAdvances + 1 }
+  if !stMut.toMark.isEmpty && !(← inputReady) then
+    discard <| leanboostMarkDeepAll stMut.toMark
+    stMut := { stMut with toMark := #[] }
+    if stMut.unsealedAdvances >= 8 then
+      discard <| leanboostSealHeap
+      stMut := { stMut with unsealedAdvances := 0 }
+  stateRef.set stMut
+
+def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat)
+    (reqJson : Json) (respPath : System.FilePath) : IO Json := do
   let maxVersions := 3
   let maxFiles := 4
-  let mut fileCaches : Array (String × Array FileCache) := #[]
-  let mut target? : Option TargetElab := none
-  let mut tailJob? : Option TailJob := none
-  -- A tail the check child took longer than this for is not elaborated again in the parent, which
-  -- would hold up the next request for as long.
-  let tailBudgetNs : Nat := 10_000_000_000
-  let mut toMark : Array Environment := #[]
-  let mut unsealedAdvances : Nat := 0
+  let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
+  let op := str "op"
+  let inlineText? := (reqJson.getObjValAs? String "text").toOption
+
+  -- With a `file_path` or inline `text`, a lookup goes through the file's sync below, as a check does.
+  if op == "lookup" && (str "file_path").isEmpty && inlineText?.isNone then
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runLookupChild sess.baseEnv (str "src") respPath
+    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)]
+
+  let filePath := str "file_path"
+  let relPath := str "rel_path" (if filePath.isEmpty then "<snippet>" else filePath)
+  let cacheKey := str "cache_key" relPath
+  let fullText ← match inlineText? with
+    | some txt => pure txt
+    | none =>
+      try
+        pure (← IO.FS.readFile (System.FilePath.mk filePath))
+      catch ex =>
+        return Json.mkObj [("forked", Json.bool false), ("error", Json.str ex.toString)]
+
+  let ictx := Parser.mkInputContext fullText relPath
+  let (hdrCur, hdrParser, hdrParseMsgs) ← Parser.parseHeader ictx
+  if hdrParseMsgs.hasErrors then
+    let mut pdiags : Array DiagEntry := #[]
+    for m in hdrParseMsgs.toList do
+      pdiags := pdiags.push (← messageToDiag m)
+    let msgs := pdiags.map fun d => Json.mkObj [
+      ("severity", Json.str d.severity),
+      ("pos", Json.mkObj [("line", toJson d.line), ("column", toJson d.col)]),
+      ("endPos", Json.mkObj [("line", toJson d.endLine), ("column", toJson d.endCol)]),
+      ("data", Json.str d.message)
+    ]
+    let extra := if op == "kimina_check" then
+      [("response", Json.mkObj [("env", toJson (0 : Nat)), ("messages", Json.arr msgs), ("sorries", Json.arr #[])])]
+    else []
+    writeResponse respPath (Json.mkObj ([
+      ("ok", Json.bool false),
+      ("has_errors", Json.bool true),
+      ("diagnostics", Json.arr (pdiags.map DiagEntry.encodeJson))
+    ] ++ extra))
+    return Json.mkObj [("forked", Json.bool false), ("done", Json.bool true)]
+
+  let curSpec := makeHeaderSpec hdrCur
+  let allowEmptyHdr := (reqJson.getObjValAs? Bool "allow_empty_header").toOption.getD false
+  if curSpec != sess.baseSpec && !(allowEmptyHdr && curSpec.imports.isEmpty && !curSpec.isModule) then
+    return Json.mkObj [("forked", Json.bool false), ("header_changed", Json.bool true)]
+
+  let fileBase := sess.fileBaseState (str "module_name").toName
+  if op == "kimina_check" then
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runKiminaChild ictx hdrParser fileBase sess.headerDiags (str "infotree") respPath
+    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)]
+
+  let freshProfile := op == "profile" && ((reqJson.getObjValAs? Bool "fresh").toOption.getD false)
+  if freshProfile then
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runProfileChild ictx fullText hdrParser fileBase sess.headerDiags #[] respPath
+    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat),
+      ("cached_cmds", toJson 0), ("added_cmds", toJson 0), ("reused_cmds", toJson 0), ("sync_ms", toJson (0.0 : Float))]
+
+  let stMut0 ← stateRef.get
+  let versions := cachedVersions stMut0.fileCaches cacheKey
+  -- `interface` collects transitive axioms from every proof, so it cannot run on `staleProofs` states.
+  let opVersions :=
+    if op == "interface" then
+      versions.map fun v => { v with cps := v.cps.extract 0 ((v.cps.findIdx? (·.staleProofs)).getD v.cps.size) }
+    else
+      versions
+  let opAllowSplice := sess.allowSplice && op != "interface"
+  let targetLine? : Option Nat :=
+    if op == "goals" || op == "try" then (reqJson.getObjValAs? Nat "line").toOption else none
+  let tSync ← IO.monoNanosNow
+  let res ← syncCheckpoints ictx fullText cacheKey hdrParser fileBase opVersions targetLine? opAllowSplice nextId
+  let tSynced ← IO.monoNanosNow
+  -- A goals/try sync stops at its target. Stored as a version after an edit above the target, it
+  -- would push out a version whose suffix the next check can still splice.
+  let stored := targetLine?.isNone || res.reused > 0 || res.extendsBase
+  let mut stMut := stMut0
+  if stored then
+    let older := (versions.filter (·.text != fullText)).extract 0 (maxVersions - 1)
+    stMut := { stMut with fileCaches := storeVersions stMut.fileCaches maxFiles cacheKey (#[{ text := fullText, cps := res.cps }] ++ older) }
+  if res.added > 0 then
+    if let some lastCp := res.cps.back? then
+      stMut := { stMut with toMark := stMut.toMark.push lastCp.stateAfter.env }
+    stMut := { stMut with unsealedAdvances := stMut.unsealedAdvances + res.added }
+  if targetLine?.isNone then
+    if let some t := res.target? then
+      stMut := { stMut with target? := some t }
+  let cps := res.cps
+  let counts := [("cached_cmds", toJson res.prefixKept), ("added_cmds", toJson res.added),
+    ("reused_cmds", toJson res.reused), ("sync_ms", toJson ((tSynced - tSync).toFloat / 1000000.0))]
+
+  match op, targetLine? with
+  | "check", _ =>
+    let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) sess.headerDiags
+    let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+    let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+    let tFork ← IO.monoNanosNow
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runCheckChild ictx pstateStart cstateStart prefDiags respPath
+    if stored then
+      stMut := { stMut with tailJob? := some {
+        pid := cpid, forkedAt := tFork, cacheKey, text := fullText, ictx
+        pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
+        staleProofs := cps.back?.any (·.staleProofs) } }
+    stateRef.set stMut
+    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+  | "profile", _ =>
+    let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) sess.headerDiags
+    let mutableEnd := res.prefixKept + res.added
+    let mut prefProfs : Array CmdProfile := #[]
+    let mut idx := 0
+    for cp in cps do
+      if !cp.isTerminal then
+        let wasCached := idx < res.prefixKept || idx >= mutableEnd
+        prefProfs := prefProfs.push (cp.toProfile wasCached)
+      idx := idx + 1
+    let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+    let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+    let tFork ← IO.monoNanosNow
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runProfileChild ictx fullText pstateStart cstateStart prefDiags prefProfs respPath
+    if stored then
+      stMut := { stMut with tailJob? := some {
+        pid := cpid, forkedAt := tFork, cacheKey, text := fullText, ictx
+        pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
+        staleProofs := cps.back?.any (·.staleProofs) } }
+    stateRef.set stMut
+    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+  | "interface", _ =>
+    stateRef.set stMut
+    let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) sess.headerDiags
+    let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+    let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs)) prefDiags
+        respPath
+    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+  | "goals", some lineNo | "try", some lineNo =>
+    -- The target is the first command that ends after `lineNo` (its successor starts later).
+    let j := (cps.findIdx? (·.endLine > lineNo)).getD cps.size
+    let prev? := if j == 0 then none else cps[j - 1]?
+    let prevId := (prev?.map (·.id)).getD 0
+    let pstate := (prev?.map (·.parserAfter)).getD hdrParser
+    let cstate := (prev?.map (·.stateAfter)).getD fileBase
+    let (_, pNext, _) := peekNextCommand ictx pstate cstate
+    let startB := pstate.pos.byteIdx
+    let slice := sliceBytes fullText startB pNext.pos.byteIdx
+    let cached? := stMut.target?.filter fun t =>
+      t.cacheKey == cacheKey && t.prevId == prevId && t.startByte == startB && t.cmdSlice == slice
+    let targetHit := cached?.isSome
+    let found? ← match cached? with
+      | some t => pure (some t)
+      | none => elaborateTarget ictx fullText cacheKey prevId pstate cstate (prev?.any (·.staleProofs)) nextId
+    let some target := found?
+      | stateRef.set stMut
+        let hint := match cps.back? with
+          | some lastCp =>
+            let lastStart := (ictx.fileMap.toPosition ⟨lastCp.startByte⟩).line
+            s!" (last command spans lines {lastStart}-{lastCp.endLine})"
+          | none => ""
+        writeResponse respPath (Json.mkObj [
+          ("ok", Json.bool false), ("status", Json.str "error"),
+          ("error", Json.str s!"No command found at line {lineNo}{hint}")])
+        return Json.mkObj [("forked", Json.bool false), ("done", Json.bool true)]
+    stMut := { stMut with target? := some target }
+    stateRef.set stMut
+    let colNo? := (reqJson.getObjValAs? Nat "col").toOption
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      if op == "goals" then
+        runGoalsChild target lineNo colNo? respPath
+      else
+        runTryChild target lineNo colNo? (str "tactic") respPath
+    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat),
+      ("target_cached", Json.bool targetHit)] ++ counts)
+  | "lookup", _ =>
+    stateRef.set stMut
+    let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
+    let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
+    let cpid ← leanboostFork
+    if cpid == 0 then
+      runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath
+    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+  | _, _ =>
+    stateRef.set stMut
+    return Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"bad request op={op}")]
+
+def mergeAckMeta (data ack : Json) (wallMs : Float) : Json := Id.run do
+  let .ok obj := data.getObj? | return data
+  let mut fields := obj.toArray.toList.filter (·.1 != "wall_ms")
+  fields := fields ++ [("wall_ms", toJson wallMs)]
+  for k in ["cached_cmds", "added_cmds", "reused_cmds", "target_cached", "sync_ms"] do
+    if let .ok v := ack.getObjVal? k then
+      fields := (fields.filter (·.1 != k)) ++ [(k, v)]
+  return Json.mkObj fields
+
+def envHeaderConfig : IO HeaderConfig := do
+  let headerFile ← match ← IO.getEnv "LEANBOOST_HEADER_FILE" with
+    | some p => pure (System.FilePath.mk p)
+    | none => throw <| IO.userError "LEANBOOST_HEADER_FILE is required"
+  let headerSrc ← IO.FS.readFile headerFile
+  let initFileName := (← IO.getEnv "LEANBOOST_FILE_NAME").getD "<header>"
+  let mainModName := ((← IO.getEnv "LEANBOOST_MODULE_NAME").getD "").toName
+  let pkgId? : Option PkgId := match ← IO.getEnv "LEANBOOST_PACKAGE" with
+    | some p => if p.isEmpty then none else some p
+    | none => none
+  let rawOpts := match Json.parse ((← IO.getEnv "LEANBOOST_OPTIONS").getD "{}") with
+    | .ok j => rawOptionsFromJson j
+    | .error _ => {}
+  let fullImports := (← IO.getEnv "LEANBOOST_FULL_IMPORTS") == some "1"
+  return { headerSrc, initFileName, mainModName, pkgId?, rawOpts, fullImports }
+
+unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
+  let defer := (← IO.getEnv "LEANBOOST_DEFER_HEADER") == some "1"
+  let mut sess? : Option ReadySession := none
+  if !defer then
+    let s ← initSession (← envHeaderConfig)
+    IO.println s!"READY {s.readyJson.compress}"
+    (← IO.getStdout).flush
+    sess? := some s
+  else
+    IO.println s!"LISTENING {listenInfo.compress}"
+    (← IO.getStdout).flush
+
+  let pid ← IO.Process.getPID
+  let tmpBase := (← IO.getEnv "TMPDIR").getD "/tmp"
+  let nextId ← IO.mkRef 1
+  let stateRef ← IO.mkRef ({} : SessionMut)
+  let mut reqSeq : Nat := 0
+  let mut quitAll := false
+
+  while !quitAll do
+    let cfd ← leanboostSockAccept listenFd
+    try
+      let mut connOpen := true
+      while connOpen && !quitAll do
+        let msg ← try leanboostFdReadMsg cfd catch _ => pure ""
+        if msg.isEmpty then
+          connOpen := false
+        else
+          match Json.parse msg with
+          | .error e =>
+            leanboostFdWriteMsg cfd (Json.mkObj [("ok", Json.bool false), ("error", Json.str e)]).compress
+          | .ok reqJson =>
+            let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
+            let op := str "op"
+            if op == "ping" then
+              let stateStr := if sess?.isSome then "ready" else "preimport"
+              leanboostFdWriteMsg cfd (Json.mkObj [
+                ("ok", Json.bool true), ("state", Json.str stateStr), ("pid", toJson pid.toNat)]).compress
+            else if op == "quit" then
+              leanboostFdWriteMsg cfd (Json.mkObj [("ok", Json.bool true), ("bye", Json.bool true)]).compress
+              quitAll := true
+            else if op == "upload_bundle" then
+              let count := ((reqJson.getObjValAs? Nat "count").toOption.getD 0).toUInt32
+              let destDir := str "dest_dir" "/tmp/leanboost-bundle"
+              try
+                let written ← leanboostRecvBundle cfd count destDir
+                leanboostFdWriteMsg cfd (Json.mkObj [
+                  ("ok", Json.bool true), ("written_bytes", toJson written.toNat)]).compress
+              catch ex =>
+                leanboostFdWriteMsg cfd (Json.mkObj [
+                  ("ok", Json.bool false), ("error", Json.str ex.toString)]).compress
+                connOpen := false
+            else if op == "init_header" then
+              if sess?.isSome then
+                leanboostFdWriteMsg cfd (Json.mkObj [
+                  ("ok", Json.bool false), ("error", Json.str "header already initialized")]).compress
+              else
+                try
+                  if let .ok lpArr := reqJson.getObjValAs? (Array String) "lean_path" then
+                    let sysLib := (← findSysroot) / "lib" / "lean"
+                    Lean.searchPathRef.set ((lpArr.map System.FilePath.mk).toList ++ [sysLib])
+                  let rawOpts := match reqJson.getObjVal? "lean_options" with
+                    | .ok j => rawOptionsFromJson j
+                    | .error _ => {}
+                  let pkgStr := str "package_name"
+                  let cfg : HeaderConfig := {
+                    headerSrc := str "header_src"
+                    initFileName := str "file_name" "<header>"
+                    mainModName := (str "module_name").toName
+                    pkgId? := if pkgStr.isEmpty then none else some pkgStr
+                    rawOpts
+                    fullImports := (reqJson.getObjValAs? Bool "full_imports").toOption.getD false
+                  }
+                  let s ← initSession cfg
+                  sess? := some s
+                  leanboostFdWriteMsg cfd s.readyJson.compress
+                catch ex =>
+                  leanboostFdWriteMsg cfd (Json.mkObj [
+                    ("ok", Json.bool false), ("error", Json.str ex.toString)]).compress
+            else
+              match sess? with
+              | none =>
+                leanboostFdWriteMsg cfd (Json.mkObj [
+                  ("ok", Json.bool false), ("error", Json.str "worker is in preimport state; call init_header first")]).compress
+              | some sess =>
+                reqSeq := reqSeq + 1
+                let respPath := System.FilePath.mk s!"{tmpBase}/leanboost_sresp_{pid}_{reqSeq}.json"
+                let t0 ← IO.monoNanosNow
+                let ack ← dispatchRequest sess stateRef nextId reqJson respPath
+                let forked := (ack.getObjValAs? Bool "forked").toOption.getD false
+                if !forked then
+                  let t1 ← IO.monoNanosNow
+                  let wallMs := (t1 - t0).toFloat / 1000000.0
+                  let out ← if (ack.getObjValAs? Bool "header_changed").toOption.getD false then
+                    pure (Json.mkObj [("ok", Json.bool false), ("header_changed", Json.bool true)])
+                  else if ← respPath.pathExists then
+                    let txt ← IO.FS.readFile respPath
+                    try IO.FS.removeFile respPath catch _ => pure ()
+                    match Json.parse txt with
+                    | .ok j => pure (mergeAckMeta j ack wallMs)
+                    | .error e => pure (Json.mkObj [("ok", Json.bool false), ("error", Json.str e)])
+                  else
+                    let err := (ack.getObjValAs? String "error").toOption.getD "request rejected"
+                    pure (Json.mkObj [("ok", Json.bool false), ("error", Json.str err)])
+                  leanboostFdWriteMsg cfd out.compress
+                else
+                  let cpid := ((ack.getObjValAs? Nat "pid").toOption.getD 0).toUInt32
+                  let timeoutSec : Float := (reqJson.getObjValAs? Float "timeout").toOption.getD
+                    (((reqJson.getObjValAs? Nat "timeout").toOption.map Nat.toFloat).getD 60.0)
+                  let rawMs := (timeoutSec * 1000.0).toUInt64.toNat
+                  let clampedMs : UInt32 := (max 50 (min 3600000 rawMs)).toUInt32
+                  let waitRaw ← leanboostWaitpidTimeout cpid clampedMs
+                  let timedOut := (waitRaw &&& 0x80000000) != 0
+                  let waitStatus := waitRaw &&& 0x7fffffff
+                  let t1 ← IO.monoNanosNow
+                  let wallMs := (t1 - t0).toFloat / 1000000.0
+                  let existsResp ← respPath.pathExists
+                  let out ← if timedOut then
+                    if existsResp then try IO.FS.removeFile respPath catch _ => pure ()
+                    pure (Json.mkObj [
+                      ("ok", Json.bool false), ("status", Json.str "timeout"),
+                      ("error", Json.str s!"Timed out after {timeoutSec}s"), ("wall_ms", toJson wallMs)])
+                  else if existsResp then
+                    let txt ← IO.FS.readFile respPath
+                    try IO.FS.removeFile respPath catch _ => pure ()
+                    match Json.parse txt with
+                    | .ok j => pure (mergeAckMeta j ack wallMs)
+                    | .error e => pure (Json.mkObj [("ok", Json.bool false), ("status", Json.str "crash"), ("error", Json.str e)])
+                  else
+                    pure (Json.mkObj [
+                      ("ok", Json.bool false), ("status", Json.str "crash"),
+                      ("error", Json.str s!"Worker child exited without response (wait={waitStatus})"),
+                      ("wall_ms", toJson wallMs)])
+                  leanboostFdWriteMsg cfd out.compress
+                  if !timedOut then
+                    let readyCheck : IO Bool := do
+                      return (← leanboostFdReady cfd) || (← leanboostFdReady listenFd)
+                    postWaitMaintenance stateRef nextId cpid waitStatus readyCheck
+    finally
+      try leanboostFdClose cfd catch _ => pure ()
+  try leanboostFdClose listenFd catch _ => pure ()
+
+end LeanBoostSession
+
+open LeanBoostSession
+
+unsafe def main (_ : List String) : IO Unit := do
+  initSearchPath (← findSysroot)
+  enableInitializersExecution
+
+  if let some vsockStr ← IO.getEnv "LEANBOOST_VSOCK_PORT" then
+    if !vsockStr.isEmpty then
+      let port := vsockStr.trimAscii.toString.toNat!.toUInt32
+      let fd ← leanboostVsockListen port
+      serveSocket fd (Json.mkObj [("vsock_port", toJson port.toNat)])
+      return
+  if let some unixPath ← IO.getEnv "LEANBOOST_UNIX_SOCK" then
+    if !unixPath.isEmpty then
+      let fd ← leanboostUnixListen unixPath
+      serveSocket fd (Json.mkObj [("unix_sock", Json.str unixPath)])
+      return
+
+  let sess ← initSession (← envHeaderConfig)
+  IO.println s!"READY {sess.readyJson.compress}"
+  (← IO.getStdout).flush
+
+  let nextId ← IO.mkRef 1
+  let stateRef ← IO.mkRef ({} : SessionMut)
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let reply (j : Json) : IO Unit := do
@@ -1497,26 +1996,7 @@ unsafe def main (_ : List String) : IO Unit := do
       let cpid := (line.drop 5).trimAscii.toString.toNat!.toUInt32
       let st ← leanboostWaitpid cpid
       reply (Json.mkObj [("waited", toJson cpid.toNat), ("status", toJson st.toNat)])
-      -- Work after the answer, while the agent reads it; skipped when the next request is already waiting.
-      if let some job := tailJob? then
-        if job.pid == cpid then
-          tailJob? := none
-          let ranNs := (← IO.monoNanosNow) - job.forkedAt
-          if st == 0 && ranNs ≤ tailBudgetNs && !(← leanboostStdinReady) then
-            let vs := cachedVersions fileCaches job.relPath
-            if let some v := vs[0]? then
-              if v.text == job.text && ((v.cps.back?.map (·.id)).getD 0) == job.prevId then
-                if let some (cp, trees) ← elabTail job nextId then
-                  fileCaches := storeVersions fileCaches maxFiles job.relPath (vs.set! 0 { v with cps := v.cps.push cp })
-                  target? := some (TargetElab.ofCheckpoint job.ictx job.relPath job.prevId job.cstate.env cp trees)
-                  toMark := toMark.push cp.stateAfter.env
-                  unsealedAdvances := unsealedAdvances + 1
-      if !toMark.isEmpty && !(← leanboostStdinReady) then
-        discard <| leanboostMarkDeepAll toMark
-        toMark := #[]
-        if unsealedAdvances >= 8 then
-          discard <| leanboostSealHeap
-          unsealedAdvances := 0
+      postWaitMaintenance stateRef nextId cpid st leanboostStdinReady
       continue
     unless line.startsWith "CMD " do
       reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"unknown line {line}")])
@@ -1529,168 +2009,6 @@ unsafe def main (_ : List String) : IO Unit := do
         reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str e)])
         continue
     let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
-    let op := str "op"
     let respPath := System.FilePath.mk (str "resp_path")
-
-    -- With a `file_path`, a lookup goes through the file's sync below, as a check does.
-    if op == "lookup" && (str "file_path").isEmpty then
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runLookupChild baseEnv (str "src") respPath
-      reply (Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)])
-      continue
-
-    let filePath := str "file_path"
-    let relPath := str "rel_path" filePath
-    let fullText ← try
-      IO.FS.readFile (System.FilePath.mk filePath)
-    catch ex =>
-      reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str ex.toString)])
-      continue
-
-    let ictx := Parser.mkInputContext fullText relPath
-    let (hdrCur, hdrParser, hdrParseMsgs) ← Parser.parseHeader ictx
-    if hdrParseMsgs.hasErrors then
-      let mut pdiags : Array DiagEntry := #[]
-      for m in hdrParseMsgs.toList do
-        pdiags := pdiags.push (← messageToDiag m)
-      writeResponse respPath (Json.mkObj [
-        ("ok", Json.bool false),
-        ("has_errors", Json.bool true),
-        ("diagnostics", Json.arr (pdiags.map DiagEntry.encodeJson))
-      ])
-      reply (Json.mkObj [("forked", Json.bool false), ("done", Json.bool true)])
-      continue
-    if makeHeaderSpec hdrCur != baseSpec then
-      reply (Json.mkObj [("forked", Json.bool false), ("header_changed", Json.bool true)])
-      continue
-
-    let fileBase := fileBaseState (str "module_name").toName
-    let freshProfile := op == "profile" && ((reqJson.getObjValAs? Bool "fresh").toOption.getD false)
-    if freshProfile then
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runProfileChild ictx fullText hdrParser fileBase headerDiags #[] respPath
-      reply (Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat),
-        ("cached_cmds", toJson 0), ("added_cmds", toJson 0), ("reused_cmds", toJson 0), ("sync_ms", toJson (0.0 : Float))])
-      continue
-    let versions := cachedVersions fileCaches relPath
-    -- `interface` collects transitive axioms from every proof, so it cannot run on `staleProofs` states.
-    let opVersions :=
-      if op == "interface" then
-        versions.map fun v => { v with cps := v.cps.extract 0 ((v.cps.findIdx? (·.staleProofs)).getD v.cps.size) }
-      else
-        versions
-    let opAllowSplice := allowSplice && op != "interface"
-    let targetLine? : Option Nat :=
-      if op == "goals" || op == "try" then (reqJson.getObjValAs? Nat "line").toOption else none
-    let tSync ← IO.monoNanosNow
-    let res ← syncCheckpoints ictx fullText relPath hdrParser fileBase opVersions targetLine? opAllowSplice nextId
-    let tSynced ← IO.monoNanosNow
-    -- A goals/try sync stops at its target. Stored as a version after an edit above the target, it
-    -- would push out a version whose suffix the next check can still splice.
-    let stored := targetLine?.isNone || res.reused > 0 || res.extendsBase
-    if stored then
-      let older := (versions.filter (·.text != fullText)).extract 0 (maxVersions - 1)
-      fileCaches := storeVersions fileCaches maxFiles relPath (#[{ text := fullText, cps := res.cps }] ++ older)
-    if res.added > 0 then
-      if let some lastCp := res.cps.back? then
-        toMark := toMark.push lastCp.stateAfter.env
-      unsealedAdvances := unsealedAdvances + res.added
-    if targetLine?.isNone then
-      if let some t := res.target? then
-        target? := some t
-    let cps := res.cps
-    let counts := [("cached_cmds", toJson res.prefixKept), ("added_cmds", toJson res.added),
-      ("reused_cmds", toJson res.reused), ("sync_ms", toJson ((tSynced - tSync).toFloat / 1000000.0))]
-
-    match op, targetLine? with
-    | "check", _ =>
-      let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) headerDiags
-      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
-      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-      let tFork ← IO.monoNanosNow
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runCheckChild ictx pstateStart cstateStart prefDiags respPath
-      if stored then
-        tailJob? := some { pid := cpid, forkedAt := tFork, relPath, text := fullText, ictx
-                           pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
-                           staleProofs := cps.back?.any (·.staleProofs) }
-      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
-    | "profile", _ =>
-      let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) headerDiags
-      let mutableEnd := res.prefixKept + res.added
-      let mut prefProfs : Array CmdProfile := #[]
-      let mut idx := 0
-      for cp in cps do
-        if !cp.isTerminal then
-          let wasCached := idx < res.prefixKept || idx >= mutableEnd
-          prefProfs := prefProfs.push (cp.toProfile wasCached)
-        idx := idx + 1
-      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
-      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-      let tFork ← IO.monoNanosNow
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runProfileChild ictx fullText pstateStart cstateStart prefDiags prefProfs respPath
-      if stored then
-        tailJob? := some { pid := cpid, forkedAt := tFork, relPath, text := fullText, ictx
-                           pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
-                           staleProofs := cps.back?.any (·.staleProofs) }
-      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
-    | "interface", _ =>
-      let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) headerDiags
-      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
-      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs)) prefDiags
-          respPath
-      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
-    | "goals", some lineNo | "try", some lineNo =>
-      -- The target is the first command that ends after `lineNo` (its successor starts later).
-      let j := (cps.findIdx? (·.endLine > lineNo)).getD cps.size
-      let prev? := if j == 0 then none else cps[j - 1]?
-      let prevId := (prev?.map (·.id)).getD 0
-      let pstate := (prev?.map (·.parserAfter)).getD hdrParser
-      let cstate := (prev?.map (·.stateAfter)).getD fileBase
-      let (_, pNext, _) := peekNextCommand ictx pstate cstate
-      let startB := pstate.pos.byteIdx
-      let slice := sliceBytes fullText startB pNext.pos.byteIdx
-      let cached? := target?.filter fun t =>
-        t.relPath == relPath && t.prevId == prevId && t.startByte == startB && t.cmdSlice == slice
-      let targetHit := cached?.isSome
-      let found? ← match cached? with
-        | some t => pure (some t)
-        | none => elaborateTarget ictx fullText relPath prevId pstate cstate (prev?.any (·.staleProofs)) nextId
-      let some target := found?
-        | let hint := match cps.back? with
-            | some lastCp =>
-              let lastStart := (ictx.fileMap.toPosition ⟨lastCp.startByte⟩).line
-              s!" (last command spans lines {lastStart}-{lastCp.endLine})"
-            | none => ""
-          writeResponse respPath (Json.mkObj [
-            ("ok", Json.bool false), ("status", Json.str "error"),
-            ("error", Json.str s!"No command found at line {lineNo}{hint}")])
-          reply (Json.mkObj [("forked", Json.bool false), ("done", Json.bool true)])
-          continue
-      target? := some target
-      let colNo? := (reqJson.getObjValAs? Nat "col").toOption
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        if op == "goals" then
-          runGoalsChild target lineNo colNo? respPath
-        else
-          runTryChild target lineNo colNo? (str "tactic") respPath
-      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat),
-        ("target_cached", Json.bool targetHit)] ++ counts))
-    | "lookup", _ =>
-      let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
-      let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-      let cpid ← leanboostFork
-      if cpid == 0 then
-        runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath
-      reply (Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts))
-    | _, _ =>
-      reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"bad request op={op}")])
+    let ack ← dispatchRequest sess stateRef nextId reqJson respPath
+    reply ack

@@ -1,20 +1,131 @@
 #define _GNU_SOURCE
+#include <lean/lean.h>
+
+#if __has_include(<sys/socket.h>)
+#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <lean/lean.h>
+#include <fcntl.h>
+#include <linux/vm_sockets.h>
 #include <poll.h>
 #include <pthread.h>
-#include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#else
+/* Minimal Linux/glibc ABI declarations so `sysroot/bin/leanc` can compile `runtime.c` on unprivileged
+   hosts without `gcc` or `libc6-dev` installed (`lean.h` already provides stdint/stddef/stdbool/mimalloc). */
+typedef long ssize_t;
+typedef int pid_t;
+typedef unsigned int socklen_t;
+typedef unsigned short sa_family_t;
+typedef unsigned long pthread_t;
+typedef union { char __size[64]; long __align; } pthread_attr_t;
 
-/* Native runtime for the leanboost session worker (Session.lean): fork a warm Lean process, and keep the
-   parent's heap shared with its children (persistent marking, heap sealing). */
+extern int *__errno_location(void);
+#define errno (*__errno_location())
+#define EINTR 4
+#define EAGAIN 11
+#define EEXIST 17
+#define ENOTSOCK 88
+
+#define RTLD_NEXT ((void *)-1L)
+extern void *dlsym(void *handle, const char *symbol);
+
+#define CLOCK_MONOTONIC 1
+struct timespec { long tv_sec; long tv_nsec; };
+extern int clock_gettime(int clk_id, struct timespec *tp);
+extern int nanosleep(const struct timespec *req, struct timespec *rem);
+
+#define POLLIN 0x0001
+struct pollfd { int fd; short events; short revents; };
+extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
+
+#define SIGKILL 9
+#define SIGPIPE 13
+#define SIG_IGN ((void (*)(int))1)
+extern void (*signal(int sig, void (*handler)(int)))(int);
+extern int kill(pid_t pid, int sig);
+
+#define WNOHANG 1
+extern pid_t fork(void);
+extern pid_t waitpid(pid_t pid, int *wstatus, int options);
+extern void _exit(int status) __attribute__((noreturn));
+extern long syscall(long number, ...);
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_pidfd_open 434
+#endif
+
+#define PROT_READ 0x1
+#define PROT_WRITE 0x2
+#define MAP_PRIVATE 0x02
+#define MAP_ANONYMOUS 0x20
+#define MAP_NORESERVE 0x4000
+#define MAP_FAILED ((void *)-1)
+extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
+extern int munmap(void *addr, size_t length);
+
+#define O_WRONLY 01
+#define O_CREAT 0100
+#define O_TRUNC 01000
+extern int open(const char *pathname, int flags, ...);
+extern ssize_t read(int fd, void *buf, size_t count);
+extern ssize_t write(int fd, const void *buf, size_t count);
+extern int close(int fd);
+extern int unlink(const char *pathname);
+extern int mkdir(const char *pathname, unsigned int mode);
+
+#define AF_UNIX 1
+#define AF_VSOCK 40
+#define SOCK_STREAM 1
+#define SOL_SOCKET 1
+#define SO_REUSEADDR 2
+#define MSG_NOSIGNAL 0x4000
+#define VMADDR_CID_ANY (~0U)
+struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
+struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
+struct sockaddr_vm {
+    sa_family_t svm_family;
+    unsigned short svm_reserved1;
+    unsigned int svm_port;
+    unsigned int svm_cid;
+    unsigned char svm_zero[4];
+};
+extern int socket(int domain, int type, int protocol);
+extern int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
+extern int bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
+extern int listen(int sockfd, int backlog);
+extern int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+extern ssize_t send(int sockfd, const void *buf, size_t len, int flags);
+
+static inline uint32_t htonl(uint32_t x) { return __builtin_bswap32(x); }
+static inline uint32_t ntohl(uint32_t x) { return __builtin_bswap32(x); }
+
+typedef struct _IO_FILE FILE;
+extern FILE *stderr;
+extern int fflush(FILE *stream);
+extern int fprintf(FILE *stream, const char *fmt, ...);
+extern int snprintf(char *str, size_t size, const char *fmt, ...);
+extern void *malloc(size_t size);
+extern void free(void *ptr);
+extern void *memset(void *s, int c, size_t n);
+extern size_t strlen(const char *s);
+extern char *strchr(const char *s, int c);
+extern char *strncpy(char * dst, const char *src, size_t sz);
+#endif
+
+/* Native runtime for the leanboost session worker (Session.lean): fork a warm Lean process, keep the
+   parent's heap shared with its children or Firecracker clones (persistent marking, heap sealing), and
+   serve length-prefixed requests over AF_VSOCK or AF_UNIX without touching Lean's heap for .olean uploads. */
 
 /* fork(), waitpid() and _exit(), so a child can run one request and leave the parent untouched. */
 LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
@@ -26,15 +137,86 @@ LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
 LEAN_EXPORT lean_obj_res leanboost_waitpid(uint32_t pid, lean_obj_arg w) {
     (void)w;
     int status = 0;
-    waitpid((pid_t)pid, &status, 0);
+    while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)status));
 }
 
-/* Whether a line is already waiting on stdin, so a session parent can skip optional work before answering it. */
-LEAN_EXPORT lean_obj_res leanboost_stdin_ready(lean_obj_arg w) {
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+/* Wait up to `timeout_ms` (0 = no limit) for child `pid`; on timeout, SIGKILL and reap it, setting bit 31. */
+LEAN_EXPORT lean_obj_res leanboost_waitpid_timeout(uint32_t pid, uint32_t timeout_ms, lean_obj_arg w) {
     (void)w;
-    struct pollfd p = {.fd = 0, .events = POLLIN};
+    int status = 0;
+    if (timeout_ms == 0) {
+        while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+        return lean_io_result_mk_ok(lean_box_uint32((uint32_t)status & 0x7fffffffu));
+    }
+
+    int64_t deadline = monotonic_ms() + (int64_t)timeout_ms;
+    bool timed_out = false;
+#ifdef SYS_pidfd_open
+    int pfd = (int)syscall(SYS_pidfd_open, (pid_t)pid, 0);
+#else
+    int pfd = -1;
+#endif
+    if (pfd >= 0) {
+        while (true) {
+            int64_t rem = deadline - monotonic_ms();
+            if (rem <= 0) {
+                timed_out = true;
+                break;
+            }
+            struct pollfd pf = {.fd = pfd, .events = POLLIN};
+            int r = poll(&pf, 1, (int)(rem > 60000 ? 60000 : rem));
+            if (r > 0) break;
+            if (r < 0 && errno == EINTR) continue;
+            if (r == 0 && monotonic_ms() >= deadline) {
+                timed_out = true;
+                break;
+            }
+        }
+        close(pfd);
+        if (timed_out) {
+            if (waitpid((pid_t)pid, &status, WNOHANG) > 0) {
+                timed_out = false;
+            } else {
+                kill((pid_t)pid, SIGKILL);
+                while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+            }
+        } else {
+            while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+    } else {
+        while (true) {
+            pid_t got = waitpid((pid_t)pid, &status, WNOHANG);
+            if (got > 0 || (got < 0 && errno != EINTR)) break;
+            if (monotonic_ms() >= deadline) {
+                timed_out = true;
+                kill((pid_t)pid, SIGKILL);
+                while (waitpid((pid_t)pid, &status, 0) < 0 && errno == EINTR) {}
+                break;
+            }
+            struct timespec req = {.tv_sec = 0, .tv_nsec = 2000000};
+            nanosleep(&req, NULL);
+        }
+    }
+    uint32_t out = ((uint32_t)status & 0x7fffffffu) | (timed_out ? 0x80000000u : 0u);
+    return lean_io_result_mk_ok(lean_box_uint32(out));
+}
+
+/* Whether data or an incoming connection is waiting on `fd` (0 for stdin). */
+LEAN_EXPORT lean_obj_res leanboost_fd_ready(uint32_t fd, lean_obj_arg w) {
+    (void)w;
+    struct pollfd p = {.fd = (int)fd, .events = POLLIN};
     return lean_io_result_mk_ok(lean_box(poll(&p, 1, 0) > 0));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_stdin_ready(lean_obj_arg w) {
+    return leanboost_fd_ready(0, w);
 }
 
 LEAN_EXPORT lean_obj_res leanboost_exit(uint32_t code, lean_obj_arg w) {
@@ -183,3 +365,240 @@ LEAN_EXPORT lean_obj_res leanboost_mark_deep(b_lean_obj_arg root, lean_obj_arg w
     return lean_io_result_mk_ok(lean_box_uint64(marked));
 }
 
+/* AF_VSOCK and AF_UNIX framed socket transport for Firecracker snapshot clones and local socket tests. */
+
+LEAN_EXPORT lean_obj_res leanboost_vsock_listen(uint32_t port, lean_obj_arg w) {
+    (void)w;
+    signal(SIGPIPE, SIG_IGN);
+    int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("socket(AF_VSOCK) failed")));
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_vm sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.svm_family = AF_VSOCK;
+    sa.svm_cid = VMADDR_CID_ANY;
+    sa.svm_port = port;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("bind(AF_VSOCK) failed")));
+    }
+    if (listen(fd, 64) < 0) {
+        close(fd);
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("listen(AF_VSOCK) failed")));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_unix_listen(b_lean_obj_arg path_obj, lean_obj_arg w) {
+    (void)w;
+    signal(SIGPIPE, SIG_IGN);
+    const char *path = lean_string_cstr(path_obj);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(sa.sun_path)) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("unix socket path too long")));
+    }
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("socket(AF_UNIX) failed")));
+    }
+    strncpy(sa.sun_path, path, sizeof(sa.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("bind(AF_UNIX) failed")));
+    }
+    if (listen(fd, 64) < 0) {
+        close(fd);
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("listen(AF_UNIX) failed")));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_sock_accept(uint32_t listen_fd, lean_obj_arg w) {
+    (void)w;
+    int cfd;
+    do {
+        cfd = accept((int)listen_fd, NULL, NULL);
+    } while (cfd < 0 && errno == EINTR);
+    if (cfd < 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("accept() failed")));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)cfd));
+}
+
+static int read_full(int fd, uint8_t *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return (got == 0) ? 0 : -2;
+        got += (size_t)r;
+    }
+    return 1;
+}
+
+static int write_full(int fd, const uint8_t *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = send(fd, buf + off, n - off, MSG_NOSIGNAL);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == ENOTSOCK) {
+                r = write(fd, buf + off, n - off);
+                if (r < 0 && errno == EINTR) continue;
+            }
+            if (r < 0) return -1;
+        }
+        if (r == 0) return -1;
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+LEAN_EXPORT lean_obj_res leanboost_fd_read_msg(uint32_t fd, lean_obj_arg w) {
+    (void)w;
+    uint32_t n_be = 0;
+    int hr = read_full((int)fd, (uint8_t *)&n_be, 4);
+    if (hr == 0) {
+        return lean_io_result_mk_ok(lean_mk_string(""));
+    }
+    if (hr < 0) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("fd_read_msg: header read failed")));
+    }
+    uint32_t len = ntohl(n_be);
+    if (len > (64u << 20)) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("fd_read_msg: frame exceeds 64 MiB")));
+    }
+    char *buf = (char *)malloc((size_t)len + 1);
+    if (!buf) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("fd_read_msg: malloc failed")));
+    }
+    if (len > 0 && read_full((int)fd, (uint8_t *)buf, len) != 1) {
+        free(buf);
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("fd_read_msg: body read failed")));
+    }
+    buf[len] = '\0';
+    lean_object *s = lean_mk_string_from_bytes(buf, len);
+    free(buf);
+    return lean_io_result_mk_ok(s);
+}
+
+LEAN_EXPORT lean_obj_res leanboost_fd_write_msg(uint32_t fd, b_lean_obj_arg s, lean_obj_arg w) {
+    (void)w;
+    const char *cstr = lean_string_cstr(s);
+    size_t len = lean_string_size(s) - 1; /* excludes trailing NUL */
+    uint32_t n_be = htonl((uint32_t)len);
+    if (write_full((int)fd, (const uint8_t *)&n_be, 4) < 0 ||
+        (len > 0 && write_full((int)fd, (const uint8_t *)cstr, len) < 0)) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("fd_write_msg: write failed")));
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res leanboost_fd_close(uint32_t fd, lean_obj_arg w) {
+    (void)w;
+    close((int)fd);
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+static bool safe_rel_path(const char *p) {
+    if (p[0] == '\0' || p[0] == '/') return false;
+    const char *seg = p;
+    while (*seg) {
+        const char *slash = strchr(seg, '/');
+        size_t len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (len == 0 || (len == 2 && seg[0] == '.' && seg[1] == '.')) return false;
+        if (!slash) break;
+        seg = slash + 1;
+    }
+    return true;
+}
+
+static int mkdir_parents(char *full_path) {
+    for (char *p = strchr(full_path + 1, '/'); p != NULL; p = strchr(p + 1, '/')) {
+        *p = '\0';
+        if (mkdir(full_path, 0755) < 0 && errno != EEXIST) {
+            *p = '/';
+            return -1;
+        }
+        *p = '/';
+    }
+    return 0;
+}
+
+/* Stream `count` binary files (`[u32 path_len][rel_path][u64 data_len][bytes]`) from `fd` into `dest_dir`
+   without allocating file contents on Lean's mimalloc heap. */
+LEAN_EXPORT lean_obj_res leanboost_recv_bundle(uint32_t fd, uint32_t count, b_lean_obj_arg dest_dir_obj, lean_obj_arg w) {
+    (void)w;
+    const char *dest_dir = lean_string_cstr(dest_dir_obj);
+    size_t dest_len = strlen(dest_dir);
+    if (dest_len == 0 || dest_len > 2048) {
+        return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: invalid dest_dir")));
+    }
+    uint8_t chunk[65536];
+    uint64_t total_written = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t plen_be = 0;
+        if (read_full((int)fd, (uint8_t *)&plen_be, 4) != 1) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: path_len read failed")));
+        }
+        uint32_t plen = ntohl(plen_be);
+        if (plen == 0 || plen > 1024) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: invalid path_len")));
+        }
+        char rel[1025];
+        if (read_full((int)fd, (uint8_t *)rel, plen) != 1) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: path read failed")));
+        }
+        rel[plen] = '\0';
+        if (!safe_rel_path(rel)) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: unsafe relative path")));
+        }
+        uint8_t flen_buf[8];
+        if (read_full((int)fd, flen_buf, 8) != 1) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file_len read failed")));
+        }
+        uint64_t flen = ((uint64_t)ntohl(*(uint32_t *)flen_buf) << 32) | (uint64_t)ntohl(*(uint32_t *)(flen_buf + 4));
+
+        char full[3200];
+        int n = snprintf(full, sizeof(full), "%s/%s", dest_dir, rel);
+        if (n < 0 || (size_t)n >= sizeof(full) || mkdir_parents(full) < 0) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: mkdir failed")));
+        }
+        int out_fd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out_fd < 0) {
+            return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: open failed")));
+        }
+        uint64_t rem = flen;
+        while (rem > 0) {
+            size_t step = rem > sizeof(chunk) ? sizeof(chunk) : (size_t)rem;
+            if (read_full((int)fd, chunk, step) != 1) {
+                close(out_fd);
+                return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file data read failed")));
+            }
+            size_t woff = 0;
+            while (woff < step) {
+                ssize_t wr = write(out_fd, chunk + woff, step - woff);
+                if (wr < 0) {
+                    if (errno == EINTR) continue;
+                    close(out_fd);
+                    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("recv_bundle: file write failed")));
+                }
+                woff += (size_t)wr;
+            }
+            rem -= step;
+        }
+        close(out_fd);
+        total_written += flen;
+    }
+    return lean_io_result_mk_ok(lean_box_uint64(total_written));
+}

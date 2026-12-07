@@ -124,9 +124,13 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
 
     norm_scan_o = compile_module(resolved_sysroot, NORM_SCAN_LEAN, build_dir, env)
     shutil.copy2(SESSION_LEAN, lean_copy)
-    cc = shutil.which("cc") or shutil.which("gcc") or "cc"
+    cc = shutil.which("cc") or shutil.which("gcc") or str(resolved_sysroot / "bin" / "leanc")
+    cc_cmd = [cc, "-O2", "-c", "-fPIC"]
+    if Path(cc).name != "leanc":
+        cc_cmd.append(f"-I{resolved_sysroot / 'include'}")
+    cc_cmd += [str(RUNTIME_C), "-o", str(runtime_o)]
     subprocess.run(
-        [cc, "-O2", "-c", "-fPIC", f"-I{resolved_sysroot / 'include'}", str(RUNTIME_C), "-o", str(runtime_o)],
+        cc_cmd,
         cwd=build_dir,
         env=env,
         check=True,
