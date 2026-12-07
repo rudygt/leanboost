@@ -13,6 +13,9 @@ Each warm import header is captured once as an XFS-reflinked Firecracker memory 
 3. `FirecrackerWorker` restores a `File`-backed (`MAP_PRIVATE`) clone in ~2.6 ms (~20-150 MiB private
    dirty memory) and drives `Session.lean` over `AF_VSOCK`. `UnixSocketEngine` speaks the identical framed
    protocol over `AF_UNIX` so tests and non-KVM hosts exercise the full deferred-header worker path.
+
+On a miss, `FirecrackerEngine.start` returns a `LazyFirecrackerWorker`: the builder answers the first
+request before step 2's snapshot, which then runs in the background and hands the worker over to a clone.
 """
 
 from __future__ import annotations
@@ -33,8 +36,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .engine import WorkerSpec
 from .local_engine import _private_dirty_kib, ensure_session_binary
@@ -793,31 +797,7 @@ class FirecrackerWorker:
         with self._lock:
             if not self.alive():
                 return {"ok": False, "status": "crash", "error": "Firecracker clone is not running"}
-            req = dict(payload, timeout=timeout)
-            if "text" not in req and req.get("file_path"):
-                try:
-                    req["text"] = Path(req["file_path"]).read_text(encoding="utf-8")
-                except OSError as exc:
-                    return {"ok": False, "error": str(exc)}
-            t0 = time.monotonic()
-            try:
-                return self.client.rpc(req, timeout=timeout + 10.0)
-            except TimeoutError:
-                self.close()
-                return {
-                    "ok": False,
-                    "status": "timeout",
-                    "error": f"Firecracker clone timed out after {timeout:.1f}s",
-                    "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                }
-            except (ConnectionError, OSError) as exc:
-                self.close()
-                return {
-                    "ok": False,
-                    "status": "crash",
-                    "error": f"Firecracker clone failed: {exc}",
-                    "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
-                }
+            return _vm_execute(self.client, payload, timeout, self.close)
 
     def close(self) -> None:
         if self._closed:
@@ -833,6 +813,163 @@ class FirecrackerWorker:
             with contextlib.suppress(OSError):
                 self._log_fp.close()
         shutil.rmtree(self.clone_dir, ignore_errors=True)
+
+
+def _vm_execute(
+    client: SocketSessionClient, payload: dict[str, Any], timeout: float, on_failure: Callable[[], None]
+) -> dict[str, Any]:
+    """Send one request to a VM's worker; `on_failure` runs when the VM times out or drops the connection."""
+    req = dict(payload, timeout=timeout)
+    if "text" not in req and req.get("file_path"):
+        try:
+            req["text"] = Path(req["file_path"]).read_text(encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+    t0 = time.monotonic()
+    try:
+        return client.rpc(req, timeout=timeout + 10.0)
+    except TimeoutError:
+        on_failure()
+        return {
+            "ok": False,
+            "status": "timeout",
+            "error": f"Firecracker clone timed out after {timeout:.1f}s",
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+    except (ConnectionError, OSError) as exc:
+        on_failure()
+        return {
+            "ok": False,
+            "status": "crash",
+            "error": f"Firecracker clone failed: {exc}",
+            "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        }
+
+
+class _Context(NamedTuple):
+    """Where the context snapshot for one `WorkerSpec` lives, and what building it needs."""
+
+    key: str
+    dir: Path
+    pre_dir: Path
+    deps_img: Path | None
+    native: bool
+    bundle_files: list[tuple[str, Path | bytes]]
+
+
+class _Builder:
+    """A VM restored from `preimport` that has run `init_header`: the source of a context snapshot."""
+
+    def __init__(self, tmp_dir: Path, pre_dir: Path, native: bool) -> None:
+        self.tmp_dir = tmp_dir
+        self.pre_dir = pre_dir
+        self.native = native
+        self.api_sock = tmp_dir / "api.sock"
+        self.log_fp: Any = None
+        self.proc: subprocess.Popen[Any] | None = None
+        self.client: SocketSessionClient | None = None
+        self.ready_info: dict[str, Any] = {}
+        self.timing: dict[str, Any] = {}
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def kill(self) -> None:
+        if self.client is not None:
+            self.client.close()
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                self.proc.wait(timeout=5.0)
+        if self.log_fp is not None:
+            with contextlib.suppress(OSError):
+                self.log_fp.close()
+        shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+
+class LazyFirecrackerWorker:
+    """The worker for a header that has no context snapshot yet.
+
+    The VM that ran `init_header` answers the first request itself. A background thread then snapshots it
+    and moves the worker to a clone of the snapshot. The first result does not wait for the snapshot, and
+    from then on the worker holds a clone's small private memory instead of the builder's.
+    """
+
+    def __init__(self, *, engine: FirecrackerEngine, spec: WorkerSpec, builder: _Builder, ctx: _Context) -> None:
+        self.spec = spec
+        self.ready_info = builder.ready_info
+        self.native = builder.native
+        self.startup_s = round(float(builder.timing.get("boot_ms", 0.0)) / 1000.0, 3)
+        self._engine = engine
+        self._ctx = ctx
+        self._builder: _Builder | None = builder
+        self._clone: FirecrackerWorker | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+        self._snapshot_started = False
+
+    def alive(self) -> bool:
+        if self._closed:
+            return False
+        if self._clone is not None:
+            return self._clone.alive()
+        return self._builder is not None and self._builder.alive()
+
+    def parent_dirty_kib(self) -> int:
+        clone, builder = self._clone, self._builder
+        if clone is not None:
+            return clone.parent_dirty_kib()
+        if builder is not None and builder.alive() and builder.proc is not None:
+            return _private_dirty_kib(builder.proc.pid)
+        return 0
+
+    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        with self._lock:
+            if self._clone is not None:
+                return self._clone.execute(payload, timeout=timeout)
+            builder = self._builder
+            if not self.alive() or builder is None or builder.client is None:
+                return {"ok": False, "status": "crash", "error": "Firecracker clone is not running"}
+            res = _vm_execute(builder.client, payload, timeout, self.close)
+            if not self._snapshot_started and self.alive():
+                self._snapshot_started = True
+                threading.Thread(target=self._move_to_clone, name="leanboost-fc-snapshot", daemon=True).start()
+            return res
+
+    def _move_to_clone(self) -> None:
+        engine = self._engine
+        with self._lock:
+            builder = self._builder
+            if self._closed or builder is None or not builder.alive():
+                return
+            try:
+                engine._snapshot_lazy(builder, self._ctx)
+                clone = FirecrackerWorker(
+                    spec=self.spec,
+                    fc_bin=engine.firecracker_bin(),
+                    snap_dir=self._ctx.dir,
+                    clones_root=engine.clones_dir,
+                    ready_info=self.ready_info,
+                    native=self.native,
+                )
+            except Exception as exc:  # noqa: BLE001 - the builder still works: keep answering from it
+                engine._record_snapshot_error(exc)
+                with contextlib.suppress(Exception):
+                    fc_api(builder.api_sock, "PATCH", "/vm", {"state": "Resumed"})
+                return
+            self._clone = clone
+            self._builder = None
+            builder.kill()
+            if self._closed:
+                clone.close()
+
+    def close(self) -> None:
+        self._closed = True
+        builder, clone = self._builder, self._clone
+        if builder is not None:
+            builder.kill()
+        if clone is not None:
+            clone.close()
 
 
 class FirecrackerEngine:
@@ -873,6 +1010,8 @@ class FirecrackerEngine:
         self._snap_misses = 0
         self._snap_evictions = 0
         self._image_evictions = 0
+        self._snapshot_errors = 0
+        self._last_snapshot_error: str | None = None
         self._last_build_timing: dict[str, Any] | None = None
         self._session_bins: dict[Path, Path] = {}
         self._fc_ver_cache: dict[tuple[str, int, int], str] = {}
@@ -974,7 +1113,10 @@ class FirecrackerEngine:
                 "misses": self._snap_misses,
                 "evictions": self._snap_evictions,
                 "image_evictions": self._image_evictions,
+                "errors": self._snapshot_errors,
             }
+            if self._last_snapshot_error is not None:
+                out["last_error"] = self._last_snapshot_error
             if self._last_build_timing is not None:
                 out["last_build"] = dict(self._last_build_timing)
             return out
@@ -1334,16 +1476,34 @@ class FirecrackerEngine:
         self.prune_images(keep_rootfs=rootfs_img, keep_deps=deps_img, keep_preimport=pre_dir)
         return pre_dir
 
-    def ensure_context_snapshot(
+    def _ctx_lock(self, key: str) -> threading.Lock:
+        with self._ctx_locks_guard:
+            return self._ctx_locks.setdefault(key, threading.Lock())
+
+    @staticmethod
+    def _snapshot_ready(ctx_dir: Path) -> bool:
+        return (ctx_dir / "ready.json").is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file()
+
+    def _context_hit(self, ctx: _Context) -> tuple[Path, dict[str, Any], bool] | None:
+        if not self._snapshot_ready(ctx.dir):
+            return None
+        ready_file = ctx.dir / "ready.json"
+        with contextlib.suppress(OSError):
+            os.utime(ready_file, None)
+        with self._stats_lock:
+            self._snap_hits += 1
+        meta = json.loads(ready_file.read_text(encoding="utf-8"))
+        return ctx.dir, meta["ready_info"], bool(meta.get("native", ctx.native))
+
+    def _resolve_context(
         self,
         spec: WorkerSpec,
-        *,
-        bundle_files: list[tuple[str, Path | bytes]] | None = None,
-        bundle_digest: str = "",
-        dep_dirs: list[Path] | None = None,
-        native_preload: str | None = None,
-    ) -> tuple[Path, dict[str, Any], bool]:
-        """Ensure an XFS-reflinked context snapshot for `spec` exists, building it via `Diff` on miss."""
+        bundle_files: list[tuple[str, Path | bytes]] | None,
+        bundle_digest: str,
+        dep_dirs: list[Path] | None,
+        native_preload: str | None,
+    ) -> _Context:
+        """Find or build the images and the pre-import snapshot for `spec`, and key its context snapshot."""
         with self._build_lock:
             session_bin = self._session_bins.get(spec.sysroot)
             if session_bin is None:
@@ -1384,172 +1544,189 @@ class FirecrackerEngine:
             f"ctx-v2\0{pre_dir.name}\0{hashlib.sha256(pre_meta_bytes).hexdigest()[:16]}\0{bundle_digest}\0{spec.header_src}\0"
             f"{json.dumps(spec.lean_options, sort_keys=True)}".encode()
         ).hexdigest()[:16]
-        ctx_dir = self.snaps_dir / f"ctx-{ctx_key}"
+        return _Context(ctx_key, self.snaps_dir / f"ctx-{ctx_key}", pre_dir, deps_img, native, list(bundle_files or []))
 
-        with self._ctx_locks_guard:
-            ctx_lock = self._ctx_locks.setdefault(ctx_key, threading.Lock())
+    def _boot_builder(self, spec: WorkerSpec, ctx: _Context) -> _Builder:
+        """Restore `preimport` with dirty-page tracking, upload the project bundle and run `init_header`."""
+        fc_bin = self.firecracker_bin()
+        if not fc_bin.is_file():
+            raise RuntimeError(f"firecracker binary does not exist: {fc_bin}")
+        t0 = time.monotonic()
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"ctxbuild-{os.getpid()}-", dir=str(self.clones_dir)))
+        b = _Builder(tmp_dir, ctx.pre_dir, ctx.native)
+        try:
+            b.log_fp = (tmp_dir / "fc.log").open("wb")
+            b.proc = _spawn_pinned(
+                [str(fc_bin), "--api-sock", str(b.api_sock)],
+                cwd=str(tmp_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=b.log_fp,
+                stderr=subprocess.STDOUT,
+                preexec_fn=_preexec_pdeathsig,
+            )
+            wait_for_file(b.api_sock, timeout=10.0)
+            fc_api(
+                b.api_sock,
+                "PUT",
+                "/snapshot/load",
+                {
+                    "snapshot_path": str(ctx.pre_dir / "vmstate"),
+                    "mem_backend": {"backend_type": "File", "backend_path": str(ctx.pre_dir / "mem")},
+                    "track_dirty_pages": True,
+                    "resume_vm": True,
+                },
+                timeout=30.0,
+            )
+            b.client = SocketSessionClient(tmp_dir / "vsock.sock", vsock_port=DEFAULT_VSOCK_PORT, proc=b.proc)
+            t_up0 = time.monotonic()
+            if ctx.bundle_files:
+                up = b.client.upload_bundle("/mnt/project/lib/lean", ctx.bundle_files, timeout=180.0)
+                if not up.get("ok"):
+                    raise RuntimeError(f"guest bundle upload failed: {up}")
+            upload_ms = round((time.monotonic() - t_up0) * 1000.0, 2)
+            guest_lp = ["/mnt/project/lib/lean"]
+            if ctx.deps_img is not None:
+                guest_lp.append("/mnt/deps/lib/lean")
+            t_init0 = time.monotonic()
+            b.ready_info = b.client.rpc(
+                {
+                    "op": "init_header",
+                    "lean_path": guest_lp,
+                    "header_src": spec.header_src,
+                    "file_name": spec.init_rel_path,
+                    "module_name": spec.module_name,
+                    "package_name": spec.package_name,
+                    "lean_options": spec.lean_options,
+                },
+                timeout=300.0,
+            )
+            init_ms = round((time.monotonic() - t_init0) * 1000.0, 2)
+            if not b.ready_info.get("ready"):
+                raise RuntimeError(f"guest init_header failed: {b.ready_info}")
+            b.timing = {
+                "upload_ms": upload_ms,
+                "init_ms": init_ms,
+                "boot_ms": round((time.monotonic() - t0) * 1000.0, 2),
+            }
+            return b
+        except BaseException:
+            b.kill()
+            raise
 
-        with ctx_lock:
-            ready_file = ctx_dir / "ready.json"
-            if ready_file.is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file():
-                with contextlib.suppress(OSError):
-                    os.utime(ready_file, None)
-                with self._stats_lock:
-                    self._snap_hits += 1
-                meta = json.loads(ready_file.read_text(encoding="utf-8"))
-                return ctx_dir, meta["ready_info"], bool(meta.get("native", native))
+    def _snapshot_builder(self, b: _Builder, ctx_dir: Path) -> None:
+        """Publish `b`'s memory as `ctx_dir`: its `Diff` merged onto a reflink copy of `preimport/mem`.
 
-            fc_bin = self.firecracker_bin()
-            if not fc_bin.is_file():
-                raise RuntimeError(f"firecracker binary does not exist: {fc_bin}")
+        The caller holds the context lock and a build slot, and kills `b` afterwards."""
+        if b.client is not None:
+            b.client.close()
+        time.sleep(0.05)
+        tmp_ctx = self.snaps_dir / f".tmp-ctx-{os.getpid()}-{time.monotonic_ns()}"
+        tmp_ctx.mkdir(parents=True, exist_ok=True)
+        try:
+            t_diff0 = time.monotonic()
+            fc_api(b.api_sock, "PATCH", "/vm", {"state": "Paused"})
+            diff_mem = tmp_ctx / "diff.mem"
+            fc_api(
+                b.api_sock,
+                "PUT",
+                "/snapshot/create",
+                {
+                    "snapshot_type": "Diff",
+                    "snapshot_path": str(tmp_ctx / "vmstate"),
+                    "mem_file_path": str(diff_mem),
+                },
+                timeout=180.0,
+            )
+            diff_ms = round((time.monotonic() - t_diff0) * 1000.0, 2)
 
+            t_ref0 = time.monotonic()
+            target_mem = tmp_ctx / "mem"
+            cp_res = subprocess.run(
+                ["cp", "--reflink=auto", "--sparse=always", str(b.pre_dir / "mem"), str(target_mem)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if cp_res.returncode != 0:
+                shutil.copyfile(b.pre_dir / "mem", target_mem)
+            reflink_ms = round((time.monotonic() - t_ref0) * 1000.0, 2)
+
+            # preimport/mem is already hole-punched and merge_diff_sparse copies only SEEK_DATA extents,
+            # so avoid scanning all 5 GiB of target_mem again with `fallocate -d`.
+            merge_stats = merge_diff_sparse(target_mem, diff_mem)
+            diff_mem.unlink(missing_ok=True)
+            snapshot_ms = round((time.monotonic() - t_diff0) * 1000.0, 2)
+            timing = {
+                **b.timing,
+                "diff_ms": diff_ms,
+                "reflink_ms": reflink_ms,
+                "merge_ms": merge_stats["merge_ms"],
+                "dirty_mib": merge_stats["dirty_mib"],
+                "snapshot_ms": snapshot_ms,
+                "total_ms": round(float(b.timing.get("boot_ms", 0.0)) + snapshot_ms, 2),
+            }
+            (tmp_ctx / "ready.json").write_text(
+                json.dumps(
+                    {
+                        "preimport": b.pre_dir.name,
+                        "ready_info": b.ready_info,
+                        "native": b.native,
+                        "merge": merge_stats,
+                        "timing": timing,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            if ctx_dir.exists():
+                shutil.rmtree(tmp_ctx, ignore_errors=True)
+            else:
+                tmp_ctx.rename(ctx_dir)
+        except BaseException:
+            shutil.rmtree(tmp_ctx, ignore_errors=True)
+            raise
+        with self._stats_lock:
+            self._snap_misses += 1
+            self._last_build_timing = timing
+        with self._build_lock:
+            self.prune_context_snapshots(keep=ctx_dir)
+
+    def _snapshot_lazy(self, b: _Builder, ctx: _Context) -> None:
+        """Snapshot a builder that has been answering requests, unless another builder already wrote `ctx`."""
+        with self._ctx_lock(ctx.key):
+            if self._snapshot_ready(ctx.dir):
+                return
             with self._ctx_build_sem:
-                if ready_file.is_file() and (ctx_dir / "mem").is_file() and (ctx_dir / "vmstate").is_file():
-                    with contextlib.suppress(OSError):
-                        os.utime(ready_file, None)
-                    with self._stats_lock:
-                        self._snap_hits += 1
-                    meta = json.loads(ready_file.read_text(encoding="utf-8"))
-                    return ctx_dir, meta["ready_info"], bool(meta.get("native", native))
+                self._snapshot_builder(b, ctx.dir)
 
-                t_build0 = time.monotonic()
-                tmp_build = Path(tempfile.mkdtemp(prefix=f"ctxbuild-{os.getpid()}-", dir=str(self.clones_dir)))
-                tmp_ctx = self.snaps_dir / f".tmp-ctx-{os.getpid()}-{time.monotonic_ns()}"
-                tmp_ctx.mkdir(parents=True, exist_ok=True)
-                api_sock = tmp_build / "api.sock"
-                vsock_uds = tmp_build / "vsock.sock"
-                log_fp: Any = None
-                proc: subprocess.Popen[Any] | None = None
+    def _record_snapshot_error(self, exc: BaseException) -> None:
+        with self._stats_lock:
+            self._snapshot_errors += 1
+            self._last_snapshot_error = f"{type(exc).__name__}: {exc}"[:500]
+
+    def ensure_context_snapshot(
+        self,
+        spec: WorkerSpec,
+        *,
+        bundle_files: list[tuple[str, Path | bytes]] | None = None,
+        bundle_digest: str = "",
+        dep_dirs: list[Path] | None = None,
+        native_preload: str | None = None,
+    ) -> tuple[Path, dict[str, Any], bool]:
+        """Ensure an XFS-reflinked context snapshot for `spec` exists, building it via `Diff` on miss."""
+        ctx = self._resolve_context(spec, bundle_files, bundle_digest, dep_dirs, native_preload)
+        with self._ctx_lock(ctx.key):
+            if (hit := self._context_hit(ctx)) is not None:
+                return hit
+            with self._ctx_build_sem:
+                if (hit := self._context_hit(ctx)) is not None:
+                    return hit
+                b = self._boot_builder(spec, ctx)
                 try:
-                    log_fp = (tmp_build / "fc.log").open("wb")
-                    proc = _spawn_pinned(
-                        [str(fc_bin), "--api-sock", str(api_sock)],
-                        cwd=str(tmp_build),
-                        stdin=subprocess.DEVNULL,
-                        stdout=log_fp,
-                        stderr=subprocess.STDOUT,
-                        preexec_fn=_preexec_pdeathsig,
-                    )
-                    wait_for_file(api_sock, timeout=10.0)
-                    fc_api(
-                        api_sock,
-                        "PUT",
-                        "/snapshot/load",
-                        {
-                            "snapshot_path": str(pre_dir / "vmstate"),
-                            "mem_backend": {"backend_type": "File", "backend_path": str(pre_dir / "mem")},
-                            "track_dirty_pages": True,
-                            "resume_vm": True,
-                        },
-                        timeout=30.0,
-                    )
-                    client = SocketSessionClient(vsock_uds, vsock_port=DEFAULT_VSOCK_PORT, proc=proc)
-                    try:
-                        t_up0 = time.monotonic()
-                        if bundle_files:
-                            up = client.upload_bundle("/mnt/project/lib/lean", bundle_files, timeout=180.0)
-                            if not up.get("ok"):
-                                raise RuntimeError(f"guest bundle upload failed: {up}")
-                        upload_ms = round((time.monotonic() - t_up0) * 1000.0, 2)
-                        guest_lp = ["/mnt/project/lib/lean"]
-                        if deps_img is not None:
-                            guest_lp.append("/mnt/deps/lib/lean")
-                        t_init0 = time.monotonic()
-                        ready_info = client.rpc(
-                            {
-                                "op": "init_header",
-                                "lean_path": guest_lp,
-                                "header_src": spec.header_src,
-                                "file_name": spec.init_rel_path,
-                                "module_name": spec.module_name,
-                                "package_name": spec.package_name,
-                                "lean_options": spec.lean_options,
-                            },
-                            timeout=300.0,
-                        )
-                        init_ms = round((time.monotonic() - t_init0) * 1000.0, 2)
-                        if not ready_info.get("ready"):
-                            raise RuntimeError(f"guest init_header failed: {ready_info}")
-                    finally:
-                        client.close()
-                    time.sleep(0.05)
-
-                    t_diff0 = time.monotonic()
-                    fc_api(api_sock, "PATCH", "/vm", {"state": "Paused"})
-                    diff_mem = tmp_ctx / "diff.mem"
-                    fc_api(
-                        api_sock,
-                        "PUT",
-                        "/snapshot/create",
-                        {
-                            "snapshot_type": "Diff",
-                            "snapshot_path": str(tmp_ctx / "vmstate"),
-                            "mem_file_path": str(diff_mem),
-                        },
-                        timeout=180.0,
-                    )
-                    diff_ms = round((time.monotonic() - t_diff0) * 1000.0, 2)
-
-                    t_ref0 = time.monotonic()
-                    target_mem = tmp_ctx / "mem"
-                    cp_res = subprocess.run(
-                        ["cp", "--reflink=auto", "--sparse=always", str(pre_dir / "mem"), str(target_mem)],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if cp_res.returncode != 0:
-                        shutil.copyfile(pre_dir / "mem", target_mem)
-                    reflink_ms = round((time.monotonic() - t_ref0) * 1000.0, 2)
-
-                    # preimport/mem is already hole-punched and merge_diff_sparse copies only SEEK_DATA extents,
-                    # so avoid scanning all 5 GiB of target_mem again with `fallocate -d`.
-                    merge_stats = merge_diff_sparse(target_mem, diff_mem)
-                    diff_mem.unlink(missing_ok=True)
-                    timing = {
-                        "upload_ms": upload_ms,
-                        "init_ms": init_ms,
-                        "diff_ms": diff_ms,
-                        "reflink_ms": reflink_ms,
-                        "merge_ms": merge_stats["merge_ms"],
-                        "dirty_mib": merge_stats["dirty_mib"],
-                        "total_ms": round((time.monotonic() - t_build0) * 1000.0, 2),
-                    }
-                    (tmp_ctx / "ready.json").write_text(
-                        json.dumps(
-                            {
-                                "preimport": pre_dir.name,
-                                "ready_info": ready_info,
-                                "native": native,
-                                "merge": merge_stats,
-                                "timing": timing,
-                            },
-                            indent=2,
-                        ),
-                        encoding="utf-8",
-                    )
-                    if ctx_dir.exists():
-                        shutil.rmtree(tmp_ctx, ignore_errors=True)
-                    else:
-                        tmp_ctx.rename(ctx_dir)
-                    with self._stats_lock:
-                        self._snap_misses += 1
-                        self._last_build_timing = timing
-                    with self._build_lock:
-                        self.prune_context_snapshots(keep=ctx_dir)
-                    return ctx_dir, ready_info, native
-                except Exception:
-                    shutil.rmtree(tmp_ctx, ignore_errors=True)
-                    raise
+                    self._snapshot_builder(b, ctx.dir)
                 finally:
-                    if proc is not None and proc.poll() is None:
-                        proc.kill()
-                        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                            proc.wait(timeout=5.0)
-                    if log_fp is not None:
-                        with contextlib.suppress(OSError):
-                            log_fp.close()
-                    shutil.rmtree(tmp_build, ignore_errors=True)
+                    b.kill()
+                return ctx.dir, b.ready_info, ctx.native
 
     def start(
         self,
@@ -1559,15 +1736,19 @@ class FirecrackerEngine:
         bundle_digest: str = "",
         dep_dirs: list[Path] | None = None,
         native_preload: str | None = None,
-    ) -> FirecrackerWorker:
+    ) -> FirecrackerWorker | LazyFirecrackerWorker:
+        """A clone of `spec`'s context snapshot; on a miss, the VM that builds it (`LazyFirecrackerWorker`)."""
         for attempt in range(2):
-            snap_dir, ready_info, native = self.ensure_context_snapshot(
-                spec,
-                bundle_files=bundle_files,
-                bundle_digest=bundle_digest,
-                dep_dirs=dep_dirs,
-                native_preload=native_preload,
-            )
+            ctx = self._resolve_context(spec, bundle_files, bundle_digest, dep_dirs, native_preload)
+            with self._ctx_lock(ctx.key):
+                hit = self._context_hit(ctx)
+                if hit is None:
+                    with self._ctx_build_sem:
+                        hit = self._context_hit(ctx)
+                        if hit is None:
+                            builder = self._boot_builder(spec, ctx)
+                            return LazyFirecrackerWorker(engine=self, spec=spec, builder=builder, ctx=ctx)
+            snap_dir, ready_info, native = hit
             try:
                 return FirecrackerWorker(
                     spec=spec,

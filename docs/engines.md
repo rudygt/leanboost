@@ -91,10 +91,12 @@ only when the same variable is set in the server's own environment, so set it on
 
 ## `firecracker`: workers in microVMs
 
-The Firecracker engine runs each worker in a networkless KVM microVM. A worker that has loaded
-a file's imports is captured once as a memory snapshot; each request restores a copy-on-write
-clone of it in about 2.6 ms, talks to it over `AF_VSOCK`, and throws it away. A proof runs
-with no network and sees only the microVM's own disks.
+The Firecracker engine runs each worker in a networkless KVM microVM, and talks to it over
+`AF_VSOCK`. The first time a set of imports is needed, a microVM loads them and answers that
+first request itself. Its memory is then saved as a snapshot in the background, and the worker
+moves to a copy-on-write clone of the snapshot. A later worker for the same imports restores a
+clone in milliseconds instead of loading them again. A proof runs with no network and sees only
+the microVM's own disks.
 
 ```sh
 LEANBOOST_ENGINE=firecracker leanboost-session check MyProject/Foo.lean

@@ -501,6 +501,107 @@ class TestRemoteHardening(unittest.TestCase):
             pool.close()
             self.assertEqual(closed, [True])
 
+    def test_lazy_firecracker_worker_answers_from_builder_then_moves_to_clone(self) -> None:
+        from leanboost import firecracker_engine as fe
+
+        class FakeClient:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def rpc(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                return {"ok": True, "served_by": self.name}
+
+            def close(self) -> None:
+                pass
+
+        class FakeBuilder:
+            def __init__(self) -> None:
+                self.client = FakeClient("builder")
+                self.api_sock = Path("/nonexistent/api.sock")
+                self.ready_info = {"ready": True}
+                self.native = False
+                self.timing = {"boot_ms": 1200.0}
+                self.proc = None
+                self.killed = False
+
+            def alive(self) -> bool:
+                return not self.killed
+
+            def kill(self) -> None:
+                self.killed = True
+
+        class FakeClone:
+            def __init__(self, **_: Any) -> None:
+                self.closed = False
+
+            def alive(self) -> bool:
+                return not self.closed
+
+            def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                return {"ok": True, "served_by": "clone"}
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeEngine:
+            clones_dir = Path("/nonexistent")
+
+            def __init__(self, *, fail: bool) -> None:
+                self.fail = fail
+                self.snapshots = 0
+                self.errors: list[str] = []
+
+            def firecracker_bin(self) -> Path:
+                return Path("/nonexistent/firecracker")
+
+            def _snapshot_lazy(self, builder: Any, ctx: Any) -> None:
+                self.snapshots += 1
+                if self.fail:
+                    raise RuntimeError("no space left on device")
+
+            def _record_snapshot_error(self, exc: BaseException) -> None:
+                self.errors.append(str(exc))
+
+        def wait_for(cond: Any) -> None:
+            deadline = time.monotonic() + 5.0
+            while not cond() and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+        spec = WorkerSpec(
+            sysroot=Path("/"), lean_path=(), header_src="import Mathlib\n", init_rel_path="X.lean", module_name="X", package_name=""
+        )
+        ctx = fe._Context("k", Path("/nonexistent/ctx-k"), Path("/nonexistent/pre"), None, False, [])
+        with patch.object(fe, "FirecrackerWorker", FakeClone):
+            # The builder answers the first request; the snapshot comes after it, then the clone takes over.
+            eng = FakeEngine(fail=False)
+            b = FakeBuilder()
+            w = fe.LazyFirecrackerWorker(engine=eng, spec=spec, builder=b, ctx=ctx)  # type: ignore[arg-type]
+            self.assertEqual(w.startup_s, 1.2)
+            self.assertEqual(eng.snapshots, 0)
+            self.assertEqual(w.execute({"op": "check"})["served_by"], "builder")
+            wait_for(lambda: b.killed)
+            self.assertEqual(w.execute({"op": "check"})["served_by"], "clone")
+            self.assertTrue(b.killed)
+            self.assertEqual(eng.snapshots, 1)
+            w.close()
+            self.assertFalse(w.alive())
+
+            # A failed snapshot resumes the builder, which keeps answering; it is not retried.
+            eng = FakeEngine(fail=True)
+            b = FakeBuilder()
+            w = fe.LazyFirecrackerWorker(engine=eng, spec=spec, builder=b, ctx=ctx)  # type: ignore[arg-type]
+            with patch.object(fe, "fc_api") as fc_api:
+                w.execute({"op": "check"})
+                wait_for(lambda: bool(eng.errors))
+                self.assertEqual(w.execute({"op": "check"})["served_by"], "builder")
+                fc_api.assert_called_once_with(b.api_sock, "PATCH", "/vm", {"state": "Resumed"})
+            self.assertEqual(w.execute({"op": "check"})["served_by"], "builder")
+            self.assertEqual(eng.snapshots, 1)
+            self.assertEqual(eng.errors, ["no space left on device"])
+            self.assertTrue(w.alive())
+            w.close()
+            self.assertTrue(b.killed)
+
     def test_firecracker_context_snapshot_lru_prunes_oldest_and_keeps_preimport(self) -> None:
         from leanboost.firecracker_engine import FirecrackerEngine
 
