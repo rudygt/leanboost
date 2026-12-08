@@ -66,7 +66,9 @@ class WorkerPool:
         self._affinity: OrderedDict[tuple[str, str], _Replica] = OrderedDict()
         self._hungry: Counter[str] = Counter()  # requests that would take any free worker of the key, or a new one
         self._waiting_files: Counter[tuple[str, str]] = Counter()
-        self._full_s: OrderedDict[tuple[str, str], float] = OrderedDict()  # last check of a file on a new worker
+        # How long a full check of each file takes, as far as the pool knows: its last request on a worker new to
+        # it, or a longer request on that worker since.
+        self._full_s: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._failures: dict[str, tuple[int, Exception]] = {}
         self._clock = 0
         self._closed = False
@@ -82,15 +84,19 @@ class WorkerPool:
         one: with every worker of a key leased, the second would wait for the first."""
         r, cold, fresh = self._claim(key, file, start, restart)
         t0 = time.monotonic()
+        ok = False
         try:
             assert r.worker is not None
             yield r.worker, cold
+            ok = True
         finally:
-            self._release(r, (key, file) if fresh else None, time.monotonic() - t0)
+            self._release(r, (key, file) if ok else None, fresh, time.monotonic() - t0)
 
     @contextlib.contextmanager
     def lease_matching(self, match: Callable[[Worker], bool]) -> Iterator[Worker | None]:
-        """A ready worker of any key that `match` accepts, an idle one first, or None if there is none."""
+        """A ready worker of any key that `match` accepts, or None if there is none: an idle one first, else the
+        least busy, even where a worker runs one request at a time. A lookup is short, so it waits on that worker
+        rather than start another."""
         with self._cond:
             found = [r for r in self._live if r.worker is not None and r.worker.alive() and match(r.worker)]
             r = min(found, key=lambda x: (0 if self._takes_more(x) else x.busy, -x.used), default=None)
@@ -242,13 +248,16 @@ class WorkerPool:
         if unwanted:
             w.close()
 
-    def _release(self, r: _Replica, full: tuple[str, str] | None = None, took: float = 0.0) -> None:
-        """`full`: the file `r` ran for the first time, which took `took` seconds."""
+    def _release(
+        self, r: _Replica, file: tuple[str, str] | None = None, fresh: bool = False, took: float = 0.0
+    ) -> None:
+        """`file`: the file of a lease that ended without an error after `took` seconds; `fresh`: the lease was the
+        file's first on `r`."""
         with self._cond:
             r.busy -= 1
-            if full is not None:
-                self._full_s[full] = took
-                self._full_s.move_to_end(full)
+            if file is not None:
+                known = self._full_s.pop(file, None)
+                self._full_s[file] = took if fresh or known is None else max(known, took)
                 while len(self._full_s) > AFFINITY_LIMIT:
                     self._full_s.popitem(last=False)
             done = r.retired and r.busy == 0 and r in self._draining
@@ -281,6 +290,10 @@ class WorkerPool:
             old.files -= 1
         self._affinity[(key, file)] = r
         r.files += 1
+        if r.files > MAX_FILES:  # the worker keeps checkpoints for its last MAX_FILES files only
+            oldest = next(kf for kf, x in self._affinity.items() if x is r)
+            del self._affinity[oldest]
+            r.files -= 1
         while len(self._affinity) > AFFINITY_LIMIT:
             _, old = self._affinity.popitem(last=False)
             old.files -= 1

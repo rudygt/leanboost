@@ -913,6 +913,7 @@ class LazyFirecrackerWorker:
         self._lock = threading.Lock()
         self._closed = False
         self._snapshot_started = False
+        self._snapshot_failed = False
 
     def alive(self) -> bool:
         if self._closed:
@@ -942,6 +943,11 @@ class LazyFirecrackerWorker:
                 threading.Thread(target=self._move_to_clone, name="leanboost-fc-snapshot", daemon=True).start()
             return res
 
+    def may_snapshot(self) -> bool:
+        """Whether the builder may still write the context's snapshot: it runs, and has not failed to."""
+        builder = self._builder
+        return not self._closed and not self._snapshot_failed and builder is not None and builder.alive()
+
     def snapshot_now(self) -> None:
         """Snapshot the builder once its request in progress, if any, ends, so that another worker of this
         context can clone it; nothing if that already happened or failed."""
@@ -952,7 +958,7 @@ class LazyFirecrackerWorker:
         engine = self._engine
         with self._lock:
             builder = self._builder
-            if self._closed or builder is None or not builder.alive():
+            if self._closed or self._snapshot_failed or builder is None or not builder.alive():
                 return
             try:
                 engine._snapshot_lazy(builder, self._ctx)
@@ -967,6 +973,7 @@ class LazyFirecrackerWorker:
             except Exception as exc:  # noqa: BLE001 - the builder still works: keep answering from it
                 if self._closed:
                     return  # close() killed the builder mid-snapshot: a shutdown, not a snapshot failure
+                self._snapshot_failed = True
                 engine._record_snapshot_error(exc)
                 with contextlib.suppress(Exception):
                     fc_api(builder.api_sock, "PATCH", "/vm", {"state": "Resumed"})
@@ -1756,24 +1763,28 @@ class FirecrackerEngine:
     ) -> FirecrackerWorker | LazyFirecrackerWorker:
         """A clone of `spec`'s context snapshot; on a miss, the VM that builds it (`LazyFirecrackerWorker`).
 
-        While another start's builder for the context has yet to write the snapshot, this start has it write
+        While another start's builder for the context may still write the snapshot, this start has it write
         the snapshot now and clones that, rather than boot a second builder."""
         for attempt in range(2):
             ctx = self._resolve_context(spec, bundle_files, bundle_digest, dep_dirs, native_preload)
-            with self._ctx_lock(ctx.key):
-                building = None if self._snapshot_ready(ctx.dir) else self._building.get(ctx.key)
-            if building is not None:
-                building.snapshot_now()  # outside the context lock, which the snapshot takes
-            with self._ctx_lock(ctx.key):
-                hit = self._context_hit(ctx)
-                if hit is None:
-                    with self._ctx_build_sem:
-                        hit = self._context_hit(ctx)
-                        if hit is None:
+            while True:
+                with self._ctx_lock(ctx.key):
+                    hit = self._context_hit(ctx)
+                    if hit is not None:
+                        break
+                    building = self._building.get(ctx.key)
+                    if building is None or not building.may_snapshot():
+                        with self._ctx_build_sem:
+                            hit = self._context_hit(ctx)
+                            if hit is not None:
+                                break
                             builder = self._boot_builder(spec, ctx)
                             lazy = LazyFirecrackerWorker(engine=self, spec=spec, builder=builder, ctx=ctx)
                             self._building[ctx.key] = lazy
                             return lazy
+                # Outside the context lock, which the snapshot takes. Afterwards the snapshot is there, or
+                # `building` may no longer write it, so the loop ends.
+                building.snapshot_now()
             snap_dir, ready_info, native = hit
             try:
                 return FirecrackerWorker(

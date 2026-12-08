@@ -617,14 +617,16 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertEqual(eng.errors, [])
             self.assertFalse(w.alive())
 
-    def test_a_second_firecracker_start_clones_the_first_builder_instead_of_booting_another(self) -> None:
+    @contextlib.contextmanager
+    def fake_firecracker(self, *, requests_wait: threading.Event | None = None, snapshot_error: str = "", boot_s: float = 0.0):
+        """A `FirecrackerEngine` whose VMs are fakes: yields it, a spec, the builders it booted and the snapshots
+        it tried. Builder requests wait for `requests_wait`; snapshots fail with `snapshot_error`."""
         from leanboost import firecracker_engine as fe
-
-        first_request = threading.Event()
 
         class Client:
             def rpc(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
-                first_request.wait(5)
+                if requests_wait is not None:
+                    requests_wait.wait(5)
                 return {"ok": True, "served_by": "builder"}
 
         class Builder:
@@ -652,7 +654,18 @@ class TestRemoteHardening(unittest.TestCase):
             def close(self) -> None:
                 self.closed = True
 
+        boots: list[Builder] = []
+        tried: list[Path] = []
+
+        def boot(spec: WorkerSpec, ctx: Any) -> Builder:
+            time.sleep(boot_s)
+            boots.append(Builder())
+            return boots[-1]
+
         def snapshot(b: Builder, ctx_dir: Path) -> None:
+            tried.append(ctx_dir)
+            if snapshot_error:
+                raise RuntimeError(snapshot_error)
             ctx_dir.mkdir(parents=True)
             (ctx_dir / "ready.json").write_text(json.dumps({"ready_info": b.ready_info}))
             (ctx_dir / "mem").write_bytes(b"")
@@ -664,34 +677,87 @@ class TestRemoteHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             eng = fe.FirecrackerEngine(work_dir=Path(td))
             ctx = fe._Context("k", Path(td) / "snaps" / "ctx-k", Path(td) / "pre", None, False, [])
-            boots: list[Builder] = []
             with (
                 patch.object(eng, "_resolve_context", return_value=ctx),
-                patch.object(eng, "_boot_builder", side_effect=lambda spec, ctx: boots.append(Builder()) or boots[-1]),
+                patch.object(eng, "_boot_builder", side_effect=boot),
                 patch.object(eng, "_snapshot_builder", side_effect=snapshot),
                 patch.object(eng, "firecracker_bin", return_value=Path("/nonexistent/firecracker")),
                 patch.object(fe, "FirecrackerWorker", Clone),
+                patch.object(fe, "fc_api"),
             ):
-                lazy = eng.start(spec)
-                self.assertIsInstance(lazy, fe.LazyFirecrackerWorker)
-                answer: list[dict[str, Any]] = []
-                running = threading.Thread(target=lambda: answer.append(lazy.execute({"op": "check"})))
-                running.start()
-                more: list[Any] = []
-                starting = [threading.Thread(target=lambda: more.append(eng.start(spec))) for _ in range(2)]
-                for t in starting:
-                    t.start()
-                time.sleep(0.3)
-                self.assertEqual(more, [])  # the snapshot waits for the builder's request to end
-                first_request.set()
-                running.join(5)
-                for t in starting:
-                    t.join(5)
-                self.assertEqual(answer, [{"ok": True, "served_by": "builder"}])
-                self.assertEqual([type(w) for w in more], [Clone, Clone])
-                self.assertEqual(len(boots), 1)
-                self.assertTrue(boots[0].killed)
-                self.assertEqual(lazy.execute({"op": "check"})["served_by"], "clone")
+                yield eng, spec, boots, tried
+
+    def test_a_second_firecracker_start_clones_the_first_builder_instead_of_booting_another(self) -> None:
+        from leanboost import firecracker_engine as fe
+
+        first_request = threading.Event()
+        with self.fake_firecracker(requests_wait=first_request) as (eng, spec, boots, _):
+            lazy = eng.start(spec)
+            self.assertIsInstance(lazy, fe.LazyFirecrackerWorker)
+            answer: list[dict[str, Any]] = []
+            running = threading.Thread(target=lambda: answer.append(lazy.execute({"op": "check"})))
+            running.start()
+            more: list[Any] = []
+            starting = [threading.Thread(target=lambda: more.append(eng.start(spec))) for _ in range(2)]
+            for t in starting:
+                t.start()
+            time.sleep(0.3)
+            self.assertEqual(more, [])  # the snapshot waits for the builder's request to end
+            first_request.set()
+            running.join(5)
+            for t in starting:
+                t.join(5)
+            self.assertEqual(answer, [{"ok": True, "served_by": "builder"}])
+            self.assertTrue(all(isinstance(w, fe.FirecrackerWorker) for w in more) and len(more) == 2)
+            self.assertEqual(len(boots), 1)
+            self.assertTrue(boots[0].killed)
+            self.assertEqual(lazy.execute({"op": "check"})["served_by"], "clone")
+
+    def test_firecracker_starts_racing_for_a_new_context_boot_one_builder(self) -> None:
+        from leanboost import firecracker_engine as fe
+
+        class YieldingLock:
+            """A lock whose holder pauses after it lets go, so that the other start runs in between."""
+
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+
+            def __enter__(self) -> None:
+                self._lock.acquire()
+
+            def __exit__(self, *exc: object) -> None:
+                self._lock.release()
+                time.sleep(0.05)
+
+        ctx_lock = YieldingLock()
+        with self.fake_firecracker(boot_s=0.3) as (eng, spec, boots, _), patch.object(eng, "_ctx_lock", return_value=ctx_lock):
+            together = threading.Barrier(2, timeout=5.0)
+            started: list[Any] = []
+
+            def start() -> None:
+                together.wait()
+                started.append(eng.start(spec))
+
+            threads = [threading.Thread(target=start) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(5)
+            self.assertEqual(len(boots), 1)
+            self.assertEqual(sorted(isinstance(w, fe.LazyFirecrackerWorker) for w in started), [False, True])
+
+    def test_a_firecracker_builder_tries_its_snapshot_once(self) -> None:
+        from leanboost import firecracker_engine as fe
+
+        with self.fake_firecracker(snapshot_error="no space left on device") as (eng, spec, boots, tried):
+            first = eng.start(spec)
+            second = eng.start(spec)  # the first builder's snapshot fails, so this one boots its own
+            self.assertEqual((len(boots), len(tried)), (2, 1))
+            self.assertIsInstance(second, fe.LazyFirecrackerWorker)
+            first.snapshot_now()
+            self.assertEqual(first.execute({"op": "check"})["served_by"], "builder")
+            time.sleep(0.2)
+            self.assertEqual(len(tried), 1)
 
     def test_socket_client_never_reads_the_reply_of_a_timed_out_request(self) -> None:
         import socket

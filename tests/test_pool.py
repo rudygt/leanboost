@@ -8,6 +8,7 @@ import time
 import unittest
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import patch
 
 from leanboost.pool import WorkerPool
 
@@ -215,6 +216,50 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(b.taken.wait(5))
         self.assertIsNot(b.worker, a.worker)
         self.assertEqual(start.calls, 2)
+
+    def test_a_file_waits_as_long_as_its_slowest_check_since_it_moved_took(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        with pool.lease("k", "A", start):
+            pass  # a stub: its first check is quick
+        with pool.lease("k", "A", start):
+            time.sleep(0.6)  # the file grew
+        with pool.lease("k", "B", start):
+            pass
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(b.taken.wait(5))
+        a = self.hold(pool, "k", "A", start)
+        self.assertFalse(a.taken.wait(0.3))
+        self.assertTrue(a.taken.wait(5))
+        self.assertIsNot(a.worker, b.worker)
+
+    def test_a_request_that_fails_does_not_set_how_long_its_file_waits(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        with self.assertRaises(TimeoutError), pool.lease("k", "A", start):
+            time.sleep(0.6)
+            raise TimeoutError
+        with pool.lease("k", "A", start):
+            pass
+        with pool.lease("k", "B", start):
+            pass
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(b.taken.wait(5))
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(0.3))  # the quick check that worked is what counts
+        self.assertIsNot(a.worker, b.worker)
+
+    def test_a_worker_holds_only_as_many_files_as_it_keeps_checkpoints_for(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        with patch("leanboost.pool.MAX_FILES", 2):
+            with pool.lease("k", "A", start):
+                time.sleep(0.6)
+            for f in ("B", "C"):  # the worker now keeps B's and C's checkpoints, not A's
+                with pool.lease("k", f, start):
+                    pass
+            c = self.hold(pool, "k", "C", start)
+            self.assertTrue(c.taken.wait(5))
+            a = self.hold(pool, "k", "A", start)
+            self.assertTrue(a.taken.wait(0.3))  # nothing to wait for on C's worker
+            self.assertIsNot(a.worker, c.worker)
 
     def test_a_worker_that_frees_up_goes_to_a_request_waiting_for_one_of_its_files(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
