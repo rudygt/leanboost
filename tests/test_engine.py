@@ -16,11 +16,13 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec, default_engine
 from leanboost.local_engine import repl_tags
+from leanboost.pool import MAX_FILES
 from leanboost.session import NATIVE_HINT, FileSessionPool, _rpc, ensure_daemon, native_hint, stop_daemon
 from leanboost.session import main as session_main
 from leanboost.toolchain import discover_native_preload
@@ -38,6 +40,8 @@ class FakeWorker:
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         self.requests.append(payload)
+        if self.engine.on_execute is not None:
+            self.engine.on_execute()
         if self.engine.dirty_after_request is not None:
             self.dirty = self.engine.dirty_after_request
         if self.engine.header_changed_once:
@@ -57,11 +61,13 @@ class FakeWorker:
 
 class FakeEngine:
     name = "fake"
+    concurrent = False
 
     def __init__(self) -> None:
         self.started: list[FakeWorker] = []
         self.dead = self.header_changed_once = self.native = False
         self.dirty_after_request: int | None = None
+        self.on_execute: Callable[[], Any] | None = None
 
     def start(self, spec: WorkerSpec) -> FakeWorker:
         w = FakeWorker(spec, self)
@@ -139,6 +145,26 @@ class TestPoolOverAnEngine(unittest.TestCase):
         self.assertEqual([r["op"] for r in w.requests], ["check", "check"])
         self.assertEqual(w.requests[0]["file_path"], str(a.resolve()))
         self.assertEqual(self.pool.status()["workers"][0]["engine"], "fake")
+
+    def test_files_of_one_header_are_checked_at_once(self) -> None:
+        pool = self.new_pool(max_open=1, replicas=2)
+        both_running = threading.Barrier(2, timeout=5)  # broken, and the checks fail, if they run one at a time
+        self.engine.on_execute = both_running.wait
+        files = [self.file(f"{n}.lean", "import Init") for n in ("A", "B")]
+        results: dict[str, dict[str, Any]] = {}
+        threads = [threading.Thread(target=lambda f=f: results.__setitem__(f.name, pool.check(f))) for f in files]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(sorted(results), ["A.lean", "B.lean"])
+        self.assertTrue(all(r["ok"] for r in results.values()), results)
+        self.assertEqual(len(self.engine.started), 2)
+        self.assertEqual(sorted(w["busy"] for w in pool.status()["workers"]), [0, 0])
+
+    def test_each_request_tells_the_worker_how_many_files_to_keep(self) -> None:
+        self.pool.check(self.file("A.lean", "import Init"))
+        self.assertEqual(self.engine.started[0].requests[0]["max_files"], MAX_FILES)
 
     def test_another_header_evicts_the_oldest_worker_past_max_open(self) -> None:
         self.pool.check(self.file("A.lean", "import Init"))

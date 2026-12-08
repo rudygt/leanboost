@@ -348,6 +348,7 @@ class LocalForkWorker:
 
 class LocalForkEngine:
     name = "local"
+    concurrent = False
 
     def __init__(self, session_bin: Path | None = None) -> None:
         """`session_bin` overrides the worker binary built for each toolchain."""

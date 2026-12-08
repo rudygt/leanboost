@@ -40,6 +40,7 @@ from typing import Any
 from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
+from .pool import DEFAULT_REPLICAS, MAX_FILES, WorkerPool
 from .session import BUILD_ID, _IMPORT_RE, _cgroup_dirs, machine_memory_kib
 from .toolchain import (
     CACHE_ROOT,
@@ -684,24 +685,24 @@ class RemoteSessionHub:
         max_open: int | None = None,
         memory_percent: float = DEFAULT_REMOTE_MEM_PCT,
         max_inflight: int | None = None,
+        replicas: int | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.engine = engine or select_backend_engine(engine_mode, fc_dir=self.state_dir / "firecracker")
         self.cas = CASStore(self.state_dir)
         self.manifests = ManifestStore(self.state_dir, default_project=default_project)
-        self.max_open = max_open or (6 if self.engine.name == "firecracker" else 2)
-        self.memory_budget_kib = int(machine_memory_kib() * memory_percent / 100.0)
+        self._pool = WorkerPool(
+            max_open=max_open or (6 if self.engine.name == "firecracker" else 2),
+            replicas=replicas or DEFAULT_REPLICAS,
+            memory_budget_kib=int(machine_memory_kib() * memory_percent / 100.0),
+            concurrent=self.engine.concurrent,
+        )
         self.max_inflight = max_inflight or min(max(1, os.cpu_count() or 4), 4)
         self._inflight_sem = threading.Semaphore(self.max_inflight)
         self._inflight_active = 0
         self._manifest_ops = 0
         self._inflight_lock = threading.Lock()
-        self._pool_lock = threading.Lock()
-        self._workers: OrderedDict[str, Worker] = OrderedDict()
-        self._busy_workers: dict[int, int] = {}
-        self._pending_close: dict[int, Worker] = {}
-        self._key_locks: dict[str, threading.Lock] = {}
         self._texts_lock = threading.Lock()
         self._texts: OrderedDict[str, str] = OrderedDict()
         self._metrics = RemoteMetrics()
@@ -722,35 +723,6 @@ class RemoteSessionHub:
             busy = self._inflight_active > 0 or self._manifest_ops > 0
         return busy or bool(self.manifests.building_ids())
 
-    def _release_worker(self, w: Worker) -> None:
-        to_close: Worker | None = None
-        with self._pool_lock:
-            wid = id(w)
-            cnt = self._busy_workers.get(wid, 0) - 1
-            if cnt <= 0:
-                self._busy_workers.pop(wid, None)
-                to_close = self._pending_close.pop(wid, None)
-            else:
-                self._busy_workers[wid] = cnt
-        if to_close is not None:
-            to_close.close()
-
-    def _pop_idle_lru_locked(self, *, exclude_key: str | None = None) -> Worker | None:
-        for k, w in list(self._workers.items()):
-            if k == exclude_key:
-                continue
-            if self._busy_workers.get(id(w), 0) > 0:
-                continue
-            return self._workers.pop(k)
-        return None
-
-    def _prune_key_locks_locked(self) -> None:
-        if len(self._key_locks) <= 128:
-            return
-        for k in list(self._key_locks):
-            if k not in self._workers and not self._key_locks[k].locked():
-                self._key_locks.pop(k, None)
-
     def remember_text(self, text: str) -> str:
         sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
         with self._texts_lock:
@@ -767,24 +739,7 @@ class RemoteSessionHub:
                 self._texts.move_to_end(sha)
             return txt
 
-    def _evict_over_budget(self, keep: Worker) -> tuple[list[Worker], bool]:
-        sizes = {k: w.parent_dirty_kib() for k, w in self._workers.items()}
-        total = sum(sizes.values())
-        evicted: list[Worker] = []
-        for k in [k for k, w in self._workers.items() if w is not keep]:
-            if total <= self.memory_budget_kib:
-                break
-            w = self._workers[k]
-            if self._busy_workers.get(id(w), 0) > 0:
-                continue
-            evicted.append(self._workers.pop(k))
-            total -= sizes[k]
-        # Restart `keep` only when it alone is over the budget: a busy worker's memory cannot be freed now,
-        # and restarting a worker that fits would only make it cold.
-        keep_kib = next((sizes[k] for k, w in self._workers.items() if w is keep), 0)
-        return evicted, (self.memory_budget_kib > 0 and keep_kib > self.memory_budget_kib)
-
-    def _acquire_worker(
+    def _lease_worker(
         self,
         *,
         sysroot: Path,
@@ -799,47 +754,16 @@ class RemoteSessionHub:
         module_name: str,
         package_name: str,
         lean_options: dict[str, str],
-        force_restart: bool = False,
-    ) -> tuple[Worker, bool]:
+        file_key: str,
+        restart: bool = False,
+    ) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+        """A lease on a worker for this header, the one holding `file_key`'s checkpoints if there is one."""
         kh = hashlib.sha256(
             f"{self.engine.name}\0{sysroot}\0{manifest_id}\0{env_id}\0{header_src}\0"
             f"{json.dumps(lean_options, sort_keys=True)}".encode("utf-8")
         ).hexdigest()[:16]
 
-        with self._pool_lock:
-            self._prune_key_locks_locked()
-            key_lock = self._key_locks.setdefault(kh, threading.Lock())
-
-        with key_lock:
-            evicted: list[Worker] = []
-            reuse: Worker | None = None
-            with self._pool_lock:
-                existing = self._workers.get(kh)
-                if existing is not None:
-                    self._workers.move_to_end(kh)
-                    alone_too_big = False
-                    if not force_restart and existing.alive():
-                        evicted, alone_too_big = self._evict_over_budget(existing)
-                    if force_restart or not existing.alive() or alone_too_big:
-                        self._workers.pop(kh, None)
-                        if self._busy_workers.get(id(existing), 0) > 0:
-                            self._pending_close[id(existing)] = existing
-                        else:
-                            evicted.append(existing)
-                    else:
-                        reuse = existing
-                        self._busy_workers[id(reuse)] = self._busy_workers.get(id(reuse), 0) + 1
-                if reuse is None:
-                    while len(self._workers) >= self.max_open:
-                        old_w = self._pop_idle_lru_locked(exclude_key=kh)
-                        if old_w is None:
-                            break
-                        evicted.append(old_w)
-            for w in evicted:
-                w.close()
-            if reuse is not None:
-                return reuse, False
-
+        def start() -> Worker:
             lean_path_list: list[str] = []
             if env_lib_dir is not None:
                 lean_path_list.append(str(env_lib_dir))
@@ -856,30 +780,13 @@ class RemoteSessionHub:
                 imports_sig=f"{manifest_id}:{env_id}",
             )
             if isinstance(self.engine, FirecrackerEngine):
-                new_w: Worker = self.engine.start(
-                    spec,
-                    bundle_files=[(rel, p) for rel, p in bundle_files],
-                    bundle_digest=env_id,
-                    dep_dirs=dep_dirs,
-                    native_preload=native_preload,
-                )
-            elif isinstance(self.engine, UnixSocketEngine):
-                new_w = self.engine.start(spec, bundle_files=[(rel, p) for rel, p in bundle_files])
-            else:
-                new_w = self.engine.start(spec)
+                return self.engine.start(spec, bundle_files=list(bundle_files), bundle_digest=env_id,
+                                         dep_dirs=dep_dirs, native_preload=native_preload)
+            if isinstance(self.engine, UnixSocketEngine):
+                return self.engine.start(spec, bundle_files=list(bundle_files))
+            return self.engine.start(spec)
 
-            post_evicted: list[Worker] = []
-            with self._pool_lock:
-                while len(self._workers) >= self.max_open:
-                    old_w = self._pop_idle_lru_locked(exclude_key=kh)
-                    if old_w is None:
-                        break
-                    post_evicted.append(old_w)
-                self._workers[kh] = new_w
-                self._busy_workers[id(new_w)] = self._busy_workers.get(id(new_w), 0) + 1
-            for w in post_evicted:
-                w.close()
-            return new_w, True
+        return self._pool.lease(kh, file_key, start, restart=restart)
 
     def execute_session(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         op = str(req.get("op") or "")
@@ -947,28 +854,28 @@ class RemoteSessionHub:
                 self._inflight_active += 1
             t_exec0 = time.monotonic()
             cold = False
-            w: Worker | None = None
             try:
-                w, cold = self._acquire_worker(
-                    sysroot=sysroot,
-                    manifest_id=str(minfo["manifest_id"]),
-                    dep_dirs=list(minfo["dep_dirs"]),
-                    native_preload=minfo["native_preload"],
-                    env_id=env_id,
-                    env_lib_dir=env_lib_dir,
-                    bundle_files=bundle_files,
-                    header_src=header_src,
-                    init_rel_path=rel_path,
-                    module_name=module_name,
-                    package_name=package_name,
-                    lean_options=lean_options,
-                    force_restart=bool(req.get("force_restart", False)),
-                )
+                cache_key = f"{workspace_id}:{rel_path}"
+                lease_args: dict[str, Any] = {
+                    "sysroot": sysroot,
+                    "manifest_id": str(minfo["manifest_id"]),
+                    "dep_dirs": list(minfo["dep_dirs"]),
+                    "native_preload": minfo["native_preload"],
+                    "env_id": env_id,
+                    "env_lib_dir": env_lib_dir,
+                    "bundle_files": bundle_files,
+                    "init_rel_path": rel_path,
+                    "module_name": module_name,
+                    "package_name": package_name,
+                    "lean_options": lean_options,
+                    "file_key": cache_key,
+                }
                 payload: dict[str, Any] = {
                     "op": op,
                     "rel_path": rel_path,
-                    "cache_key": f"{workspace_id}:{rel_path}",
+                    "cache_key": cache_key,
                     "module_name": module_name,
+                    "max_files": MAX_FILES,
                 }
                 if file_text is not None:
                     payload["text"] = file_text
@@ -991,27 +898,15 @@ class RemoteSessionHub:
                     if req.get(extra_k) is not None:
                         payload[extra_k] = req[extra_k]
 
-                res = w.execute(payload, timeout=timeout)
-                if res.get("header_changed") and file_text is not None:
-                    self._release_worker(w)
-                    w = None
-                    hdr2, _, _ = extract_snippet_header(file_text)
-                    w, cold = self._acquire_worker(
-                        sysroot=sysroot,
-                        manifest_id=str(minfo["manifest_id"]),
-                        dep_dirs=list(minfo["dep_dirs"]),
-                        native_preload=minfo["native_preload"],
-                        env_id=env_id,
-                        env_lib_dir=env_lib_dir,
-                        bundle_files=bundle_files,
-                        header_src=hdr2,
-                        init_rel_path=rel_path,
-                        module_name=module_name,
-                        package_name=package_name,
-                        lean_options=lean_options,
-                        force_restart=True,
-                    )
+                restart = bool(req.get("force_restart", False))
+                with self._lease_worker(**lease_args, header_src=header_src, restart=restart) as (w, cold):
                     res = w.execute(payload, timeout=timeout)
+                    dirty_kib, alive = w.parent_dirty_kib(), w.alive()  # while no other request can close it
+                if res.get("header_changed") and file_text is not None:
+                    hdr2, _, _ = extract_snippet_header(file_text)
+                    with self._lease_worker(**lease_args, header_src=hdr2, restart=True) as (w, cold):
+                        res = w.execute(payload, timeout=timeout)
+                        dirty_kib, alive = w.parent_dirty_kib(), w.alive()
 
                 self._metrics.record(
                     op,
@@ -1024,8 +919,8 @@ class RemoteSessionHub:
                     cold_parent=cold,
                     parent_startup_s=w.startup_s if cold else 0.0,
                     native_preloaded=w.native,
-                    dirty_kib=w.parent_dirty_kib(),
-                    alive=w.alive(),
+                    dirty_kib=dirty_kib,
+                    alive=alive,
                     remote_engine=self.engine.name,
                 )
                 if header_errors := w.ready_info.get("header_errors"):
@@ -1035,8 +930,6 @@ class RemoteSessionHub:
                 self._metrics.record(op, cold=cold, wall_ms=(time.monotonic() - t_exec0) * 1000.0, ok=False)
                 return 500, {"ok": False, "error": str(exc)}
             finally:
-                if w is not None:
-                    self._release_worker(w)
                 with self._inflight_lock:
                     self._inflight_active -= 1
 
@@ -1081,7 +974,7 @@ class RemoteSessionHub:
                 "import_ms": ready_info.get("import_ms"),
                 "wall_s": round(time.monotonic() - t0, 2),
             }
-        w, cold = self._acquire_worker(
+        with self._lease_worker(
             sysroot=sysroot,
             manifest_id=str(minfo["manifest_id"]),
             dep_dirs=dep_dirs,
@@ -1094,8 +987,8 @@ class RemoteSessionHub:
             module_name="",
             package_name="",
             lean_options={},
-        )
-        try:
+            file_key="<warm>",
+        ) as (w, cold):
             return {
                 "warmed": True,
                 "header": header_src.strip(),
@@ -1103,8 +996,6 @@ class RemoteSessionHub:
                 "native": w.native,
                 "wall_s": round(time.monotonic() - t0, 2),
             }
-        finally:
-            self._release_worker(w)
 
     def _check_one_kimina(
         self,
@@ -1184,19 +1075,19 @@ class RemoteSessionHub:
         return {"results": [s.result() if isinstance(s, concurrent.futures.Future) else s for s in slots]}
 
     def health(self) -> dict[str, Any]:
-        with self._pool_lock:
-            workers = [
-                {
-                    "key": k,
-                    "engine": self.engine.name,
-                    "pid": w.ready_info.get("pid"),
-                    "alive": w.alive(),
-                    "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
-                    "native": w.native,
-                    "startup_s": w.startup_s,
-                }
-                for k, w in self._workers.items()
-            ]
+        workers = [
+            {
+                "key": k,
+                "engine": self.engine.name,
+                "pid": w.ready_info.get("pid"),
+                "alive": w.alive(),
+                "busy": busy,
+                "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
+                "native": w.native,
+                "startup_s": w.startup_s,
+            }
+            for k, w, busy in self._pool.workers()
+        ]
         stats: dict[str, Any] = {
             **self._metrics.snapshot(),
             "cas": self.cas.stats(),
@@ -1210,10 +1101,12 @@ class RemoteSessionHub:
             "build": BUILD_ID,
             "pid": os.getpid(),
             "engine": self.engine.name,
-            "max_open": self.max_open,
+            "max_open": self._pool.max_open,
+            "replicas": self._pool.replicas,
+            "max_files": MAX_FILES,
             "max_inflight": self.max_inflight,
             "inflight": self._inflight_active,
-            "memory_budget_mib": self.memory_budget_kib // 1024,
+            "memory_budget_mib": self._pool.memory_budget_kib // 1024,
             "cas_objects": stats["cas"]["objects"],
             "manifests_building": self.manifests.building_ids(),
             **(
@@ -1227,16 +1120,7 @@ class RemoteSessionHub:
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
-        with self._pool_lock:
-            ws = list(self._workers.values()) + list(self._pending_close.values())
-            self._workers.clear()
-            self._pending_close.clear()
-            self._busy_workers.clear()
-        seen: set[int] = set()
-        for w in ws:
-            if id(w) not in seen:
-                seen.add(id(w))
-                w.close()
+        self._pool.close()
         if close_engine := getattr(self.engine, "close", None):
             close_engine()
 
@@ -1444,6 +1328,7 @@ def serve_remote_daemon(
     memory_percent: float = DEFAULT_REMOTE_MEM_PCT,
     max_inflight: int | None = None,
     idle_seconds: float = DEFAULT_REMOTE_IDLE,
+    replicas: int | None = None,
 ) -> int:
     with contextlib.suppress(ValueError, OSError):
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1464,6 +1349,7 @@ def serve_remote_daemon(
         max_open=max_open,
         memory_percent=memory_percent,
         max_inflight=max_inflight,
+        replicas=replicas,
     )
     stop_event = threading.Event()
     last_activity = [time.monotonic()]
@@ -1614,6 +1500,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--max-open", type=int, default=None)
         p.add_argument("--memory-percent", type=float, default=DEFAULT_REMOTE_MEM_PCT)
         p.add_argument("--max-inflight", type=int, default=None)
+        p.add_argument("--replicas", type=int, default=None,
+                       help=f"workers per import header, started while requests wait (default {DEFAULT_REPLICAS})")
         p.add_argument("--idle", type=float, default=DEFAULT_REMOTE_IDLE)
         p.add_argument("--json", action="store_true")
 
@@ -1642,6 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
             memory_percent=args.memory_percent,
             max_inflight=args.max_inflight,
             idle_seconds=args.idle,
+            replicas=args.replicas,
         )
     if args.cmd == "ensure":
         ensured = ensure_remote_daemon(

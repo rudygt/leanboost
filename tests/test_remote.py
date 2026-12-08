@@ -477,6 +477,7 @@ class TestRemoteHardening(unittest.TestCase):
 
             class DummyEngine:
                 name = "dummy"
+                concurrent = False
 
                 def start(self, spec: Any) -> Any:
                     raise AssertionError("not called")
@@ -659,32 +660,6 @@ class TestRemoteHardening(unittest.TestCase):
             finally:
                 client.close()
                 srv.close()
-
-    def test_memory_budget_keeps_a_warm_worker_that_fits_while_another_is_busy(self) -> None:
-        class Sized:
-            def __init__(self, kib: int) -> None:
-                self.kib = kib
-
-            def parent_dirty_kib(self) -> int:
-                return self.kib
-
-        with tempfile.TemporaryDirectory(prefix="leanboost-budget-") as td:
-            hub = RemoteSessionHub(Path(td) / "srv", engine=UnixSocketEngine())
-            try:
-                hub.memory_budget_kib = 1000
-                a, b, c = Sized(600), Sized(600), Sized(1200)
-                hub._workers.update({"a": a, "b": b})
-                hub._busy_workers[id(b)] = 1
-                # b is busy, so nothing can be freed; a fits the budget alone, so it stays warm.
-                self.assertEqual(hub._evict_over_budget(a), ([], False))
-                hub._busy_workers.clear()
-                self.assertEqual(hub._evict_over_budget(a), ([b], False))
-                # A worker that alone is over the budget is restarted to give its memory back.
-                hub._workers["c"] = c
-                self.assertEqual(hub._evict_over_budget(c), ([a], True))
-            finally:
-                hub._workers.clear()
-                hub.close()
 
     def test_remote_stop_script_signals_only_the_server(self) -> None:
         import sys
@@ -1171,6 +1146,7 @@ class TestReviewRegressions(unittest.TestCase):
 
             class SlowEngine:
                 name = "slow_stub"
+                concurrent = False
 
                 def start(self, spec: Any) -> Any:
                     return SlowWorker()
@@ -1245,6 +1221,7 @@ class TestReviewRegressions(unittest.TestCase):
 
             class StubEngine:
                 name = "stub"
+                concurrent = False
 
                 def start(self, spec: Any) -> Any:
                     return StubWorker(next(tags))

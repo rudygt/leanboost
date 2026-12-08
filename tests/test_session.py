@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -139,12 +140,12 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual(t_after["status"], "proved")
 
         # 5. Statement keys for lookup reuse the warm `module` worker (no 2nd worker spawned)
-        self.assertEqual(len(self.pool._workers), 1)
+        self.assertEqual(len(self.pool.status()["workers"]), 1)
         k1 = self.pool.statement_key("(x y : Nat) : x + y = y + x", imports=("Init",))
         k2 = self.pool.statement_key("∀ {a b : Nat}, a + b = b + a", imports=("Init",))
         self.assertTrue(k1["ok"] and k2["ok"], (k1, k2))
         self.assertEqual(k1["norm_key"], k2["norm_key"])
-        self.assertEqual(len(self.pool._workers), 1)
+        self.assertEqual(len(self.pool.status()["workers"]), 1)
         self.assertFalse(self.pool.statement_key("(x : Nat) : x = x + 1 +", imports=("Init",))["ok"])
 
         # Confirm `norm_key` from the reused `module` worker matches a plain non-module worker identically
@@ -497,15 +498,15 @@ class TestFileSession(unittest.TestCase):
         # 1. Calling lookup BEFORE check boots a `module` worker (enabling importArts)
         lk0 = self.pool.statement_key("(a b : Nat) : a + b = b + a", imports=("Init",), file_path=mod_file)
         self.assertTrue(lk0["ok"], lk0)
-        self.assertEqual(len(self.pool._workers), 1)
-        w = list(self.pool._workers.values())[0]
+        self.assertEqual(len(self.pool.status()["workers"]), 1)
+        w = self.pool._pool.workers()[0][1]
         self.assertTrue(w.ready_info.get("is_module"), w.ready_info)
 
         # 2. Subsequent check reuses that exact same worker (cold_parent == False, still 1 worker)
         r = self.pool.check(mod_file)
         self.assertTrue(r["ok"], r)
         self.assertFalse(r["cold_parent"], r)
-        self.assertEqual(len(self.pool._workers), 1)
+        self.assertEqual(len(self.pool.status()["workers"]), 1)
 
         # 3. Lookup referencing `myLocalPlusSeven` defined in `mod_file` succeeds via cached file env
         lk_local = self.pool.statement_key(
@@ -515,7 +516,7 @@ class TestFileSession(unittest.TestCase):
         )
         self.assertTrue(lk_local["ok"], lk_local)
         self.assertTrue(lk_local.get("used_file_env"), lk_local)
-        self.assertEqual(len(self.pool._workers), 1)
+        self.assertEqual(len(self.pool.status()["workers"]), 1)
 
     def test_error_after_cached_prefix_is_reported(self) -> None:
         f = self.tmp / "Mid.lean"
@@ -576,6 +577,26 @@ class TestFileSession(unittest.TestCase):
                 self.assertEqual(self._diags(res), lean)
                 f.write_text(good, encoding="utf-8")
                 self.assertTrue(self.pool.check(f)["ok"])
+
+    def test_files_of_one_header_are_checked_at_once_by_workers_of_their_own(self) -> None:
+        pool = FileSessionPool(root=self.tmp, max_open=1, replicas=2, lean_options={})
+        self.addCleanup(pool.close)
+        timed = "import Init\n\n#eval IO.monoMsNow\n\n#eval IO.sleep 1500\n\n#eval IO.monoMsNow\n"
+        files = [self.tmp / "Overlap1.lean", self.tmp / "Overlap2.lean"]
+        for f in files:
+            f.write_text(timed, encoding="utf-8")
+        results: dict[Path, dict] = {}
+        threads = [threading.Thread(target=lambda f=f: results.__setitem__(f, pool.check(f))) for f in files]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        spans = []
+        for f in files:
+            self.assertTrue(results[f]["ok"], results[f])
+            spans.append([int(d["message"]) for d in results[f]["diagnostics"] if d["severity"] == "information"])
+        self.assertLess(max(s for s, _ in spans), min(e for _, e in spans), spans)  # the two sleeps overlapped
+        self.assertEqual(len(pool.status()["workers"]), 2)
 
     def test_proof_only_edit_reuses_later_commands(self) -> None:
         f = self.tmp / "Splice.lean"
@@ -818,6 +839,7 @@ class TestFileSession(unittest.TestCase):
         f.write_text("theorem s1 : True := trivial\n\ntheorem s2 : True := trivial\n", encoding="utf-8")
         self.assertTrue(self.pool.check(f)["ok"])
 
+    @patch("leanboost.session.MAX_FILES", 4)
     def test_a_fifth_file_evicts_only_the_least_recently_checked(self) -> None:
         files = [self.tmp / f"Lru{i}.lean" for i in range(1, 6)]
         for i, f in enumerate(files, 1):

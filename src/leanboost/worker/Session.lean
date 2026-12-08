@@ -1706,6 +1706,8 @@ structure ReadySession where
 
 structure SessionMut where
   fileCaches       : Array (String × Array FileCache) := #[]
+  /-- Files whose checkpoints are kept, least recently checked dropped first; each request may set it (`max_files`). -/
+  maxFiles         : Nat := 4
   target?          : Option TargetElab := none
   tailJob?         : Option TailJob := none
   toMark           : Array Environment := #[]
@@ -1767,9 +1769,9 @@ def ReadySession.fileBaseState (s : ReadySession) (modName : Name) : Command.Sta
 
 def postWaitMaintenance (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat) (cpid : UInt32) (st : UInt32)
     (inputReady : IO Bool) : IO Unit := do
-  let maxFiles := 4
   let tailBudgetNs : Nat := 10_000_000_000
   let mut stMut ← stateRef.get
+  let maxFiles := stMut.maxFiles
   if let some job := stMut.tailJob? then
     if job.pid == cpid then
       stMut := { stMut with tailJob? := none }
@@ -1798,7 +1800,6 @@ private def forkFailedAck : Json :=
 def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat)
     (reqJson : Json) (respPath : System.FilePath) : IO Json := do
   let maxVersions := 3
-  let maxFiles := 4
   let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
   let op := str "op"
   let inlineText? := (reqJson.getObjValAs? String "text").toOption
@@ -1870,6 +1871,10 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       ("cached_cmds", toJson 0), ("added_cmds", toJson 0), ("reused_cmds", toJson 0), ("sync_ms", toJson (0.0 : Float))]
 
   let stMut0 ← stateRef.get
+  let stMut0 := match (reqJson.getObjValAs? Nat "max_files").toOption with
+    | some n => { stMut0 with maxFiles := max 1 n }
+    | none => stMut0
+  let maxFiles := stMut0.maxFiles
   let versions := cachedVersions stMut0.fileCaches cacheKey
   -- `interface` collects transitive axioms from every proof, so it cannot run on `staleProofs` states.
   let opVersions :=

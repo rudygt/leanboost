@@ -7,6 +7,10 @@
     parent never changes, and a runaway tactic is killed without losing the session.
   - After loading, the worker marks the imported environment as permanent and compacts its
     heap. Forked children then share that memory with the parent instead of copying it.
+  - A worker answers one request at a time. For concurrent requests on different files with the
+    same imports, the pool (`leanboost/pool.py`) starts more workers for those imports, up to
+    `LEANBOOST_REPLICAS`, while requests wait and the memory budget has room. A file sticks to
+    the worker that holds its checkpoints; a new file takes an idle worker.
 - **Engines.** Where a worker runs is behind a small interface (`leanboost/engine.py`): start a
   worker for a header, send it requests, and report whether it is alive and how much memory it
   has written. The default runs workers as local child processes; others run them on another

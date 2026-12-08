@@ -2,9 +2,10 @@
 
 A worker is one warm Lean process (`worker/Session.lean`) that has elaborated a file header (its imports and
 options) and answers requests against it: `check` a file command by command, `goals` at a position, `try` a
-tactic, `lookup` a statement's key. The pool (`session.FileSessionPool`) decides which header a request needs,
-keeps up to `max_open` workers, and replaces one that died or grew too large. An engine decides how and where
-a worker runs:
+tactic, `lookup` a statement's key. The session (`session.FileSessionPool`) decides which header a request
+needs; the pool (`pool.WorkerPool`) keeps workers for up to `max_open` headers, several per header for
+concurrent requests, and replaces one that died or grew too large. An engine decides how and where a worker
+runs:
 
 - `local` (`local_engine.LocalForkEngine`): a child process of this one; each request runs in a `fork()` of
   the warm parent, so the parent never changes and a runaway request is killed without losing it.
@@ -63,6 +64,7 @@ class Worker(Protocol):
 
 class Engine(Protocol):
     name: str
+    concurrent: bool  # its workers take several requests at once: the pool then shares one worker per header
 
     def start(self, spec: WorkerSpec) -> Worker:
         """A ready worker for `spec`, or `RuntimeError` saying why the header did not load."""

@@ -70,13 +70,20 @@ which matters whenever a file's imports change.
 
 ## The daemon
 
-- The first command starts a background daemon for the project. It keeps up to two warm
-  workers, one for each set of imports, and stops after 15 idle minutes.
+- The first command starts a background daemon for the project. It keeps workers warm for up
+  to two sets of imports, and stops after 15 idle minutes.
 - A daemon started by other leanboost code, before an upgrade or a branch switch, is stopped
   and replaced.
 - `status` lists the warm workers; `stop` stops the daemon.
 - The first check of a file starts a worker for its imports, which takes a few seconds with
   Mathlib. Later checks of files with the same imports reuse it.
+- Checks of different files run at the same time. A request that finds every worker for its
+  imports busy waits for one, and the daemon starts another worker for those imports, up to
+  four (`LEANBOOST_REPLICAS`), if the memory budget has room. The request takes whichever
+  worker is free first.
+- A file goes back to the worker that checked it last, which keeps its checkpoints, so a check
+  after an edit elaborates only what changed. Each worker keeps checkpoints for its last eight
+  files (`LEANBOOST_MAX_FILES`).
 
 ### Sandboxes and managed daemons
 

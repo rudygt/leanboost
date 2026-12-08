@@ -28,11 +28,11 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from .engine import Engine, Worker, WorkerSpec, default_engine
+from .pool import DEFAULT_REPLICAS, MAX_FILES, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
     CACHE_ROOT,
@@ -246,7 +246,8 @@ def native_hint(root: Path | None, imports: tuple[str, ...], native: bool) -> st
 
 
 class FileSessionPool:
-    """Bounded LRU pool (`max_open` warm import headers) serving `check`, `goals`, `try`, and `lookup`."""
+    """Warm workers for up to `max_open` import headers, `replicas` each, serving `check`, `goals`, `try`, and
+    `lookup` (see `pool.WorkerPool`)."""
 
     def __init__(
         self,
@@ -256,9 +257,9 @@ class FileSessionPool:
         lean_options: dict[str, str] | None = None,
         engine: Engine | None = None,
         memory_percent: float | None = None,
+        replicas: int = DEFAULT_REPLICAS,
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
-        self.max_open = max(1, max_open)
         self.lakefile_error: str | None = None
         try:
             self._lakefile = read_lakefile(self.root)
@@ -270,10 +271,13 @@ class FileSessionPool:
         self._lean_options_override = lean_options
         self._sysroot: Path | None = None
         self.engine = engine or default_engine()
-        self._pool_lock = threading.Lock()
-        self._workers: OrderedDict[str, Worker] = OrderedDict()
         pct = DEFAULT_MEMORY_PERCENT if memory_percent is None else memory_percent
-        self.memory_budget_kib = int(machine_memory_kib() * pct / 100)
+        self._pool = WorkerPool(
+            max_open=max_open,
+            replicas=replicas,
+            memory_budget_kib=int(machine_memory_kib() * pct / 100),
+            concurrent=self.engine.concurrent,
+        )
         self._source_imports: dict[Path, tuple[tuple[int, int], tuple[str, ...]]] = {}
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
@@ -288,19 +292,6 @@ class FileSessionPool:
         sysroot, env = resolve_project_env(project_dir=self.root if has_lake else None, sysroot=self._sysroot)
         lp = tuple(p for p in env.get("LEAN_PATH", "").split(":") if p and p != str(sysroot / "lib" / "lean"))
         return sysroot, lp
-
-    def _over_budget(self, keep: Worker) -> tuple[list[Worker], bool]:
-        """With the pool lock held: the least recently used workers other than `keep` to close until the pool fits
-        its memory budget, and whether `keep` alone still exceeds it (then it is restarted too)."""
-        sizes = {k: w.parent_dirty_kib() for k, w in self._workers.items()}
-        total = sum(sizes.values())
-        evicted = []
-        for k in [k for k, w in self._workers.items() if w is not keep]:
-            if total <= self.memory_budget_kib:
-                break
-            evicted.append(self._workers.pop(k))
-            total -= sizes[k]
-        return evicted, total > self.memory_budget_kib
 
     def lean_options(self, module_name: str) -> dict[str, str]:
         if self._lean_options_override is not None:
@@ -333,16 +324,7 @@ class FileSessionPool:
             h.update(f"\0ORD:{imp}".encode())
         return h.hexdigest()[:16]
 
-    def _find_reusable_lookup_worker(self, imports_sig: str) -> Worker | None:
-        """Reuse any live warm worker whose exact import `.olean` set matches `imports_sig`."""
-        with self._pool_lock:
-            for key, w in reversed(self._workers.items()):
-                if w.spec.imports_sig == imports_sig and w.alive() and w.parent_dirty_kib() <= self.memory_budget_kib:
-                    self._workers.move_to_end(key)
-                    return w
-        return None
-
-    def _get_worker_for_header(
+    def _lease(
         self,
         *,
         header_src: str,
@@ -350,73 +332,42 @@ class FileSessionPool:
         imports: tuple[str, ...],
         rel_path: str,
         module_name: str,
-        force_restart: bool = False,
-    ) -> tuple[Worker, bool]:
+        restart: bool = False,
+    ) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+        """A lease on a worker for this header, `rel_path`'s own if the pool has one (see `WorkerPool.lease`)."""
         sysroot, lean_path = self._resolve_context(imports)
         options = self.lean_options(module_name)
-        imports_sig = self._imports_sig(sysroot, lean_path, imports)
+        spec = WorkerSpec(
+            sysroot=sysroot,
+            lean_path=lean_path,
+            header_src=header_src,
+            init_rel_path=rel_path,
+            module_name=module_name,
+            package_name=self.package_name,
+            lean_options=options,
+            project_dir=self.root,
+            imports_sig=self._imports_sig(sysroot, lean_path, imports),
+        )
         key = self._header_key(sysroot, lean_path, is_module, imports, options)
+        return self._pool.lease(key, rel_path, lambda: self.engine.start(spec), restart=restart)
 
-        evicted: list[Worker] = []
-        reuse: Worker | None = None
-        with self._pool_lock:
-            existing = self._workers.get(key)
-            if existing is not None:
-                self._workers.move_to_end(key)
-                alone_too_big = False
-                if not force_restart and existing.alive():
-                    evicted, alone_too_big = self._over_budget(existing)
-                if force_restart or not existing.alive() or alone_too_big:
-                    self._workers.pop(key, None)
-                    evicted.append(existing)
-                else:
-                    reuse = existing
-            if reuse is None:
-                while len(self._workers) >= self.max_open:
-                    _, old_w = self._workers.popitem(last=False)
-                    evicted.append(old_w)
+    def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+        return self._lease(header_src=info["header_src"], is_module=info["is_module"], imports=info["imports"],
+                           rel_path=info["rel_path"], module_name=info["module_name"], restart=restart)
 
-        for w in evicted:
-            w.close()
-        if reuse is not None:
-            return reuse, False
-
-        new_w = self.engine.start(
-            WorkerSpec(
-                sysroot=sysroot,
-                lean_path=lean_path,
-                header_src=header_src,
-                init_rel_path=rel_path,
-                module_name=module_name,
-                package_name=self.package_name,
-                lean_options=options,
-                project_dir=self.root,
-                imports_sig=imports_sig,
-            )
-        )
-        with self._pool_lock:
-            # Handle race if another thread inserted the same key concurrently
-            if race_w := self._workers.get(key):
-                new_w.close()
-                self._workers.move_to_end(key)
-                return race_w, False
-            while len(self._workers) >= self.max_open:
-                _, old_w = self._workers.popitem(last=False)
-                old_w.close()
-            self._workers[key] = new_w
-            return new_w, True
-
-    def _get_worker_for_file(self, file_path: Path, *, force_restart: bool = False) -> tuple[Worker, dict[str, Any], bool]:
-        info = extract_header_info(file_path, self.root)
-        w, cold = self._get_worker_for_header(
-            header_src=info["header_src"],
-            is_module=info["is_module"],
-            imports=info["imports"],
-            rel_path=info["rel_path"],
-            module_name=info["module_name"],
-            force_restart=force_restart,
-        )
-        return w, info, cold
+    def _run_on_file(
+        self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool
+    ) -> tuple[dict[str, Any], Worker, dict[str, Any], bool]:
+        """`payload` run on `p`'s worker, again on a fresh one if the file's header changed under it: the result,
+        the worker, the file's header info, and whether the request was the worker's first."""
+        for restart in (force_restart, True):
+            info = extract_header_info(p, self.root)
+            with self._lease_file(info, restart=restart) as (w, cold):
+                req = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"], max_files=MAX_FILES)
+                res = w.execute(req, timeout=timeout)
+            if not res.get("header_changed"):
+                break
+        return res, w, info, cold
 
     def _unbuilt_imports(self, res: dict[str, Any], own: list[str]) -> list[str]:
         """This package's modules that the file's imports need but that have no `.olean` in the checkout.
@@ -659,13 +610,7 @@ class FileSessionPool:
         p = file_path.resolve()
 
         def run(force_restart: bool) -> dict[str, Any]:
-            w, info, cold = self._get_worker_for_file(p, force_restart=force_restart)
-            payload = {"op": "check", "file_path": str(p), "rel_path": info["rel_path"],
-                       "module_name": info["module_name"]}
-            res = w.execute(payload, timeout=timeout)
-            if res.get("header_changed"):
-                w, info, cold = self._get_worker_for_file(p, force_restart=True)
-                res = w.execute(payload, timeout=timeout)
+            res, w, info, cold = self._run_on_file(p, {"op": "check", "file_path": str(p)}, timeout, force_restart)
             res["rel_path"] = info["rel_path"]
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
@@ -678,12 +623,7 @@ class FileSessionPool:
         return self._restoring_imports(p, run, timeout, diagnostics=True)
 
     def _execute(self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool) -> dict[str, Any]:
-        w, info, cold = self._get_worker_for_file(p, force_restart=force_restart)
-        payload = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"])
-        res = w.execute(payload, timeout=timeout)
-        if res.get("header_changed"):
-            w, info, cold = self._get_worker_for_file(p, force_restart=True)
-            res = w.execute(payload, timeout=timeout)
+        res, w, info, cold = self._run_on_file(p, payload, timeout, force_restart)
         res["rel_path"] = info["rel_path"]
         res["cold_parent"] = cold
         if header_errors := w.ready_info.get("header_errors"):
@@ -788,39 +728,47 @@ class FileSessionPool:
         info = extract_header_info(p, self.root) if p is not None else None
         sysroot, lean_path = self._resolve_context(imports)
 
+        imports_sig = self._imports_sig(sysroot, lean_path, imports)
+
+        def lease(restart: bool) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+            if p is not None and info is not None and info["is_module"] and set(imports) == set(info["imports"]):
+                return self._lease_file(info, restart=restart)
+            module = info is not None and info["is_module"]
+            return self._lease(
+                header_src="module\n" + "".join(f"public import {m}\n" for m in imports) if module
+                else "".join(f"import {m}\n" for m in imports),
+                is_module=module,
+                imports=imports,
+                rel_path="<lookup>",
+                module_name="",
+                restart=restart,
+            )
+
+        def lookup(src: str, restart: bool) -> tuple[dict[str, Any], Worker]:
+            """One lookup on any warm worker holding exactly these imports, or on a worker for them."""
+            budget = self._pool.memory_budget_kib
+            with contextlib.ExitStack() as stack:
+                w = None if restart else stack.enter_context(self._pool.lease_matching(
+                    lambda w: w.spec.imports_sig == imports_sig and (budget <= 0 or w.parent_dirty_kib() <= budget)))
+                if w is None:
+                    w, _ = stack.enter_context(lease(restart))
+                return w.execute({"op": "lookup", "src": src}, timeout=timeout), w
+
         def run(force_restart: bool) -> dict[str, Any]:
-            w = None if force_restart else self._find_reusable_lookup_worker(self._imports_sig(sysroot, lean_path, imports))
-            if w is None:
-                if p is not None and info is not None and info["is_module"] and set(imports) == set(info["imports"]):
-                    w, _, _ = self._get_worker_for_file(p, force_restart=force_restart)
-                elif info is not None and info["is_module"]:
-                    w, _ = self._get_worker_for_header(
-                        header_src="module\n" + "".join(f"public import {m}\n" for m in imports),
-                        is_module=True,
-                        imports=imports,
-                        rel_path="<lookup>",
-                        module_name="",
-                        force_restart=force_restart,
-                    )
-                else:
-                    w, _ = self._get_worker_for_header(
-                        header_src="".join(f"import {m}\n" for m in imports),
-                        is_module=False,
-                        imports=imports,
-                        rel_path="<lookup>",
-                        module_name="",
-                        force_restart=force_restart,
-                    )
-            rel_path = info["rel_path"] if info is not None else ""
-            header_errors = list(w.ready_info.get("header_errors") or [])
+            header_errors: list[Any] | None = None
             errors: list[str] = []
+            restart_lookup = restart_file = force_restart  # each worker restarts once, on its first request
             for src in statement_sources(strip_covered_imports(statement, list(imports)), opens):
-                res = w.execute({"op": "lookup", "src": src}, timeout=timeout)
+                res, w = lookup(src, restart_lookup)
+                restart_lookup = False
+                if header_errors is None:
+                    header_errors = list(w.ready_info.get("header_errors") or [])
                 parse_error = any(str(d.get("message", "")).startswith(("unexpected token", "expected"))
                                   for d in res.get("diagnostics") or [])
                 if not res.get("ok") and p is not None and info is not None and not parse_error:
                     # The file's own worker, as a check uses: another with the same imports may differ in header.
-                    in_file = self._execute(p, {"op": "lookup", "src": src, "file_path": str(p)}, timeout, force_restart)
+                    in_file = self._execute(p, {"op": "lookup", "src": src, "file_path": str(p)}, timeout, restart_file)
+                    restart_file = False
                     if in_file.get("ok"):
                         res = in_file
                 thms = [t for t in res.get("theorems") or [] if t.get("decl_name") == QUERY_NAME]
@@ -850,33 +798,31 @@ class FileSessionPool:
         return run(False)
 
     def status(self) -> dict[str, Any]:
-        with self._pool_lock:
-            workers = [
-                {
-                    "key": k,
-                    "engine": self.engine.name,
-                    "pid": w.ready_info.get("pid"),
-                    "alive": w.alive(),
-                    "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
-                    "native": w.native,
-                    "startup_s": w.startup_s,
-                }
-                for k, w in self._workers.items()
-            ]
+        workers = [
+            {
+                "key": k,
+                "engine": self.engine.name,
+                "pid": w.ready_info.get("pid"),
+                "alive": w.alive(),
+                "busy": busy,
+                "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
+                "native": w.native,
+                "startup_s": w.startup_s,
+            }
+            for k, w, busy in self._pool.workers()
+        ]
         return {
             "ok": True,
             "root": str(self.root) if self.root else None,
-            "max_open": self.max_open,
-            "memory_budget_mib": self.memory_budget_kib // 1024,
+            "max_open": self._pool.max_open,
+            "replicas": self._pool.replicas,
+            "max_files": MAX_FILES,
+            "memory_budget_mib": self._pool.memory_budget_kib // 1024,
             "workers": workers,
         }
 
     def close(self) -> None:
-        with self._pool_lock:
-            ws = list(self._workers.values())
-            self._workers.clear()
-        for w in ws:
-            w.close()
+        self._pool.close()
         if close_engine := getattr(self.engine, "close", None):
             close_engine()
 
@@ -1016,13 +962,14 @@ def serve_daemon(
     max_open: int = DEFAULT_MAX_OPEN,
     idle_seconds: float = DEFAULT_IDLE_SECONDS,
     memory_percent: float | None = None,
+    replicas: int = DEFAULT_REPLICAS,
 ) -> int:
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sock_path = session_dir / "session.sock"
     staging = session_dir / f".session.sock.{os.getpid()}"
     staging.unlink(missing_ok=True)
 
-    pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent)
+    pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent, replicas=replicas)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(staging))
     srv.listen(64)
@@ -1428,6 +1375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--session-dir", required=True)
     p_serve.add_argument("--root", default=None)
     p_serve.add_argument("--max-open", type=int, default=DEFAULT_MAX_OPEN)
+    p_serve.add_argument("--replicas", type=int, default=DEFAULT_REPLICAS,
+                         help="workers per import header, started while requests wait for one "
+                              f"(default {DEFAULT_REPLICAS}, or LEANBOOST_REPLICAS)")
     p_serve.add_argument("--idle", type=float, default=DEFAULT_IDLE_SECONDS)
     p_serve.add_argument("--memory-percent", type=float, default=None,
                          help=f"share of the machine's memory the warm workers may hold together "
@@ -1546,6 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
             max_open=args.max_open,
             memory_percent=args.memory_percent,
             idle_seconds=args.idle,
+            replicas=args.replicas,
         )
     if args.cmd == "stop":
         root = _resolve_root(args.root)

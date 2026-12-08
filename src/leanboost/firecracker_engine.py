@@ -470,6 +470,7 @@ class UnixSocketWorker:
 
 class UnixSocketEngine:
     name = "unix_socket"
+    concurrent = False
 
     def __init__(self, session_bin: Path | None = None) -> None:
         self._session_bin = session_bin
@@ -982,6 +983,7 @@ class FirecrackerEngine:
     """Snapshot-clone engine over Firecracker + XFS `reflink=1`."""
 
     name = "firecracker"
+    concurrent = False
 
     def __init__(
         self,

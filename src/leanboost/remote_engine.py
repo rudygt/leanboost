@@ -663,6 +663,7 @@ class RemoteEngine:
     """`Engine` forwarding worker execution over SSH (or a Unix domain socket) to `remote_server`."""
 
     name = "remote"
+    concurrent = True  # the server queues requests
 
     def __init__(self, target: str | None = None, *, ssh_cmd: str | None = None) -> None:
         resolved = (target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
