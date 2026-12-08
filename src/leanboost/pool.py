@@ -4,10 +4,10 @@ Workers are keyed by the import set (header) they elaborated. Up to `replicas` w
 for different files of one import set run at the same time. A file sticks to the worker that last ran it:
 that worker keeps the file's checkpoints, and a recheck there elaborates only what changed. A request for a
 file no worker holds takes an idle worker of its key, or waits for one. A request for a file whose worker is
-busy waits for that worker, for at most as long as the file's last full check took, or until the worker frees up
-if no check of the file has finished yet. Past that, waiting would cost more than checking the file in full
-elsewhere, so the request takes another idle worker of its key, or one started for it, and the file moves there.
-An idle worker goes first to a request waiting for one of its files.
+busy waits for that worker, for at most as long as the file's last full check took, and not at all if no check
+of the file has finished. Past that, waiting would cost more than checking the file in full elsewhere, so the
+request takes another idle worker of its key, or one started for it, and the file moves there. An idle worker
+goes first to a request waiting for one of its files.
 
 While requests wait and the key has fewer than `replicas` workers, the pool starts another in the background,
 if the memory budget leaves room for it. A request never waits for a start when a busy worker frees up sooner.
@@ -19,7 +19,6 @@ past the memory budget, after it died, or when a caller asks for a restart.
 from __future__ import annotations
 
 import contextlib
-import math
 import os
 import threading
 import time
@@ -161,7 +160,7 @@ class WorkerPool:
                         _add(self._hungry, key, 1 if hungry else -1)
                     claimed, starting = self._step(key, file, seen_failures, closing, hungry)
                     if claimed is None and starting is None and not closing:
-                        self._cond.wait(None if patience in (0, math.inf) else patience)
+                        self._cond.wait(patience or None)
                 # Closed outside the lock, and before a start, so the memory they free is there for it.
                 for w in closing:
                     w.close()
@@ -182,10 +181,8 @@ class WorkerPool:
         bound = self._affinity.get((key, file))
         if bound is None or self._takes_more(bound):
             return 0.0
-        full = self._full_s.get((key, file))
-        if full is None:
-            return math.inf  # no check of the file has finished: no cost to weigh the wait against
-        return max(0.0, arrived + full - time.monotonic())
+        # With no finished check of the file there is no cost to weigh the wait against: it does not wait.
+        return max(0.0, arrived + self._full_s.get((key, file), 0.0) - time.monotonic())
 
     def _step(
         self, key: str, file: str, seen_failures: int, closing: list[Worker], hungry: bool

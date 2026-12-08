@@ -248,6 +248,17 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(a.taken.wait(0.3))  # the quick check that finished is what counts
         self.assertIsNot(a.worker, b.worker)
 
+    def test_a_file_with_no_finished_check_takes_another_worker_when_its_own_is_busy(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        with pool.lease("k", "A", start):
+            pass  # a `try`, or a check that timed out
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(b.taken.wait(5))
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(0.3))
+        self.assertTrue(a.cold)  # a worker started for it
+        self.assertEqual(len(start.made), 2)
+
     def test_a_worker_holds_only_as_many_files_as_it_keeps_checkpoints_for(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         with patch("leanboost.pool.MAX_FILES", 2):
