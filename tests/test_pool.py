@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
-from leanboost.pool import WorkerPool
+from leanboost.pool import WorkerPool, _add
 
 
 class FakeWorker:
@@ -48,6 +48,10 @@ class Starts:
         w = FakeWorker(self.kib)
         self.made.append(w)
         return w
+
+    def ok(self) -> FakeWorker:
+        """A start that works whatever `fail` says, and is not counted."""
+        return FakeWorker(self.kib)
 
 
 class Held:
@@ -90,6 +94,21 @@ def check(pool: WorkerPool, key: str, file: str, start: Starts, took: float = 0.
     with pool.lease(key, file, start) as lease:
         time.sleep(took)
         lease.checked = True
+
+
+def arrive(pool: WorkerPool, key: str, file: str) -> Callable[[], None]:
+    """Count a request for `file` as waiting, as the pool does from when a request comes until it has a worker;
+    call the result to take it back. Between a worker's start and the next turn of the request that asked for
+    it, other requests run: the pool must keep the worker for it. That window is too short to hit with a real
+    request, so tests open it with this."""
+    with pool._cond:
+        _add(pool._waiting_files, (key, file), 1)
+
+    def leave() -> None:
+        with pool._cond:
+            _add(pool._waiting_files, (key, file), -1)
+
+    return leave
 
 
 class TestWorkerPool(unittest.TestCase):
@@ -332,6 +351,99 @@ class TestWorkerPool(unittest.TestCase):
         with pool.lease("k", "A", start) as lease:
             self.assertTrue(lease.cold)
         self.assertEqual(start.calls, 3)
+
+    def test_a_request_that_waited_out_a_failed_start_starts_a_worker_once_the_others_are_gone(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.fail = "out of memory"
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: start.calls == 2))
+        self.assertFalse(b.taken.wait(0.2))  # the second worker did not start: B waits for A's
+        start.fail = None
+        a.worker.dead = True
+        a.release()
+        self.assertTrue(b.taken.wait(5))
+        self.assertIsNone(b.error)  # the failed start is not B's to report: it gets a new worker
+        self.assertTrue(b.cold)
+        self.assertEqual(start.calls, 3)
+
+    def test_a_request_that_waited_out_a_failed_start_starts_no_other_worker_while_it_waits(self) -> None:
+        pool, start = self.new_pool(replicas=3), Starts()
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.fail = "out of memory"
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: start.calls == 2))
+        with pool.lease("other", "C", start.ok):  # the pool changes, and B looks again
+            pass
+        self.assertFalse(b.taken.wait(0.2))
+        self.assertEqual(start.calls, 2)
+        a.release()
+        self.assertTrue(b.taken.wait(5))
+        self.assertIs(b.worker, a.worker)
+
+    def test_workers_retired_for_a_request_that_then_fails_are_closed(self) -> None:
+        pool, start = self.new_pool(), Starts()
+        with pool.lease("k", "A", start) as first:
+            pass
+        with (
+            patch.object(pool, "_new_replica", side_effect=RuntimeError("no worker")),
+            self.assertRaises(RuntimeError),
+            pool.lease("k", "A", start, restart=True),
+        ):
+            pass
+        self.assertTrue(first.worker.closed)
+        self.assertEqual(pool.workers(), [])
+
+    def test_past_max_open_a_header_that_a_request_waits_for_stays(self) -> None:
+        pool, start = self.new_pool(max_open=2), Starts()
+        with pool.lease("k1", "A", start) as a:
+            pass
+        with pool.lease("k2", "B", start) as b:
+            pass
+        leave = arrive(pool, "k1", "A")
+        with pool.lease("k3", "C", start):
+            self.assertFalse(a.worker.closed)  # the least recently used, but a request is about to take it
+            self.assertTrue(b.worker.closed)
+        leave()
+
+    def test_over_the_budget_a_new_worker_stays_for_the_request_that_waits_for_it(self) -> None:
+        pool, start, other = self.new_pool(replicas=2, budget=1000), Starts(kib=400), Starts(kib=400)
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.gate.clear()
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: start.calls == 2))
+        a.release()
+        self.assertTrue(b.taken.wait(5))  # B took A's worker: the one started for it has no request yet
+        start.gate.set()
+        self.assertTrue(wait_until(lambda: len(pool.workers()) == 2))
+        new = start.made[1]
+        leave = arrive(pool, "k", "C")
+        with pool.lease("o", "O", other):
+            self.assertFalse(new.closed)  # 1200 is over the budget, but a request is about to take it
+        leave()
+        with pool.lease("o", "O", other):
+            self.assertTrue(new.closed)  # no request waits for it: it goes, as the least recently used
+
+    def test_a_lookup_on_a_new_worker_leaves_its_first_request_the_cold_one(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.gate.clear()
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: start.calls == 2))
+        a.release()
+        self.assertTrue(b.taken.wait(5))  # B holds A's worker, so the one started for it is new and idle
+        start.gate.set()
+        self.assertTrue(wait_until(lambda: len(pool.workers()) == 2))
+        new = start.made[1]
+        with pool.lease_matching(lambda w: w is new) as found:
+            self.assertIs(found, new)
+        with pool.lease("k", "C", start) as c:
+            self.assertIs(c.worker, new)
+            self.assertTrue(c.cold)  # C reports the start: the lookup before it reports nothing
 
     def test_no_extra_worker_starts_past_the_memory_budget(self) -> None:
         pool, start = self.new_pool(replicas=4, budget=1000), Starts(kib=600)

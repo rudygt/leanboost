@@ -722,10 +722,13 @@ def format_remote_stats(health: dict[str, Any], target: str) -> str:
 
     uptime = float(stats.get("uptime_s") or 0.0)
     up_str = f"{uptime / 3600:.1f}h" if uptime >= 3600 else f"{uptime / 60:.1f}m" if uptime >= 60 else f"{uptime:.0f}s"
+    # `max_open` limits the sets of imports with warm workers, and each set has up to `replicas` workers.
+    import_sets = len({w.get("key") for w in workers})
+    each = f", up to {health['replicas']} each" if health.get("replicas") else ""
     lines = [
         f"remote: {target}  engine={health.get('engine')}  build={health.get('build')}  pid={health.get('pid')}  uptime={up_str}",
         (
-            f"workers: {len(workers)}/{health.get('max_open')} warm  "
+            f"workers: {len(workers)} warm ({import_sets}/{health.get('max_open')} import sets{each})  "
             f"inflight={health.get('inflight')}/{health.get('max_inflight')}  "
             f"budget={health.get('memory_budget_mib')} MiB"
         ),

@@ -1496,6 +1496,54 @@ class TestReviewRegressions(unittest.TestCase):
             self.assertLess(time.monotonic() - t0, 0.4)  # A's last finished check was quick: it starts a worker at once
             self.assertEqual(engine.started, 2)
 
+    def test_warming_a_manifest_whose_worker_is_busy_neither_waits_nor_starts_another(self) -> None:
+        engine = ScriptedEngine(lambda payload: {"ok": True})
+        with tempfile.TemporaryDirectory() as td:
+            deps = Path(td) / "deps"
+            deps.mkdir()
+            (deps / "Mathlib.olean").touch()
+            hub = RemoteSessionHub(Path(td) / "srv", engine=engine, replicas=2)  # type: ignore[arg-type]
+            self.addCleanup(hub.close)
+            minfo = {"manifest_id": "m1", "dep_dirs": [deps]}
+            with patch.object(hub.manifests, "resolve_sysroot", return_value=Path(td)):
+                first = hub.warm_manifest("tc", minfo)
+                self.assertTrue(first["warmed"] and first["cold"], first)
+                ((key, _, _),) = hub._pool.workers()
+                with hub._pool.lease(key, "Busy.lean", lambda: self.fail("the header has a worker")):
+                    again = hub.warm_manifest("tc", minfo)
+                self.assertTrue(again["warmed"], again)
+                self.assertFalse(again["cold"], again)
+            self.assertEqual(engine.started, 1)
+
+    def test_ensure_passes_the_servers_limits_to_the_server_it_starts(self) -> None:
+        import leanboost.remote_server as rs
+
+        class Started(Exception):
+            pass
+
+        cmds: list[list[str]] = []
+
+        def popen(cmd: list[str], **kw: Any) -> None:
+            cmds.append(cmd)
+            raise Started
+
+        with tempfile.TemporaryDirectory() as td, patch.object(rs.subprocess, "Popen", popen):
+            argv = ["ensure", "--state-dir", td, "--replicas", "1", "--max-open", "3", "--max-inflight", "2",
+                    "--memory-percent", "40"]
+            with self.assertRaises(Started):
+                rs.main(argv)
+        (cmd,) = cmds
+        for flag, value in (("--replicas", "1"), ("--max-open", "3"), ("--max-inflight", "2"), ("--memory-percent", "40.0")):
+            self.assertEqual(cmd[cmd.index(flag) + 1], value, cmd)
+
+    def test_the_status_line_counts_import_sets_against_max_open_and_workers_apart(self) -> None:
+        from leanboost.remote_engine import format_remote_stats
+
+        workers = [{"key": k} for k in ("h1", "h1", "h1", "h2", "h2", "h2")]
+        rendered = format_remote_stats(
+            {"engine": "local", "max_open": 2, "replicas": 3, "inflight": 0, "max_inflight": 4, "workers": workers}, "host")
+        self.assertIn("workers: 6 warm (2/2 import sets, up to 3 each)", rendered)
+
     @unittest.skipUnless(_has_lean(), "Lean toolchain not installed")
     def test_socket_worker_survives_a_failed_reply_and_a_failing_child_exits(self) -> None:
         import struct

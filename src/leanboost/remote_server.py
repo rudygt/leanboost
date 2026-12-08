@@ -169,7 +169,7 @@ def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
             last_idx = idx
             continue
         if m := _IMPORT_RE.match(s):
-            imports.append(m.group(1))
+            imports.append(m["name"])
             last_idx = idx
             continue
         break
@@ -740,6 +740,15 @@ class RemoteSessionHub:
                 self._texts.move_to_end(sha)
             return txt
 
+    def _worker_key(
+        self, sysroot: Path, manifest_id: str, env_id: str, header_src: str, lean_options: dict[str, str]
+    ) -> str:
+        """The pool's key for the workers of a header."""
+        return hashlib.sha256(
+            f"{self.engine.name}\0{sysroot}\0{manifest_id}\0{env_id}\0{header_src}\0"
+            f"{json.dumps(lean_options, sort_keys=True)}".encode("utf-8")
+        ).hexdigest()[:16]
+
     def _lease_worker(
         self,
         *,
@@ -759,10 +768,7 @@ class RemoteSessionHub:
         restart: bool = False,
     ) -> contextlib.AbstractContextManager[Lease]:
         """A lease on a worker for this header, the one holding `file_key`'s checkpoints if there is one."""
-        kh = hashlib.sha256(
-            f"{self.engine.name}\0{sysroot}\0{manifest_id}\0{env_id}\0{header_src}\0"
-            f"{json.dumps(lean_options, sort_keys=True)}".encode("utf-8")
-        ).hexdigest()[:16]
+        kh = self._worker_key(sysroot, manifest_id, env_id, header_src, lean_options)
 
         def start() -> Worker:
             lean_path_list: list[str] = []
@@ -977,6 +983,16 @@ class RemoteSessionHub:
                 "snapshot": ctx_dir.name,
                 "native": native,
                 "import_ms": ready_info.get("import_ms"),
+                "wall_s": round(time.monotonic() - t0, 2),
+            }
+        # A header that has a worker is warm, busy or not: a lease would wait for the worker, or start another.
+        key = self._worker_key(sysroot, str(minfo["manifest_id"]), "empty", header_src, {})
+        if warm := next((w for k, w, _ in self._pool.workers() if k == key and w.alive()), None):
+            return {
+                "warmed": True,
+                "header": header_src.strip(),
+                "cold": False,
+                "native": warm.native,
                 "wall_s": round(time.monotonic() - t0, 2),
             }
         with self._lease_worker(
@@ -1435,8 +1451,15 @@ def ensure_remote_daemon(
     engine_mode: str = "auto",
     default_project: Path | None = None,
     idle_seconds: float = DEFAULT_REMOTE_IDLE,
+    max_open: int | None = None,
+    memory_percent: float | None = None,
+    max_inflight: int | None = None,
+    replicas: int | None = None,
 ) -> Path:
-    """Start or reuse a `remote_server` daemon matching `BUILD_ID`, returning its absolute socket path."""
+    """Start or reuse a `remote_server` daemon matching `BUILD_ID`, returning its absolute socket path.
+
+    The limits (`max_open`, `memory_percent`, `max_inflight`, `replicas`) go to a server this starts; a server
+    that already runs keeps its own."""
     state_dir = state_dir.resolve()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     sock = (sock_path or state_dir / "server.sock").resolve()
@@ -1469,6 +1492,11 @@ def ensure_remote_daemon(
         ]
         if default_project is not None:
             cmd += ["--project", str(default_project)]
+        limits = {"--max-open": max_open, "--memory-percent": memory_percent, "--max-inflight": max_inflight,
+                  "--replicas": replicas}
+        for flag, value in limits.items():
+            if value is not None:
+                cmd += [flag, str(value)]
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         with log_path.open("ab") as log_fp:
             proc = subprocess.Popen(
@@ -1545,6 +1573,10 @@ def main(argv: list[str] | None = None) -> int:
             engine_mode=args.engine,
             default_project=Path(args.project).expanduser().resolve() if args.project else None,
             idle_seconds=args.idle,
+            max_open=args.max_open,
+            memory_percent=args.memory_percent,
+            max_inflight=args.max_inflight,
+            replicas=args.replicas,
         )
         health = _remote_http(ensured, "GET", "/health", timeout=5.0)
         print(json.dumps({"ok": True, "sock": str(ensured), "build": BUILD_ID, "engine": health.get("engine")}))

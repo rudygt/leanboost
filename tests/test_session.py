@@ -16,6 +16,7 @@ from unittest.mock import patch
 from leanboost.session import (
     FileSessionPool,
     ensure_daemon,
+    extract_header_info,
     lean_options_for,
     stop_daemon,
 )
@@ -486,6 +487,23 @@ class TestFileSession(unittest.TestCase):
             self.assertFalse(old["ok"], (name, old))
             self.assertTrue(new["ok"], (name, new))
 
+    def test_module_files_whose_imports_differ_only_in_public_keep_a_worker_each(self) -> None:
+        """A worker answers `header_changed` to a header whose imports differ in `public`, `meta` or `all`, so
+        such files must not share workers: each check would restart the workers of both."""
+        a, b = self.tmp / "PubImport.lean", self.tmp / "PrivImport.lean"
+        a.write_text("module\n\npublic import Init\n\npublic theorem a_thm : 1 + 1 = 2 := rfl\n", encoding="utf-8")
+        b.write_text("module\n\nimport Init\n\npublic theorem b_thm : 2 + 2 = 4 := rfl\n", encoding="utf-8")
+        for f in (a, b):
+            first = self.pool.check(f)
+            self.assertTrue(first["ok"], first)
+            self.assertTrue(first["cold_parent"], first)
+        for f in (a, b):
+            again = self.pool.check(f)
+            self.assertTrue(again["ok"], again)
+            self.assertFalse(again["cold_parent"], again)
+            self.assertEqual(again["added_cmds"], 0, again)
+        self.assertEqual(len(self.pool.status()["workers"]), 2)
+
     def test_lookup_first_boots_module_worker_and_sees_local_defs(self) -> None:
         mod_file = self.tmp / "LocalDef.lean"
         mod_file.write_text(
@@ -864,6 +882,32 @@ class TestFileSession(unittest.TestCase):
             self.assertEqual(rc_t, 0)
         finally:
             stop_daemon(sdir)
+
+
+class TestHeaderInfo(unittest.TestCase):
+    def _spec(self, header: str) -> tuple:
+        with tempfile.TemporaryDirectory(prefix="test-leanboost-header-") as tmp:
+            f = Path(tmp) / "H.lean"
+            f.write_text(header + "\ntheorem t : True := trivial\n", encoding="utf-8")
+            return extract_header_info(f)["header_spec"]
+
+    def test_the_header_spec_tells_apart_what_a_worker_tells_apart(self) -> None:
+        plain = self._spec("module\nimport A\nimport B")
+        for other in (
+            "import A\nimport B",  # not a `module`
+            "module\nprelude\nimport A\nimport B",
+            "module\npublic import A\nimport B",
+            "module\nmeta import A\nimport B",
+            "module\nimport all A\nimport B",
+            "module\nimport B\nimport A",
+        ):
+            self.assertNotEqual(self._spec(other), plain, other)
+
+    def test_the_header_spec_ignores_what_a_worker_ignores(self) -> None:
+        self.assertEqual(self._spec("module\n\n-- why\nimport A  -- for `a`\n/- and -/\nimport B"),
+                         self._spec("module\nimport A\nimport B"))
+        # Every import of a file that is not a `module` is exported, with `public` or without.
+        self.assertEqual(self._spec("public import A"), self._spec("import A"))
 
 
 class TestLeanOptions(unittest.TestCase):

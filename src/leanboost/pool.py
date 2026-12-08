@@ -13,7 +13,8 @@ While requests wait and the key has fewer than `replicas` workers, the pool star
 if the memory budget leaves room for it. A request never waits for a start when a busy worker frees up sooner.
 
 The pool closes a worker only when no request holds it: past `max_open` keys (least recently used first),
-past the memory budget, after it died, or when a caller asks for a restart.
+past the memory budget, after it died, or when a caller asks for a restart. Keys that requests hold or wait
+for stay past `max_open`; the pool comes back within it when the next new key starts, not when they end.
 """
 
 from __future__ import annotations
@@ -52,11 +53,23 @@ class Lease:
 
 
 @dataclass(eq=False)
+class _Request:
+    """A request for a worker, from when it comes until it has one."""
+
+    key: str
+    file: str
+    arrived: float
+    failures: int  # failed starts of its key that are not its to report: those before it came
+    hungry: bool = False  # it takes any free worker of its key, or a new one (counted in `_hungry`)
+    settled: bool = False  # a start failed while it waited and its key had other workers: it waits for those
+
+
+@dataclass(eq=False)
 class _Replica:
     key: str
     worker: Worker | None = None  # None until its start finishes
     busy: int = 0  # leases holding it
-    served: int = 0  # leases ever taken on it
+    served: int = 0  # leases on a file ever taken on it
     files: int = 0  # files bound to it
     used: int = 0  # the pool's clock at its last lease
     retired: bool = False  # out of the pool: closed when its last lease ends
@@ -110,7 +123,7 @@ class WorkerPool:
             found = [r for r in self._live if r.worker is not None and r.worker.alive() and match(r.worker)]
             r = min(found, key=lambda x: (0 if self._takes_more(x) else x.busy, -x.used), default=None)
             if r is not None:
-                self._take(r)
+                self._take(r, lookup=True)
         if r is None:
             yield None
             return
@@ -142,28 +155,30 @@ class WorkerPool:
         self, key: str, file: str, start: Callable[[], Worker], restart: bool
     ) -> tuple[_Replica, bool, bool]:
         arrived = time.monotonic()
-        hungry = False
         with self._cond:
             _add(self._waiting_files, (key, file), 1)
-            seen_failures = self._failures.get(key, (0, None))[0]
+            req = _Request(key, file, arrived, self._failures.get(key, (0, None))[0])
         try:
             while True:
                 closing: list[Worker] = []
-                with self._cond:
-                    if restart:
-                        for r in self._of(key):
-                            closing += self._retire(r)
-                        restart = False
-                    patience = self._patience(key, file, arrived)
-                    if hungry != (patience == 0):
-                        hungry = not hungry
-                        _add(self._hungry, key, 1 if hungry else -1)
-                    claimed, starting = self._step(key, file, seen_failures, closing, hungry)
-                    if claimed is None and starting is None and not closing:
-                        self._cond.wait(patience or None)
-                # Closed outside the lock, and before a start, so the memory they free is there for it.
-                for w in closing:
-                    w.close()
+                try:
+                    with self._cond:
+                        if restart:
+                            for r in self._of(key):
+                                closing += self._retire(r)
+                            restart = False
+                        patience = self._patience(req)
+                        if req.hungry != (patience == 0):
+                            req.hungry = not req.hungry
+                            _add(self._hungry, key, 1 if req.hungry else -1)
+                        claimed, starting = self._step(req, closing)
+                        if claimed is None and starting is None and not closing:
+                            self._cond.wait(patience or None)
+                finally:
+                    # Closed outside the lock, and before a start, so the memory they free is there for it;
+                    # closed also when the step raised, or they would stay open with nothing to close them.
+                    for w in closing:
+                        w.close()
                 if starting is not None:
                     threading.Thread(target=self._start, args=(starting, start), daemon=True,
                                      name=f"leanboost-start-{key[:8]}").start()
@@ -171,24 +186,26 @@ class WorkerPool:
                     return claimed
         finally:
             with self._cond:
-                if hungry:
+                if req.hungry:
                     _add(self._hungry, key, -1)
                 _add(self._waiting_files, (key, file), -1)
 
-    def _patience(self, key: str, file: str, arrived: float) -> float:
-        """With the lock held: how much longer a request that arrived at `arrived` waits for its file's busy worker
-        before it takes another; 0 if it takes any free worker now."""
-        bound = self._affinity.get((key, file))
+    def _patience(self, req: _Request) -> float:
+        """With the lock held: how much longer `req` waits for its file's busy worker before it takes another; 0
+        if it takes any free worker now."""
+        kf = (req.key, req.file)
+        bound = self._affinity.get(kf)
         if bound is None or self._takes_more(bound):
             return 0.0
         # With no finished check of the file there is no cost to weigh the wait against: it does not wait.
-        return max(0.0, arrived + self._full_s.get((key, file), 0.0) - time.monotonic())
+        return max(0.0, req.arrived + self._full_s.get(kf, 0.0) - time.monotonic())
 
     def _step(
-        self, key: str, file: str, seen_failures: int, closing: list[Worker], hungry: bool
+        self, req: _Request, closing: list[Worker]
     ) -> tuple[tuple[_Replica, bool, bool] | None, _Replica | None]:
-        """With the lock held: the replica this request takes, if one can take it now, whether its file is new to
-        it, and a replica to start. A request that is not `hungry` takes only its file's worker."""
+        """With the lock held: the replica `req` takes, if one can take it now, whether its file is new to it,
+        and a replica to start. A request that is not hungry takes only its file's worker."""
+        key, file = req.key, req.file
         if self._closed:
             raise RuntimeError("the worker pool is closed")
         for x in self._of(key):
@@ -200,7 +217,7 @@ class WorkerPool:
         r: _Replica | None
         if bound is not None and self._takes_more(bound):
             r = bound
-        elif not hungry:
+        elif not req.hungry:
             return None, None
         else:
             free = [x for x in self._of(key) if x.worker is not None and self._takes_more(x) and not self._awaited(x)]
@@ -211,10 +228,15 @@ class WorkerPool:
                 self._bind(key, file, r)
                 return (r, self._take(r), r is not bound), None
         count, error = self._failures.get(key, (0, None))
-        if count > seen_failures:
-            if not self._of(key):
+        if count > req.failures:  # a start failed after the request came
+            if self._of(key):
+                req.settled = True
+                return None, None  # wait for the workers there are
+            if not req.settled:
                 raise RuntimeError(str(error)) from error
-            return None, None  # a start failed: wait for the workers there are
+            # The workers it waited for are gone as well. The failure is an old one by now, and not of a start
+            # it still depends on: it starts a worker, as a request that came now would.
+            req.failures, req.settled = count, False
         return None, self._new_replica(key, closing)
 
     def _new_replica(self, key: str, closing: list[Worker]) -> _Replica | None:
@@ -231,7 +253,7 @@ class WorkerPool:
                 if self._total_kib() + (starting + 1) * max(sizes) > self.memory_budget_kib:
                     return None
         else:
-            closing += self._evict_past_max_open(key)
+            closing += self._evict_past_max_open()
         r = _Replica(key)
         self._live.append(r)
         return r
@@ -284,11 +306,19 @@ class WorkerPool:
         """With the lock held: whether a request waits for a file of `r`, which `r` keeps checkpoints of."""
         return not self.concurrent and any(self._affinity.get(kf) is r for kf in self._waiting_files)
 
-    def _take(self, r: _Replica) -> bool:
+    def _wanted(self) -> set[str]:
+        """With the lock held: the keys that requests wait for a worker of."""
+        return {k for k, _ in self._waiting_files}
+
+    def _take(self, r: _Replica, lookup: bool = False) -> bool:
+        """With the lock held: lease `r`; whether the lease is its first on a file. A `lookup` (`lease_matching`)
+        does not count: the first request on a file reports the worker's start, whatever looked things up before."""
         r.busy += 1
-        r.served += 1
         self._clock += 1
         r.used = self._clock
+        if lookup:
+            return False
+        r.served += 1
         return r.served == 1
 
     def _bind(self, key: str, file: str, r: _Replica) -> None:
@@ -327,37 +357,41 @@ class WorkerPool:
     def _fit_budget(self, keep: _Replica) -> list[Worker]:
         """With the lock held: retire idle workers other than `keep`, least recently used first, until the pool
         fits its memory budget; retire `keep` too if it alone is over the budget and has served a request (a
-        fresh worker over the budget would only be replaced by another)."""
+        fresh worker over the budget would only be replaced by another). A worker that has served no request
+        stays while requests wait for its key: one of them asked for it, and would start another in its place."""
         if self.memory_budget_kib <= 0:
             return []
         sizes = {r: r.worker.parent_dirty_kib() for r in self._live if r.worker is not None}
         total = sum(sizes.values())
+        wanted = self._wanted()
         closing: list[Worker] = []
         for r in sorted(sizes, key=lambda x: x.used):
             if total <= self.memory_budget_kib:
                 break
-            if r is not keep and not r.busy:
+            if r is not keep and not r.busy and (r.served or r.key not in wanted):
                 closing += self._retire(r)
                 total -= sizes[r]
         if keep.served and sizes.get(keep, 0) > self.memory_budget_kib:
             closing += self._retire(keep)
         return closing
 
-    def _evict_past_max_open(self, key: str) -> list[Worker]:
-        """With the lock held: retire the least recently used other keys whose workers are all idle until a new
-        key fits under `max_open`. Keys in use stay, so the pool can exceed `max_open` while they are."""
+    def _evict_past_max_open(self) -> list[Worker]:
+        """With the lock held: retire the least recently used keys that no request uses until a new key fits
+        under `max_open`. A key is in use while a worker of it is leased or starting, or a request waits for
+        one: a worker that just started has yet to be taken by the request that asked for it. Keys in use stay,
+        so the pool can exceed `max_open` while they are."""
+        wanted = self._wanted()
         closing: list[Worker] = []
         while True:
             last_use: dict[str, int] = {}
-            idle: set[str] = set()
             for r in self._live:
                 last_use[r.key] = max(last_use.get(r.key, 0), r.used)
-            for k in last_use:
-                if k != key and all(r.worker is not None and not r.busy for r in self._of(k)):
-                    idle.add(k)
+            idle = [
+                k for k in last_use
+                if k not in wanted and all(r.worker is not None and not r.busy for r in self._of(k))
+            ]
             if len(last_use) < self.max_open or not idle:
                 return closing
             victim = min(idle, key=lambda k: last_use[k])
             for r in self._of(victim):
                 closing += self._retire(r)
-

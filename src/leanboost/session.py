@@ -102,7 +102,7 @@ def machine_memory_kib() -> int:
                 total = min(total, lim_kib) if total else lim_kib
     return total
 
-_IMPORT_RE = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]+)")
+_IMPORT_RE = re.compile(r"^(?P<public>public\s+)?(?P<meta>meta\s+)?import\s+(?P<all>all\s+)?(?P<name>[^\s-]+)")
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
 _MISSING_OLEAN_RE = re.compile(r"object file '([^']+)' of module (\S+) does not exist")
 _UNKNOWN_PREFIX_RE = re.compile(r"unknown module prefix '([^']+)'")
@@ -178,13 +178,28 @@ def lean_options_for(lakefile: dict[str, Any], module_name: str) -> dict[str, st
     return opts
 
 
+# What a worker holds a header to (`HeaderSpec` in `Session.lean`): whether it is a `module`, whether it is a
+# `prelude`, and each import as `import_spec` gives it. A worker answers `header_changed` to a request whose
+# header differs in any of these, so workers that share requests must agree on all of them.
+HeaderSpec = tuple[bool, bool, tuple[tuple[str, bool, bool, bool], ...]]
+
+
+def import_spec(
+    name: str, is_module: bool, *, public: bool = False, meta: bool = False, all_: bool = False
+) -> tuple[str, bool, bool, bool]:
+    """An import as Lean reads it (`Lean.Import`): its module, `import all`, whether it is exported (every
+    import of a file that is not a `module` is), and `meta import`."""
+    return name, all_, public or not is_module, meta
+
+
 def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, Any]:
     """Extract exact header source through the last `import` line, module name, and header key."""
     text = file_path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
     imports: list[str] = []
+    import_specs: list[tuple[str, bool, bool, bool]] = []
     last_header_idx = -1
-    is_module = False
+    is_module = prelude = False
     block_depth = 0
 
     for idx, raw in enumerate(lines):
@@ -197,10 +212,14 @@ def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, 
         if s in ("module", "prelude"):
             if s == "module":
                 is_module = True
+            else:
+                prelude = True
             last_header_idx = idx
             continue
         if m := _IMPORT_RE.match(s):
-            imports.append(m.group(1))
+            imports.append(m["name"])
+            import_specs.append(import_spec(m["name"], is_module, public=bool(m["public"]), meta=bool(m["meta"]),
+                                            all_=bool(m["all"])))
             last_header_idx = idx
             continue
         break
@@ -218,6 +237,7 @@ def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, 
     return {
         "header_src": header_src,
         "is_module": is_module,
+        "header_spec": (is_module, prelude, tuple(import_specs)),
         "imports": tuple(imports) if imports else ("Init",),
         "has_explicit_imports": bool(imports),
         "rel_path": rel_path,
@@ -316,19 +336,22 @@ class FileSessionPool:
         return h.hexdigest()[:16]
 
     def _header_key(
-        self, sysroot: Path, lean_path: tuple[str, ...], is_module: bool, imports: tuple[str, ...], options: dict[str, str]
+        self, sysroot: Path, lean_path: tuple[str, ...], header_spec: HeaderSpec, imports: tuple[str, ...],
+        options: dict[str, str],
     ) -> str:
-        h = hashlib.sha256(f"{sysroot}\0{is_module}\0{json.dumps(options, sort_keys=True)}".encode())
+        """The pool's key for a header. Any worker of a key takes any request for it, so the key tells apart
+        every header a worker would: `header_spec` in full, with the imports in order and `public`, `meta` and
+        `all` on each."""
+        h = hashlib.sha256(f"{sysroot}\0{json.dumps(options, sort_keys=True)}".encode())
         h.update(f"\0SIG:{self._imports_sig(sysroot, lean_path, imports)}".encode())
-        for imp in imports:
-            h.update(f"\0ORD:{imp}".encode())
+        h.update(f"\0SPEC:{json.dumps(header_spec)}".encode())
         return h.hexdigest()[:16]
 
     def _lease(
         self,
         *,
         header_src: str,
-        is_module: bool,
+        header_spec: HeaderSpec,
         imports: tuple[str, ...],
         rel_path: str,
         module_name: str,
@@ -348,11 +371,11 @@ class FileSessionPool:
             project_dir=self.root,
             imports_sig=self._imports_sig(sysroot, lean_path, imports),
         )
-        key = self._header_key(sysroot, lean_path, is_module, imports, options)
+        key = self._header_key(sysroot, lean_path, header_spec, imports, options)
         return self._pool.lease(key, rel_path, lambda: self.engine.start(spec), restart=restart)
 
     def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[Lease]:
-        return self._lease(header_src=info["header_src"], is_module=info["is_module"], imports=info["imports"],
+        return self._lease(header_src=info["header_src"], header_spec=info["header_spec"], imports=info["imports"],
                            rel_path=info["rel_path"], module_name=info["module_name"], restart=restart)
 
     def _run_on_file(
@@ -738,7 +761,7 @@ class FileSessionPool:
             return self._lease(
                 header_src="module\n" + "".join(f"public import {m}\n" for m in imports) if module
                 else "".join(f"import {m}\n" for m in imports),
-                is_module=module,
+                header_spec=(module, False, tuple(import_spec(m, module, public=True) for m in imports)),
                 imports=imports,
                 rel_path="<lookup>",
                 module_name="",

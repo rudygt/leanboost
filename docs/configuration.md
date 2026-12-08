@@ -7,7 +7,7 @@
 | `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
 | `LEANBOOST_SESSION_DIR` | the daemon's directory (its socket and log); default: one per project under the cache |
 | `LEANBOOST_SESSION_NO_START=1` | reuse an externally managed session daemon; never stop, replace, or start one |
-| `LEANBOOST_MAX_OPEN` | sets of imports a project keeps warm workers for (default 2); a set of imports that a request is using stays past the limit until the request ends |
+| `LEANBOOST_MAX_OPEN` | sets of imports a project keeps warm workers for (default 2); a set of imports that requests are using is never closed, so there can be more for a while: the sets past the limit close, least recently used first, when a worker starts for another set of imports |
 | `LEANBOOST_REPLICAS` | workers per set of imports, so that checks of different files run at the same time (default: the number of CPUs, at most 4); another one starts only while a request waits for a worker and the memory budget has room (also `leanboost-session serve --replicas`) |
 | `LEANBOOST_MAX_FILES` | files whose checkpoints each worker keeps, least recently checked dropped first (default 16) |
 | `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
