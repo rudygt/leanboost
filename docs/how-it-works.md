@@ -11,8 +11,9 @@
     same imports, the pool (`leanboost/pool.py`) starts more workers for those imports, up to
     `LEANBOOST_REPLICAS`, while requests wait and the memory budget has room. A file sticks to
     the worker that holds its checkpoints; a new file takes an idle worker. While a file's worker
-    is busy, its request waits for it, or moves to another idle worker of its imports. An idle
-    worker goes first to a request waiting for one of its own files.
+    is busy, its request waits for it, for at most as long as the file's last full check took,
+    then moves to another worker of its imports. An idle worker goes first to a request waiting
+    for one of its own files.
 - **Engines.** Where a worker runs is behind a small interface (`leanboost/engine.py`): start a
   worker for a header, send it requests, and report whether it is alive and how much memory it
   has written. The default runs workers as local child processes; others run them on another

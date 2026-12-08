@@ -4,8 +4,9 @@ Workers are keyed by the import set (header) they elaborated. Up to `replicas` w
 for different files of one import set run at the same time. A file sticks to the worker that last ran it:
 that worker keeps the file's checkpoints, and a recheck there elaborates only what changed. A request for a
 file no worker holds takes an idle worker of its key, or waits for one. A request for a file whose worker is
-busy waits for that worker, or takes another idle worker of its key, whichever comes first, and the file moves
-to it. An idle worker goes first to a request waiting for one of its own files.
+busy waits for that worker, for at most as long as the file's last full check took. Past that, waiting would
+cost more than checking the file in full elsewhere, so the request takes another idle worker of its key, or one
+started for it, and the file moves there. An idle worker goes first to a request waiting for one of its files.
 
 While requests wait and the key has fewer than `replicas` workers, the pool starts another in the background,
 if the memory budget leaves room for it. A request never waits for a start when a busy worker frees up sooner.
@@ -17,8 +18,10 @@ past the memory budget, after it died, or when a caller asks for a restart.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import threading
+import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -31,6 +34,12 @@ DEFAULT_REPLICAS = int(os.environ.get("LEANBOOST_REPLICAS") or min(4, os.cpu_cou
 MAX_FILES = int(os.environ.get("LEANBOOST_MAX_FILES", "16"))
 # Files the pool remembers a worker for, least recently used dropped first.
 AFFINITY_LIMIT = 4096
+
+
+def _add(counts: Counter, k: object, n: int) -> None:
+    counts[k] += n
+    if not counts[k]:
+        del counts[k]
 
 
 @dataclass(eq=False)
@@ -55,8 +64,9 @@ class WorkerPool:
         self._live: list[_Replica] = []  # starting or ready, not retired
         self._draining: list[_Replica] = []  # retired while leased
         self._affinity: OrderedDict[tuple[str, str], _Replica] = OrderedDict()
-        self._waiting: Counter[str] = Counter()
+        self._hungry: Counter[str] = Counter()  # requests that would take any free worker of the key, or a new one
         self._waiting_files: Counter[tuple[str, str]] = Counter()
+        self._full_s: OrderedDict[tuple[str, str], float] = OrderedDict()  # last check of a file on a new worker
         self._failures: dict[str, tuple[int, Exception]] = {}
         self._clock = 0
         self._closed = False
@@ -70,12 +80,13 @@ class WorkerPool:
         `start` starts a worker for `key`; it runs in a thread of the pool. `restart` retires every worker of
         `key` first, for a caller that knows their imports changed. Do not take a second lease while holding
         one: with every worker of a key leased, the second would wait for the first."""
-        r, cold = self._claim(key, file, start, restart)
+        r, cold, fresh = self._claim(key, file, start, restart)
+        t0 = time.monotonic()
         try:
             assert r.worker is not None
             yield r.worker, cold
         finally:
-            self._release(r)
+            self._release(r, (key, file) if fresh else None, time.monotonic() - t0)
 
     @contextlib.contextmanager
     def lease_matching(self, match: Callable[[Worker], bool]) -> Iterator[Worker | None]:
@@ -112,10 +123,13 @@ class WorkerPool:
         for w in ws:
             w.close()
 
-    def _claim(self, key: str, file: str, start: Callable[[], Worker], restart: bool) -> tuple[_Replica, bool]:
+    def _claim(
+        self, key: str, file: str, start: Callable[[], Worker], restart: bool
+    ) -> tuple[_Replica, bool, bool]:
+        arrived = time.monotonic()
+        hungry = False
         with self._cond:
-            self._waiting[key] += 1
-            self._waiting_files[(key, file)] += 1
+            _add(self._waiting_files, (key, file), 1)
             seen_failures = self._failures.get(key, (0, None))[0]
         try:
             while True:
@@ -125,9 +139,13 @@ class WorkerPool:
                         for r in self._of(key):
                             closing += self._retire(r)
                         restart = False
-                    claimed, starting = self._step(key, file, seen_failures, closing)
+                    patience = self._patience(key, file, arrived)
+                    if hungry != (patience == 0):
+                        hungry = not hungry
+                        _add(self._hungry, key, 1 if hungry else -1)
+                    claimed, starting = self._step(key, file, seen_failures, closing, hungry)
                     if claimed is None and starting is None and not closing:
-                        self._cond.wait()
+                        self._cond.wait(None if patience in (0, math.inf) else patience)
                 # Closed outside the lock, and before a start, so the memory they free is there for it.
                 for w in closing:
                     w.close()
@@ -138,17 +156,26 @@ class WorkerPool:
                     return claimed
         finally:
             with self._cond:
-                self._waiting[key] -= 1
-                if not self._waiting[key]:
-                    del self._waiting[key]
-                self._waiting_files[(key, file)] -= 1
-                if not self._waiting_files[(key, file)]:
-                    del self._waiting_files[(key, file)]
+                if hungry:
+                    _add(self._hungry, key, -1)
+                _add(self._waiting_files, (key, file), -1)
+
+    def _patience(self, key: str, file: str, arrived: float) -> float:
+        """With the lock held: how much longer a request that arrived at `arrived` waits for its file's busy worker
+        before it takes another; 0 if it takes any free worker now."""
+        bound = self._affinity.get((key, file))
+        if bound is None or self._takes_more(bound):
+            return 0.0
+        full = self._full_s.get((key, file))
+        if full is None:
+            return math.inf  # the file's first check has not ended: no cost to weigh the wait against
+        return max(0.0, arrived + full - time.monotonic())
 
     def _step(
-        self, key: str, file: str, seen_failures: int, closing: list[Worker]
-    ) -> tuple[tuple[_Replica, bool] | None, _Replica | None]:
-        """With the lock held: the replica this request takes, if one can take it now, and a replica to start."""
+        self, key: str, file: str, seen_failures: int, closing: list[Worker], hungry: bool
+    ) -> tuple[tuple[_Replica, bool, bool] | None, _Replica | None]:
+        """With the lock held: the replica this request takes, if one can take it now, whether its file is new to
+        it, and a replica to start. A request that is not `hungry` takes only its file's worker."""
         if self._closed:
             raise RuntimeError("the worker pool is closed")
         for x in self._of(key):
@@ -160,6 +187,8 @@ class WorkerPool:
         r: _Replica | None
         if bound is not None and self._takes_more(bound):
             r = bound
+        elif not hungry:
+            return None, None
         else:
             free = [x for x in self._of(key) if x.worker is not None and self._takes_more(x) and not self._awaited(x)]
             r = min(free, key=lambda x: (x.busy, x.files, x.used), default=None)
@@ -167,7 +196,7 @@ class WorkerPool:
             closing += self._fit_budget(r)
             if not r.retired:
                 self._bind(key, file, r)
-                return (r, self._take(r)), None
+                return (r, self._take(r), r is not bound), None
         count, error = self._failures.get(key, (0, None))
         if count > seen_failures:
             if not self._of(key):
@@ -179,7 +208,7 @@ class WorkerPool:
         """With the lock held: a placeholder for another worker of `key`, if one is wanted and fits."""
         mine = self._of(key)
         starting = sum(r.worker is None for r in mine)
-        if len(mine) >= self.replicas or starting >= self._waiting[key]:
+        if len(mine) >= self.replicas or starting >= self._hungry[key]:
             return None
         if mine:
             if self.memory_budget_kib > 0:
@@ -213,9 +242,15 @@ class WorkerPool:
         if unwanted:
             w.close()
 
-    def _release(self, r: _Replica) -> None:
+    def _release(self, r: _Replica, full: tuple[str, str] | None = None, took: float = 0.0) -> None:
+        """`full`: the file `r` ran for the first time, which took `took` seconds."""
         with self._cond:
             r.busy -= 1
+            if full is not None:
+                self._full_s[full] = took
+                self._full_s.move_to_end(full)
+                while len(self._full_s) > AFFINITY_LIMIT:
+                    self._full_s.popitem(last=False)
             done = r.retired and r.busy == 0 and r in self._draining
             if done:
                 self._draining.remove(r)
@@ -305,3 +340,4 @@ class WorkerPool:
             victim = min(idle, key=lambda k: last_use[k])
             for r in self._of(victim):
                 closing += self._retire(r)
+

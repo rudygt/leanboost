@@ -201,6 +201,21 @@ class TestWorkerPool(unittest.TestCase):
             self.assertIsNot(w, a.worker)  # the other worker holds G2, but it would sit idle
         self.assertEqual(len(start.made), 2)
 
+    def test_a_file_waits_for_its_busy_worker_as_long_as_its_full_check_took_then_moves(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        with pool.lease("k", "A", start):
+            pass
+        with pool.lease("k", "B", start):
+            time.sleep(0.6)  # B's full check, on the worker that also holds A
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        b = self.hold(pool, "k", "B", start)
+        self.assertFalse(b.taken.wait(0.3))
+        self.assertEqual(start.calls, 1)  # until then, waiting costs less than checking B in full elsewhere
+        self.assertTrue(b.taken.wait(5))
+        self.assertIsNot(b.worker, a.worker)
+        self.assertEqual(start.calls, 2)
+
     def test_a_worker_that_frees_up_goes_to_a_request_waiting_for_one_of_its_files(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         first = {f: self.hold(pool, "k", f, start) for f in ("A", "B")}
