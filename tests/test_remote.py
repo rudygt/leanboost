@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -38,6 +39,38 @@ def _has_lean() -> bool:
         return True
     except RuntimeError:
         return False
+
+
+class ScriptedWorker:
+    """A worker that answers each request with `answer(payload)`."""
+
+    spec, startup_s, native = None, 0.0, False
+
+    def __init__(self, answer: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        self.answer, self.ready_info = answer, {"pid": 1}
+
+    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        return self.answer(payload)
+
+    def alive(self) -> bool:
+        return True
+
+    def parent_dirty_kib(self) -> int:
+        return 1024
+
+    def close(self) -> None:
+        pass
+
+
+class ScriptedEngine:
+    name, concurrent = "stub", False
+
+    def __init__(self, answer: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        self.answer, self.started = answer, 0
+
+    def start(self, spec: Any) -> ScriptedWorker:
+        self.started += 1
+        return ScriptedWorker(self.answer)
 
 
 class TestCASAndSparseMerge(unittest.TestCase):
@@ -1408,34 +1441,12 @@ class TestReviewRegressions(unittest.TestCase):
     def test_a_server_with_more_replicas_than_cpus_runs_that_many_requests_at_once(self) -> None:
         together = threading.Barrier(6, timeout=5.0)
 
-        class Worker:
-            spec, startup_s, native = None, 0.0, False
-
-            def __init__(self) -> None:
-                self.ready_info = {"pid": 1}
-
-            def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
-                together.wait()
-                return {"ok": True}
-
-            def alive(self) -> bool:
-                return True
-
-            def parent_dirty_kib(self) -> int:
-                return 1024
-
-            def close(self) -> None:
-                pass
-
-        class Engine:
-            name = "stub"
-            concurrent = False
-
-            def start(self, spec: Any) -> Any:
-                return Worker()
+        def answer(payload: dict[str, Any]) -> dict[str, Any]:
+            together.wait()
+            return {"ok": True}
 
         with tempfile.TemporaryDirectory() as td, patch("os.cpu_count", return_value=2):
-            hub = RemoteSessionHub(Path(td), engine=Engine(), replicas=6)  # type: ignore[arg-type]
+            hub = RemoteSessionHub(Path(td), engine=ScriptedEngine(answer), replicas=6)  # type: ignore[arg-type]
             self.addCleanup(hub.close)
             results: list[tuple[int, dict[str, Any]]] = []
             threads = [
@@ -1448,6 +1459,42 @@ class TestReviewRegressions(unittest.TestCase):
             for t in threads:
                 t.join(10)
             self.assertEqual([code for code, _ in results], [200] * 6, results)
+
+    def test_only_a_check_that_finished_sets_how_long_a_file_waits_for_its_busy_worker(self) -> None:
+        slow_a, b_running, b_go = threading.Event(), threading.Event(), threading.Event()
+
+        def answer(payload: dict[str, Any]) -> dict[str, Any]:
+            if payload["rel_path"] == "B.lean":
+                b_running.set()
+                b_go.wait(5)
+            elif slow_a.is_set():
+                time.sleep(0.6)
+                if payload["op"] == "check":
+                    return {"ok": False, "status": "timeout", "error": "Timed out after 0.6s"}
+            return {"ok": True, "diagnostics": []}
+
+        engine = ScriptedEngine(answer)
+        with tempfile.TemporaryDirectory() as td:
+            hub = RemoteSessionHub(Path(td), engine=engine, replicas=2)  # type: ignore[arg-type]
+            self.addCleanup(hub.close)
+
+            def run(op: str, rel_path: str) -> dict[str, Any]:
+                return hub.execute_session({"op": op, "file_text": "", "header_src": "-- h\n", "rel_path": rel_path})[1]
+
+            run("check", "A.lean")  # quick
+            slow_a.set()
+            self.assertEqual(run("check", "A.lean")["status"], "timeout")
+            self.assertTrue(run("try", "A.lean")["ok"])
+            slow_a.clear()
+            t = threading.Thread(target=run, args=("check", "B.lean"))  # takes A's worker, the only one
+            t.start()
+            self.addCleanup(t.join, 5)
+            self.addCleanup(b_go.set)
+            self.assertTrue(b_running.wait(5))
+            t0 = time.monotonic()
+            self.assertTrue(run("check", "A.lean")["ok"])
+            self.assertLess(time.monotonic() - t0, 0.4)  # A's last finished check was quick: it starts a worker at once
+            self.assertEqual(engine.started, 2)
 
     @unittest.skipUnless(_has_lean(), "Lean toolchain not installed")
     def test_socket_worker_survives_a_failed_reply_and_a_failing_child_exits(self) -> None:

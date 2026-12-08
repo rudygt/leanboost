@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine, Worker, WorkerSpec, default_engine
-from .pool import DEFAULT_REPLICAS, MAX_FILES, WorkerPool
+from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
     CACHE_ROOT,
@@ -333,7 +333,7 @@ class FileSessionPool:
         rel_path: str,
         module_name: str,
         restart: bool = False,
-    ) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+    ) -> contextlib.AbstractContextManager[Lease]:
         """A lease on a worker for this header, `rel_path`'s own if the pool has one (see `WorkerPool.lease`)."""
         sysroot, lean_path = self._resolve_context(imports)
         options = self.lean_options(module_name)
@@ -351,7 +351,7 @@ class FileSessionPool:
         key = self._header_key(sysroot, lean_path, is_module, imports, options)
         return self._pool.lease(key, rel_path, lambda: self.engine.start(spec), restart=restart)
 
-    def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+    def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[Lease]:
         return self._lease(header_src=info["header_src"], is_module=info["is_module"], imports=info["imports"],
                            rel_path=info["rel_path"], module_name=info["module_name"], restart=restart)
 
@@ -362,12 +362,13 @@ class FileSessionPool:
         the worker, the file's header info, and whether the request was the worker's first."""
         for restart in (force_restart, True):
             info = extract_header_info(p, self.root)
-            with self._lease_file(info, restart=restart) as (w, cold):
+            with self._lease_file(info, restart=restart) as lease:
                 req = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"], max_files=MAX_FILES)
-                res = w.execute(req, timeout=timeout)
+                res = lease.worker.execute(req, timeout=timeout)
+                lease.checked = payload["op"] == "check" and "diagnostics" in res
             if not res.get("header_changed"):
                 break
-        return res, w, info, cold
+        return res, lease.worker, info, lease.cold
 
     def _unbuilt_imports(self, res: dict[str, Any], own: list[str]) -> list[str]:
         """This package's modules that the file's imports need but that have no `.olean` in the checkout.
@@ -730,7 +731,7 @@ class FileSessionPool:
 
         imports_sig = self._imports_sig(sysroot, lean_path, imports)
 
-        def lease(restart: bool) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+        def lease(restart: bool) -> contextlib.AbstractContextManager[Lease]:
             if p is not None and info is not None and info["is_module"] and set(imports) == set(info["imports"]):
                 return self._lease_file(info, restart=restart)
             module = info is not None and info["is_module"]
@@ -751,7 +752,7 @@ class FileSessionPool:
                 w = None if restart else stack.enter_context(self._pool.lease_matching(
                     lambda w: w.spec.imports_sig == imports_sig and (budget <= 0 or w.parent_dirty_kib() <= budget)))
                 if w is None:
-                    w, _ = stack.enter_context(lease(restart))
+                    w = stack.enter_context(lease(restart)).worker
                 return w.execute({"op": "lookup", "src": src}, timeout=timeout), w
 
         def run(force_restart: bool) -> dict[str, Any]:

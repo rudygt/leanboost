@@ -63,8 +63,8 @@ class Held:
 
     def _run(self, pool: WorkerPool, key: str, file: str, start: Starts, **kw: Any) -> None:
         try:
-            with pool.lease(key, file, start, **kw) as (w, cold):
-                self.worker, self.cold = w, cold
+            with pool.lease(key, file, start, **kw) as lease:
+                self.worker, self.cold = lease.worker, lease.cold
                 self.taken.set()
                 self._go.wait(5)
         except Exception as exc:  # noqa: BLE001 - the test reads it
@@ -83,6 +83,13 @@ def wait_until(cond: Callable[[], bool], timeout: float = 5.0) -> bool:
             return False
         time.sleep(0.01)
     return True
+
+
+def check(pool: WorkerPool, key: str, file: str, start: Starts, took: float = 0.0) -> None:
+    """A check of `file` that finishes after `took` seconds."""
+    with pool.lease(key, file, start) as lease:
+        time.sleep(took)
+        lease.checked = True
 
 
 class TestWorkerPool(unittest.TestCase):
@@ -112,17 +119,17 @@ class TestWorkerPool(unittest.TestCase):
         for h in held.values():
             h.release()
         for f in ("C", "A", "B", "A"):
-            with pool.lease("k", f, start) as (w, cold):
-                self.assertIs(w, worker_of[f])
-                self.assertFalse(cold)
+            with pool.lease("k", f, start) as lease:
+                self.assertIs(lease.worker, worker_of[f])
+                self.assertFalse(lease.cold)
         self.assertEqual(len(start.made), 3)
 
     def test_a_new_file_takes_an_idle_worker_instead_of_starting_one(self) -> None:
         pool, start = self.new_pool(replicas=4), Starts()
         colds = []
         for f in ("A", "B", "C"):
-            with pool.lease("k", f, start) as (_, cold):
-                colds.append(cold)
+            with pool.lease("k", f, start) as lease:
+                colds.append(lease.cold)
         self.assertEqual(colds, [True, False, False])
         self.assertEqual(len(start.made), 1)
 
@@ -154,8 +161,7 @@ class TestWorkerPool(unittest.TestCase):
     def test_a_file_whose_worker_is_busy_moves_to_another_worker_once_one_is_free(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         for f in ("A", "B"):  # checked one after the other: both files stay on the first worker
-            with pool.lease("k", f, start):
-                pass
+            check(pool, "k", f, start)
         a = self.hold(pool, "k", "A", start)
         self.assertTrue(a.taken.wait(5))
         b = self.hold(pool, "k", "B", start)
@@ -164,14 +170,13 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(b.cold)
         a.release()
         b.release()
-        with pool.lease("k", "B", start) as (w, _):
-            self.assertIs(w, b.worker)  # B now belongs to the worker that last ran it
+        with pool.lease("k", "B", start) as lease:
+            self.assertIs(lease.worker, b.worker)  # B now belongs to the worker that last ran it
 
     def test_a_file_whose_worker_is_busy_takes_it_back_if_it_frees_up_first(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         for f in ("A", "B"):
-            with pool.lease("k", f, start):
-                pass
+            check(pool, "k", f, start)
         a = self.hold(pool, "k", "A", start)
         self.assertTrue(a.taken.wait(5))
         start.gate.clear()
@@ -183,31 +188,28 @@ class TestWorkerPool(unittest.TestCase):
         self.assertIs(b.worker, a.worker)
         start.gate.set()
         self.assertTrue(wait_until(lambda: len(pool.workers()) == 2))
-        with pool.lease("k", "C", start) as (w, cold):  # a worker that holds no file takes a new one
-            self.assertIsNot(w, a.worker)
-            self.assertTrue(cold)
+        with pool.lease("k", "C", start) as lease:  # a worker that holds no file takes a new one
+            self.assertIsNot(lease.worker, a.worker)
+            self.assertTrue(lease.cold)
 
     def test_a_file_whose_worker_is_busy_moves_to_an_idle_worker_that_holds_other_files(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         for f in ("A", "B"):
-            with pool.lease("k", f, start):
-                pass
+            check(pool, "k", f, start)
         g1, g2 = self.hold(pool, "k", "G1", start), self.hold(pool, "k", "G2", start)
         self.assertTrue(g1.taken.wait(5) and g2.taken.wait(5))
         for h in (g1, g2):
             h.release()
         a = self.hold(pool, "k", "A", start)
         self.assertTrue(a.taken.wait(5))
-        with pool.lease("k", "B", start) as (w, _):
-            self.assertIsNot(w, a.worker)  # the other worker holds G2, but it would sit idle
+        with pool.lease("k", "B", start) as lease:
+            self.assertIsNot(lease.worker, a.worker)  # the other worker holds G2, but it would sit idle
         self.assertEqual(len(start.made), 2)
 
     def test_a_file_waits_for_its_busy_worker_as_long_as_its_full_check_took_then_moves(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
-        with pool.lease("k", "A", start):
-            pass
-        with pool.lease("k", "B", start):
-            time.sleep(0.6)  # B's full check, on the worker that also holds A
+        check(pool, "k", "A", start)
+        check(pool, "k", "B", start, 0.6)  # B's full check, on the worker that also holds A
         a = self.hold(pool, "k", "A", start)
         self.assertTrue(a.taken.wait(5))
         b = self.hold(pool, "k", "B", start)
@@ -219,12 +221,9 @@ class TestWorkerPool(unittest.TestCase):
 
     def test_a_file_waits_as_long_as_its_slowest_check_since_it_moved_took(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
-        with pool.lease("k", "A", start):
-            pass  # a stub: its first check is quick
-        with pool.lease("k", "A", start):
-            time.sleep(0.6)  # the file grew
-        with pool.lease("k", "B", start):
-            pass
+        check(pool, "k", "A", start)  # a stub: its first check is quick
+        check(pool, "k", "A", start, 0.6)  # the file grew
+        check(pool, "k", "B", start)
         b = self.hold(pool, "k", "B", start)
         self.assertTrue(b.taken.wait(5))
         a = self.hold(pool, "k", "A", start)
@@ -232,29 +231,29 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(a.taken.wait(5))
         self.assertIsNot(a.worker, b.worker)
 
-    def test_a_request_that_fails_does_not_set_how_long_its_file_waits(self) -> None:
+    def test_only_a_check_that_finished_sets_how_long_its_file_waits(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
-        with self.assertRaises(TimeoutError), pool.lease("k", "A", start):
-            time.sleep(0.6)
-            raise TimeoutError
         with pool.lease("k", "A", start):
-            pass
-        with pool.lease("k", "B", start):
-            pass
+            time.sleep(0.6)  # a check that timed out, or a slow `try`
+        with self.assertRaises(RuntimeError), pool.lease("k", "A", start):
+            time.sleep(0.6)
+            raise RuntimeError("the worker crashed")
+        check(pool, "k", "A", start)
+        with pool.lease("k", "A", start):
+            time.sleep(0.6)
+        check(pool, "k", "B", start)
         b = self.hold(pool, "k", "B", start)
         self.assertTrue(b.taken.wait(5))
         a = self.hold(pool, "k", "A", start)
-        self.assertTrue(a.taken.wait(0.3))  # the quick check that worked is what counts
+        self.assertTrue(a.taken.wait(0.3))  # the quick check that finished is what counts
         self.assertIsNot(a.worker, b.worker)
 
     def test_a_worker_holds_only_as_many_files_as_it_keeps_checkpoints_for(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         with patch("leanboost.pool.MAX_FILES", 2):
-            with pool.lease("k", "A", start):
-                time.sleep(0.6)
+            check(pool, "k", "A", start, 0.6)
             for f in ("B", "C"):  # the worker now keeps B's and C's checkpoints, not A's
-                with pool.lease("k", f, start):
-                    pass
+                check(pool, "k", f, start)
             c = self.hold(pool, "k", "C", start)
             self.assertTrue(c.taken.wait(5))
             a = self.hold(pool, "k", "A", start)
@@ -285,27 +284,27 @@ class TestWorkerPool(unittest.TestCase):
         pool, start = self.new_pool(max_open=1), Starts()
         a = self.hold(pool, "k1", "A", start)
         self.assertTrue(a.taken.wait(5))
-        with pool.lease("k2", "B", start) as (wb, _):
+        with pool.lease("k2", "B", start) as b:
             self.assertFalse(a.worker.closed)  # busy: the pool holds two headers for now
         a.release()
-        with pool.lease("k3", "C", start) as (wc, _):
-            self.assertTrue(a.worker.closed and wb.closed)
-        self.assertEqual([w for _, w, _ in pool.workers()], [wc])
+        with pool.lease("k3", "C", start) as c:
+            self.assertTrue(a.worker.closed and b.worker.closed)
+        self.assertEqual([w for _, w, _ in pool.workers()], [c.worker])
 
     def test_a_restart_replaces_every_worker_of_the_header_and_closes_busy_ones_when_done(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         a, b = self.hold(pool, "k", "A", start), self.hold(pool, "k", "B", start)
         self.assertTrue(a.taken.wait(5) and b.taken.wait(5))
-        with pool.lease("k", "C", start, restart=True) as (wc, cold):
-            self.assertTrue(cold)
-            self.assertNotIn(wc, (a.worker, b.worker))
+        with pool.lease("k", "C", start, restart=True) as c:
+            self.assertTrue(c.cold)
+            self.assertNotIn(c.worker, (a.worker, b.worker))
             self.assertFalse(a.worker.closed or b.worker.closed)
         a.release()
         b.release()
         self.assertTrue(a.worker.closed and b.worker.closed)
-        self.assertEqual([w for _, w, _ in pool.workers()], [wc])
-        with pool.lease("k", "A", start) as (w, _):
-            self.assertIs(w, wc)  # A's worker is gone, so A takes the idle one
+        self.assertEqual([w for _, w, _ in pool.workers()], [c.worker])
+        with pool.lease("k", "A", start) as lease:
+            self.assertIs(lease.worker, c.worker)  # A's worker is gone, so A takes the idle one
 
     def test_a_failed_start_fails_every_request_waiting_for_it_and_the_next_request_tries_again(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
@@ -319,8 +318,8 @@ class TestWorkerPool(unittest.TestCase):
             self.assertIsNone(h.worker)
             self.assertIn("unknown package 'Mathlib'", str(h.error))
         start.fail = None
-        with pool.lease("k", "A", start) as (_, cold):
-            self.assertTrue(cold)
+        with pool.lease("k", "A", start) as lease:
+            self.assertTrue(lease.cold)
         self.assertEqual(start.calls, 3)
 
     def test_no_extra_worker_starts_past_the_memory_budget(self) -> None:
@@ -368,29 +367,29 @@ class TestWorkerPool(unittest.TestCase):
         a = self.hold(pool, "a", "A", start_a)
         self.assertTrue(a.taken.wait(5))
         for _ in range(2):
-            with pool.lease("b", "B", start_b) as (wb, _):
+            with pool.lease("b", "B", start_b) as b:
                 self.assertFalse(a.worker.closed)  # over the budget, but busy
         self.assertEqual(len(start_b.made), 1)  # b fits the budget alone, so it stays warm
         a.release()
         with pool.lease("b", "B", start_b):
             self.assertTrue(a.worker.closed)  # idle now, and least recently used
-        with pool.lease("c", "C", start_c) as (wc, _):
-            self.assertTrue(wb.closed)
-            self.assertFalse(wc.closed)  # over the budget alone, but a fresh one would be no smaller
-        with pool.lease("c", "C", start_c) as (w, cold):
-            self.assertTrue(cold)  # after a request, a worker over the budget alone is replaced
-            self.assertIsNot(w, wc)
-        self.assertTrue(wc.closed)
+        with pool.lease("c", "C", start_c) as c:
+            self.assertTrue(b.worker.closed)
+            self.assertFalse(c.worker.closed)  # over the budget alone, but a fresh one would be no smaller
+        with pool.lease("c", "C", start_c) as lease:
+            self.assertTrue(lease.cold)  # after a request, a worker over the budget alone is replaced
+            self.assertIsNot(lease.worker, c.worker)
+        self.assertTrue(c.worker.closed)
 
     def test_a_dead_worker_is_replaced(self) -> None:
         pool, start = self.new_pool(), Starts()
-        with pool.lease("k", "A", start) as (w, _):
+        with pool.lease("k", "A", start) as first:
             pass
-        w.dead = True
-        with pool.lease("k", "A", start) as (w2, cold):
-            self.assertTrue(cold)
-        self.assertIsNot(w2, w)
-        self.assertTrue(w.closed)
+        first.worker.dead = True
+        with pool.lease("k", "A", start) as lease:
+            self.assertTrue(lease.cold)
+        self.assertIsNot(lease.worker, first.worker)
+        self.assertTrue(first.worker.closed)
 
     def test_a_worker_that_takes_several_requests_at_once_serves_them_all(self) -> None:
         pool, start = self.new_pool(replicas=4, concurrent=True), Starts()
@@ -404,10 +403,10 @@ class TestWorkerPool(unittest.TestCase):
 
     def test_lease_matching_finds_a_ready_worker_or_none(self) -> None:
         pool, start = self.new_pool(), Starts()
-        with pool.lease("k", "A", start) as (w, _):
+        with pool.lease("k", "A", start) as lease:
             pass
-        with pool.lease_matching(lambda x: x is w) as found:
-            self.assertIs(found, w)
+        with pool.lease_matching(lambda x: x is lease.worker) as found:
+            self.assertIs(found, lease.worker)
         with pool.lease_matching(lambda x: False) as found:
             self.assertIsNone(found)
 
@@ -428,12 +427,12 @@ class TestWorkerPool(unittest.TestCase):
             w.dead = True
             return w
 
-        with pool.lease("k", "A", start_dead) as (w, cold):
-            self.assertTrue(cold and w.dead)  # the request finds out, instead of the pool restarting forever
-        with pool.lease("k", "A", start) as (w2, cold):
-            self.assertTrue(cold)
-        self.assertTrue(w.closed)
-        self.assertIsNot(w2, w)
+        with pool.lease("k", "A", start_dead) as dead:
+            self.assertTrue(dead.cold and dead.worker.dead)  # the request finds out, instead of the pool restarting forever
+        with pool.lease("k", "A", start) as lease:
+            self.assertTrue(lease.cold)
+        self.assertTrue(dead.worker.closed)
+        self.assertIsNot(lease.worker, dead.worker)
 
     def test_under_load_every_request_gets_a_worker_that_is_still_open(self) -> None:
         pool = self.new_pool(replicas=2, max_open=2, budget=2500)
@@ -445,7 +444,9 @@ class TestWorkerPool(unittest.TestCase):
             for _ in range(60):
                 key = rng.choice(list(starts))
                 file = f"F{rng.randrange(6)}"
-                with pool.lease(key, file, starts[key], restart=rng.random() < 0.05) as (w, _):
+                with pool.lease(key, file, starts[key], restart=rng.random() < 0.05) as lease:
+                    w = lease.worker
+                    lease.checked = True
                     if not w.lock.acquire(blocking=False):
                         errors.append(f"{key}/{file}: another request holds the worker")
                         continue

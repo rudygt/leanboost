@@ -40,7 +40,7 @@ from typing import Any
 from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
-from .pool import DEFAULT_REPLICAS, MAX_FILES, WorkerPool
+from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .session import BUILD_ID, _IMPORT_RE, _cgroup_dirs, machine_memory_kib
 from .toolchain import (
     CACHE_ROOT,
@@ -757,7 +757,7 @@ class RemoteSessionHub:
         lean_options: dict[str, str],
         file_key: str,
         restart: bool = False,
-    ) -> contextlib.AbstractContextManager[tuple[Worker, bool]]:
+    ) -> contextlib.AbstractContextManager[Lease]:
         """A lease on a worker for this header, the one holding `file_key`'s checkpoints if there is one."""
         kh = hashlib.sha256(
             f"{self.engine.name}\0{sysroot}\0{manifest_id}\0{env_id}\0{header_src}\0"
@@ -900,13 +900,17 @@ class RemoteSessionHub:
                         payload[extra_k] = req[extra_k]
 
                 restart = bool(req.get("force_restart", False))
-                with self._lease_worker(**lease_args, header_src=header_src, restart=restart) as (w, cold):
+                with self._lease_worker(**lease_args, header_src=header_src, restart=restart) as lease:
+                    w, cold = lease.worker, lease.cold
                     res = w.execute(payload, timeout=timeout)
+                    lease.checked = op == "check" and "diagnostics" in res
                     dirty_kib, alive = w.parent_dirty_kib(), w.alive()  # while no other request can close it
                 if res.get("header_changed") and file_text is not None:
                     hdr2, _, _ = extract_snippet_header(file_text)
-                    with self._lease_worker(**lease_args, header_src=hdr2, restart=True) as (w, cold):
+                    with self._lease_worker(**lease_args, header_src=hdr2, restart=True) as lease:
+                        w, cold = lease.worker, lease.cold
                         res = w.execute(payload, timeout=timeout)
+                        lease.checked = op == "check" and "diagnostics" in res
                         dirty_kib, alive = w.parent_dirty_kib(), w.alive()
 
                 self._metrics.record(
@@ -989,12 +993,12 @@ class RemoteSessionHub:
             package_name="",
             lean_options={},
             file_key="<warm>",
-        ) as (w, cold):
+        ) as lease:
             return {
                 "warmed": True,
                 "header": header_src.strip(),
-                "cold": cold,
-                "native": w.native,
+                "cold": lease.cold,
+                "native": lease.worker.native,
                 "wall_s": round(time.monotonic() - t0, 2),
             }
 

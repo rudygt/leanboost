@@ -4,9 +4,10 @@ Workers are keyed by the import set (header) they elaborated. Up to `replicas` w
 for different files of one import set run at the same time. A file sticks to the worker that last ran it:
 that worker keeps the file's checkpoints, and a recheck there elaborates only what changed. A request for a
 file no worker holds takes an idle worker of its key, or waits for one. A request for a file whose worker is
-busy waits for that worker, for at most as long as the file's last full check took. Past that, waiting would
-cost more than checking the file in full elsewhere, so the request takes another idle worker of its key, or one
-started for it, and the file moves there. An idle worker goes first to a request waiting for one of its files.
+busy waits for that worker, for at most as long as the file's last full check took, or until the worker frees up
+if no check of the file has finished yet. Past that, waiting would cost more than checking the file in full
+elsewhere, so the request takes another idle worker of its key, or one started for it, and the file moves there.
+An idle worker goes first to a request waiting for one of its files.
 
 While requests wait and the key has fewer than `replicas` workers, the pool starts another in the background,
 if the memory budget leaves room for it. A request never waits for a start when a busy worker frees up sooner.
@@ -31,7 +32,7 @@ from .engine import Worker
 # Workers per import set; extra ones start only while requests wait for one.
 DEFAULT_REPLICAS = int(os.environ.get("LEANBOOST_REPLICAS") or min(4, os.cpu_count() or 1))
 # Files whose checkpoints each worker keeps (`max_files` in every request to it).
-MAX_FILES = int(os.environ.get("LEANBOOST_MAX_FILES", "16"))
+MAX_FILES = max(1, int(os.environ.get("LEANBOOST_MAX_FILES", "16")))
 # Files the pool remembers a worker for, least recently used dropped first.
 AFFINITY_LIMIT = 4096
 
@@ -40,6 +41,15 @@ def _add(counts: Counter, k: object, n: int) -> None:
     counts[k] += n
     if not counts[k]:
         del counts[k]
+
+
+@dataclass(eq=False)
+class Lease:
+    """A worker leased for one request on a file."""
+
+    worker: Worker
+    cold: bool  # the request is the worker's first
+    checked: bool = False  # set by the holder once a check of the whole file finished on the worker
 
 
 @dataclass(eq=False)
@@ -66,8 +76,8 @@ class WorkerPool:
         self._affinity: OrderedDict[tuple[str, str], _Replica] = OrderedDict()
         self._hungry: Counter[str] = Counter()  # requests that would take any free worker of the key, or a new one
         self._waiting_files: Counter[tuple[str, str]] = Counter()
-        # How long a full check of each file takes, as far as the pool knows: its last request on a worker new to
-        # it, or a longer request on that worker since.
+        # How long a full check of each file takes, as far as the pool knows: its last finished check on a worker
+        # new to it, or a longer finished check on that worker since.
         self._full_s: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._failures: dict[str, tuple[int, Exception]] = {}
         self._clock = 0
@@ -76,21 +86,21 @@ class WorkerPool:
     @contextlib.contextmanager
     def lease(
         self, key: str, file: str, start: Callable[[], Worker], *, restart: bool = False
-    ) -> Iterator[tuple[Worker, bool]]:
+    ) -> Iterator[Lease]:
         """A worker of `key` for a request on `file`, and whether it is the worker's first request.
 
         `start` starts a worker for `key`; it runs in a thread of the pool. `restart` retires every worker of
         `key` first, for a caller that knows their imports changed. Do not take a second lease while holding
-        one: with every worker of a key leased, the second would wait for the first."""
+        one: with every worker of a key leased, the second would wait for the first. A holder that runs a check of
+        the whole file sets `checked` once it finished: how long a request for the file waits for its busy worker
+        comes from such leases only."""
         r, cold, fresh = self._claim(key, file, start, restart)
-        t0 = time.monotonic()
-        ok = False
+        assert r.worker is not None
+        lease, t0 = Lease(r.worker, cold), time.monotonic()
         try:
-            assert r.worker is not None
-            yield r.worker, cold
-            ok = True
+            yield lease
         finally:
-            self._release(r, (key, file) if ok else None, fresh, time.monotonic() - t0)
+            self._release(r, (key, file) if lease.checked else None, fresh, time.monotonic() - t0)
 
     @contextlib.contextmanager
     def lease_matching(self, match: Callable[[Worker], bool]) -> Iterator[Worker | None]:
@@ -174,7 +184,7 @@ class WorkerPool:
             return 0.0
         full = self._full_s.get((key, file))
         if full is None:
-            return math.inf  # the file's first check has not ended: no cost to weigh the wait against
+            return math.inf  # no check of the file has finished: no cost to weigh the wait against
         return max(0.0, arrived + full - time.monotonic())
 
     def _step(
@@ -251,8 +261,8 @@ class WorkerPool:
     def _release(
         self, r: _Replica, file: tuple[str, str] | None = None, fresh: bool = False, took: float = 0.0
     ) -> None:
-        """`file`: the file of a lease that ended without an error after `took` seconds; `fresh`: the lease was the
-        file's first on `r`."""
+        """`file`: the file of a lease whose check of the whole file finished, `took` seconds after the lease began;
+        `fresh`: the lease was the file's first on `r`."""
         with self._cond:
             r.busy -= 1
             if file is not None:

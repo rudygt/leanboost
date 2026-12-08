@@ -44,6 +44,8 @@ class FakeWorker:
             self.engine.on_execute()
         if self.engine.dirty_after_request is not None:
             self.dirty = self.engine.dirty_after_request
+        if self.engine.reply is not None and (res := self.engine.reply(payload)) is not None:
+            return res
         if self.engine.header_changed_once:
             self.engine.header_changed_once = False
             return {"ok": False, "header_changed": True}
@@ -68,6 +70,7 @@ class FakeEngine:
         self.dead = self.header_changed_once = self.native = False
         self.dirty_after_request: int | None = None
         self.on_execute: Callable[[], Any] | None = None
+        self.reply: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None  # None: the usual answer
 
     def start(self, spec: WorkerSpec) -> FakeWorker:
         w = FakeWorker(spec, self)
@@ -161,6 +164,37 @@ class TestPoolOverAnEngine(unittest.TestCase):
         self.assertTrue(all(r["ok"] for r in results.values()), results)
         self.assertEqual(len(self.engine.started), 2)
         self.assertEqual(sorted(w["busy"] for w in pool.status()["workers"]), [0, 0])
+
+    def test_only_a_check_that_finished_sets_how_long_a_file_waits_for_its_busy_worker(self) -> None:
+        pool = self.new_pool(max_open=1, replicas=2)
+        a, b = self.file("A.lean", "import Init"), self.file("B.lean", "import Init")
+        slow_a, b_running, b_go = threading.Event(), threading.Event(), threading.Event()
+
+        def reply(payload: dict[str, Any]) -> dict[str, Any] | None:
+            if payload["rel_path"] == "B.lean":
+                b_running.set()
+                b_go.wait(5)
+            elif slow_a.is_set():
+                time.sleep(0.6)
+                if payload["op"] == "check":
+                    return {"ok": False, "status": "timeout", "error": "Timed out after 0.6s"}
+            return None
+
+        self.engine.reply = reply
+        pool.check(a)  # quick
+        slow_a.set()
+        self.assertEqual(pool.check(a, timeout=0.6)["status"], "timeout")
+        self.assertTrue(pool.try_tactic(a, 3, "trivial")["ok"])
+        slow_a.clear()
+        t = threading.Thread(target=pool.check, args=(b,))  # takes A's worker, the only one
+        t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(b_go.set)
+        self.assertTrue(b_running.wait(5))
+        t0 = time.monotonic()
+        self.assertTrue(pool.check(a)["ok"])
+        self.assertLess(time.monotonic() - t0, 0.4)  # A's last finished check was quick: it starts a worker at once
+        self.assertEqual(len(self.engine.started), 2)
 
     def test_each_request_tells_the_worker_how_many_files_to_keep(self) -> None:
         self.pool.check(self.file("A.lean", "import Init"))
