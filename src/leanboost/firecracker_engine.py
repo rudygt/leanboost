@@ -36,6 +36,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -941,6 +942,12 @@ class LazyFirecrackerWorker:
                 threading.Thread(target=self._move_to_clone, name="leanboost-fc-snapshot", daemon=True).start()
             return res
 
+    def snapshot_now(self) -> None:
+        """Snapshot the builder once its request in progress, if any, ends, so that another worker of this
+        context can clone it; nothing if that already happened or failed."""
+        self._snapshot_started = True
+        self._move_to_clone()
+
     def _move_to_clone(self) -> None:
         engine = self._engine
         with self._lock:
@@ -1013,6 +1020,8 @@ class FirecrackerEngine:
         self._ctx_locks_guard = threading.Lock()
         self._ctx_locks: dict[str, threading.Lock] = {}
         self._ctx_build_sem = threading.Semaphore(max(1, DEFAULT_FC_MAX_BUILDS))
+        # Per context key, the builder that has yet to write the context's snapshot (guarded by its `_ctx_lock`).
+        self._building: weakref.WeakValueDictionary[str, LazyFirecrackerWorker] = weakref.WeakValueDictionary()
         self._stats_lock = threading.Lock()
         self._snap_hits = 0
         self._snap_misses = 0
@@ -1745,9 +1754,16 @@ class FirecrackerEngine:
         dep_dirs: list[Path] | None = None,
         native_preload: str | None = None,
     ) -> FirecrackerWorker | LazyFirecrackerWorker:
-        """A clone of `spec`'s context snapshot; on a miss, the VM that builds it (`LazyFirecrackerWorker`)."""
+        """A clone of `spec`'s context snapshot; on a miss, the VM that builds it (`LazyFirecrackerWorker`).
+
+        While another start's builder for the context has yet to write the snapshot, this start has it write
+        the snapshot now and clones that, rather than boot a second builder."""
         for attempt in range(2):
             ctx = self._resolve_context(spec, bundle_files, bundle_digest, dep_dirs, native_preload)
+            with self._ctx_lock(ctx.key):
+                building = None if self._snapshot_ready(ctx.dir) else self._building.get(ctx.key)
+            if building is not None:
+                building.snapshot_now()  # outside the context lock, which the snapshot takes
             with self._ctx_lock(ctx.key):
                 hit = self._context_hit(ctx)
                 if hit is None:
@@ -1755,7 +1771,9 @@ class FirecrackerEngine:
                         hit = self._context_hit(ctx)
                         if hit is None:
                             builder = self._boot_builder(spec, ctx)
-                            return LazyFirecrackerWorker(engine=self, spec=spec, builder=builder, ctx=ctx)
+                            lazy = LazyFirecrackerWorker(engine=self, spec=spec, builder=builder, ctx=ctx)
+                            self._building[ctx.key] = lazy
+                            return lazy
             snap_dir, ready_info, native = hit
             try:
                 return FirecrackerWorker(

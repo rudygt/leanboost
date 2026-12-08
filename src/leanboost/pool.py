@@ -1,12 +1,14 @@
 """Warm workers shared by concurrent requests: the pool behind `FileSessionPool` and `RemoteSessionHub`.
 
 Workers are keyed by the import set (header) they elaborated. Up to `replicas` workers share a key, so requests
-for different files of one import set run at the same time. A file sticks to the worker that first ran it:
+for different files of one import set run at the same time. A file sticks to the worker that last ran it:
 that worker keeps the file's checkpoints, and a recheck there elaborates only what changed. A request for a
-file no worker holds takes an idle worker of its key, or waits for one. While requests wait and the key has
-fewer than `replicas` workers, the pool starts another in the background, if the memory budget leaves room
-for it, and the request takes whichever worker is free first. A request never waits for a start when a
-busy worker frees up sooner.
+file no worker holds takes an idle worker of its key, or waits for one. A request for a file whose worker is
+busy waits for that worker, or takes another idle worker of its key, whichever comes first, and the file moves
+to it. An idle worker goes first to a request waiting for one of its own files.
+
+While requests wait and the key has fewer than `replicas` workers, the pool starts another in the background,
+if the memory budget leaves room for it. A request never waits for a start when a busy worker frees up sooner.
 
 The pool closes a worker only when no request holds it: past `max_open` keys (least recently used first),
 past the memory budget, after it died, or when a caller asks for a restart.
@@ -54,6 +56,7 @@ class WorkerPool:
         self._draining: list[_Replica] = []  # retired while leased
         self._affinity: OrderedDict[tuple[str, str], _Replica] = OrderedDict()
         self._waiting: Counter[str] = Counter()
+        self._waiting_files: Counter[tuple[str, str]] = Counter()
         self._failures: dict[str, tuple[int, Exception]] = {}
         self._clock = 0
         self._closed = False
@@ -112,6 +115,7 @@ class WorkerPool:
     def _claim(self, key: str, file: str, start: Callable[[], Worker], restart: bool) -> tuple[_Replica, bool]:
         with self._cond:
             self._waiting[key] += 1
+            self._waiting_files[(key, file)] += 1
             seen_failures = self._failures.get(key, (0, None))[0]
         try:
             while True:
@@ -137,6 +141,9 @@ class WorkerPool:
                 self._waiting[key] -= 1
                 if not self._waiting[key]:
                     del self._waiting[key]
+                self._waiting_files[(key, file)] -= 1
+                if not self._waiting_files[(key, file)]:
+                    del self._waiting_files[(key, file)]
 
     def _step(
         self, key: str, file: str, seen_failures: int, closing: list[Worker]
@@ -144,22 +151,22 @@ class WorkerPool:
         """With the lock held: the replica this request takes, if one can take it now, and a replica to start."""
         if self._closed:
             raise RuntimeError("the worker pool is closed")
-        for r in self._of(key):
+        for x in self._of(key):
             # A fresh worker gets its first request even if it died: the request reports the crash, and
             # restarts stay at one per request.
-            if r.worker is not None and r.served and not r.worker.alive():
-                closing += self._retire(r)
-        r = self._affinity.get((key, file))
-        if r is not None:
-            self._affinity.move_to_end((key, file))
+            if x.worker is not None and x.served and not x.worker.alive():
+                closing += self._retire(x)
+        bound = self._affinity.get((key, file))
+        r: _Replica | None
+        if bound is not None and self._takes_more(bound):
+            r = bound
         else:
-            idle = [x for x in self._of(key) if x.worker is not None and self._takes_more(x)]
-            r = min(idle, key=lambda x: (x.busy, x.files, x.used), default=None)
-        if r is not None and r.worker is not None:
+            free = [x for x in self._of(key) if x.worker is not None and self._takes_more(x) and not self._awaited(x)]
+            r = min(free, key=lambda x: (x.busy, x.files, x.used), default=None)
+        if r is not None:
             closing += self._fit_budget(r)
             if not r.retired:
-                if (key, file) not in self._affinity:
-                    self._bind(key, file, r)
+                self._bind(key, file, r)
                 return (r, self._take(r)), None
         count, error = self._failures.get(key, (0, None))
         if count > seen_failures:
@@ -176,8 +183,10 @@ class WorkerPool:
             return None
         if mine:
             if self.memory_budget_kib > 0:
-                each = max((r.worker.parent_dirty_kib() for r in mine if r.worker is not None), default=0)
-                if self._total_kib() + each > self.memory_budget_kib:
+                sizes = [r.worker.parent_dirty_kib() for r in mine if r.worker is not None]
+                if not sizes:
+                    return None  # the first worker is still starting: no size to go by yet
+                if self._total_kib() + (starting + 1) * max(sizes) > self.memory_budget_kib:
                     return None
         else:
             closing += self._evict_past_max_open(key)
@@ -220,6 +229,10 @@ class WorkerPool:
     def _takes_more(self, r: _Replica) -> bool:
         return r.busy == 0 or self.concurrent
 
+    def _awaited(self, r: _Replica) -> bool:
+        """With the lock held: whether a request waits for a file of `r`, which `r` keeps checkpoints of."""
+        return not self.concurrent and any(self._affinity.get(kf) is r for kf in self._waiting_files)
+
     def _take(self, r: _Replica) -> bool:
         r.busy += 1
         r.served += 1
@@ -228,6 +241,9 @@ class WorkerPool:
         return r.served == 1
 
     def _bind(self, key: str, file: str, r: _Replica) -> None:
+        old = self._affinity.pop((key, file), None)
+        if old is not None:
+            old.files -= 1
         self._affinity[(key, file)] = r
         r.files += 1
         while len(self._affinity) > AFFINITY_LIMIT:

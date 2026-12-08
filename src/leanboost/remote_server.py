@@ -698,7 +698,8 @@ class RemoteSessionHub:
             memory_budget_kib=int(machine_memory_kib() * memory_percent / 100.0),
             concurrent=self.engine.concurrent,
         )
-        self.max_inflight = max_inflight or min(max(1, os.cpu_count() or 4), 4)
+        # At least one request per replica, or extra replicas of a header would never all be busy.
+        self.max_inflight = max_inflight or max(min(max(1, os.cpu_count() or 4), 4), self._pool.replicas)
         self._inflight_sem = threading.Semaphore(self.max_inflight)
         self._inflight_active = 0
         self._manifest_ops = 0
@@ -1499,7 +1500,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--project", default=None)
         p.add_argument("--max-open", type=int, default=None)
         p.add_argument("--memory-percent", type=float, default=DEFAULT_REMOTE_MEM_PCT)
-        p.add_argument("--max-inflight", type=int, default=None)
+        p.add_argument("--max-inflight", type=int, default=None,
+                       help="requests run at once, over all headers (default: the CPUs, at most 4, or --replicas if more)")
         p.add_argument("--replicas", type=int, default=None,
                        help=f"workers per import header, started while requests wait (default {DEFAULT_REPLICAS})")
         p.add_argument("--idle", type=float, default=DEFAULT_REMOTE_IDLE)

@@ -617,6 +617,82 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertEqual(eng.errors, [])
             self.assertFalse(w.alive())
 
+    def test_a_second_firecracker_start_clones_the_first_builder_instead_of_booting_another(self) -> None:
+        from leanboost import firecracker_engine as fe
+
+        first_request = threading.Event()
+
+        class Client:
+            def rpc(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                first_request.wait(5)
+                return {"ok": True, "served_by": "builder"}
+
+        class Builder:
+            def __init__(self) -> None:
+                self.client, self.api_sock, self.proc = Client(), Path("/nonexistent/api.sock"), None
+                self.ready_info, self.native, self.timing = {"ready": True}, False, {"boot_ms": 900.0}
+                self.killed = False
+
+            def alive(self) -> bool:
+                return not self.killed
+
+            def kill(self) -> None:
+                self.killed = True
+
+        class Clone:
+            def __init__(self, **_: Any) -> None:
+                self.closed = False
+
+            def alive(self) -> bool:
+                return not self.closed
+
+            def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                return {"ok": True, "served_by": "clone"}
+
+            def close(self) -> None:
+                self.closed = True
+
+        def snapshot(b: Builder, ctx_dir: Path) -> None:
+            ctx_dir.mkdir(parents=True)
+            (ctx_dir / "ready.json").write_text(json.dumps({"ready_info": b.ready_info}))
+            (ctx_dir / "mem").write_bytes(b"")
+            (ctx_dir / "vmstate").write_bytes(b"")
+
+        spec = WorkerSpec(
+            sysroot=Path("/"), lean_path=(), header_src="import Mathlib\n", init_rel_path="X.lean", module_name="X", package_name=""
+        )
+        with tempfile.TemporaryDirectory() as td:
+            eng = fe.FirecrackerEngine(work_dir=Path(td))
+            ctx = fe._Context("k", Path(td) / "snaps" / "ctx-k", Path(td) / "pre", None, False, [])
+            boots: list[Builder] = []
+            with (
+                patch.object(eng, "_resolve_context", return_value=ctx),
+                patch.object(eng, "_boot_builder", side_effect=lambda spec, ctx: boots.append(Builder()) or boots[-1]),
+                patch.object(eng, "_snapshot_builder", side_effect=snapshot),
+                patch.object(eng, "firecracker_bin", return_value=Path("/nonexistent/firecracker")),
+                patch.object(fe, "FirecrackerWorker", Clone),
+            ):
+                lazy = eng.start(spec)
+                self.assertIsInstance(lazy, fe.LazyFirecrackerWorker)
+                answer: list[dict[str, Any]] = []
+                running = threading.Thread(target=lambda: answer.append(lazy.execute({"op": "check"})))
+                running.start()
+                more: list[Any] = []
+                starting = [threading.Thread(target=lambda: more.append(eng.start(spec))) for _ in range(2)]
+                for t in starting:
+                    t.start()
+                time.sleep(0.3)
+                self.assertEqual(more, [])  # the snapshot waits for the builder's request to end
+                first_request.set()
+                running.join(5)
+                for t in starting:
+                    t.join(5)
+                self.assertEqual(answer, [{"ok": True, "served_by": "builder"}])
+                self.assertEqual([type(w) for w in more], [Clone, Clone])
+                self.assertEqual(len(boots), 1)
+                self.assertTrue(boots[0].killed)
+                self.assertEqual(lazy.execute({"op": "check"})["served_by"], "clone")
+
     def test_socket_client_never_reads_the_reply_of_a_timed_out_request(self) -> None:
         import socket
         import struct
@@ -1262,6 +1338,50 @@ class TestReviewRegressions(unittest.TestCase):
             self.assertLess(time.monotonic() - t_h0, 1.0, "/health must not stall while evicted worker closes")
             close_release.set()
             t3.join(timeout=5.0)
+
+    def test_a_server_with_more_replicas_than_cpus_runs_that_many_requests_at_once(self) -> None:
+        together = threading.Barrier(6, timeout=5.0)
+
+        class Worker:
+            spec, startup_s, native = None, 0.0, False
+
+            def __init__(self) -> None:
+                self.ready_info = {"pid": 1}
+
+            def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+                together.wait()
+                return {"ok": True}
+
+            def alive(self) -> bool:
+                return True
+
+            def parent_dirty_kib(self) -> int:
+                return 1024
+
+            def close(self) -> None:
+                pass
+
+        class Engine:
+            name = "stub"
+            concurrent = False
+
+            def start(self, spec: Any) -> Any:
+                return Worker()
+
+        with tempfile.TemporaryDirectory() as td, patch("os.cpu_count", return_value=2):
+            hub = RemoteSessionHub(Path(td), engine=Engine(), replicas=6)  # type: ignore[arg-type]
+            self.addCleanup(hub.close)
+            results: list[tuple[int, dict[str, Any]]] = []
+            threads = [
+                threading.Thread(target=lambda i=i: results.append(hub.execute_session(
+                    {"op": "check", "file_text": "", "header_src": "-- h\n", "rel_path": f"F{i}.lean"})))
+                for i in range(6)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+            self.assertEqual([code for code, _ in results], [200] * 6, results)
 
     @unittest.skipUnless(_has_lean(), "Lean toolchain not installed")
     def test_socket_worker_survives_a_failed_reply_and_a_failing_child_exits(self) -> None:

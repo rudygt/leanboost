@@ -83,7 +83,9 @@ which matters whenever a file's imports change.
   worker is free first.
 - A file goes back to the worker that checked it last, which keeps its checkpoints, so a check
   after an edit elaborates only what changed. Each worker keeps checkpoints for its last 16
-  files (`LEANBOOST_MAX_FILES`).
+  files (`LEANBOOST_MAX_FILES`). If that worker is busy with another file, the check waits for
+  it, unless another worker for the same imports is free first. The file then moves there,
+  and elaborates in full once. A free worker goes first to checks of its own files.
 
 ### Sandboxes and managed daemons
 

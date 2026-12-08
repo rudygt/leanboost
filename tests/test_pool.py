@@ -150,6 +150,77 @@ class TestWorkerPool(unittest.TestCase):
         start.gate.set()  # the second worker still joins the pool, for the next request
         self.assertTrue(wait_until(lambda: len(pool.workers()) == 2))
 
+    def test_a_file_whose_worker_is_busy_moves_to_another_worker_once_one_is_free(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        for f in ("A", "B"):  # checked one after the other: both files stay on the first worker
+            with pool.lease("k", f, start):
+                pass
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(b.taken.wait(5))
+        self.assertIsNot(b.worker, a.worker)
+        self.assertTrue(b.cold)
+        a.release()
+        b.release()
+        with pool.lease("k", "B", start) as (w, _):
+            self.assertIs(w, b.worker)  # B now belongs to the worker that last ran it
+
+    def test_a_file_whose_worker_is_busy_takes_it_back_if_it_frees_up_first(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        for f in ("A", "B"):
+            with pool.lease("k", f, start):
+                pass
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.gate.clear()
+        b = self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: start.calls == 2))
+        self.assertFalse(b.taken.wait(0.2))
+        a.release()
+        self.assertTrue(b.taken.wait(5))
+        self.assertIs(b.worker, a.worker)
+        start.gate.set()
+        self.assertTrue(wait_until(lambda: len(pool.workers()) == 2))
+        with pool.lease("k", "C", start) as (w, cold):  # a worker that holds no file takes a new one
+            self.assertIsNot(w, a.worker)
+            self.assertTrue(cold)
+
+    def test_a_file_whose_worker_is_busy_moves_to_an_idle_worker_that_holds_other_files(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        for f in ("A", "B"):
+            with pool.lease("k", f, start):
+                pass
+        g1, g2 = self.hold(pool, "k", "G1", start), self.hold(pool, "k", "G2", start)
+        self.assertTrue(g1.taken.wait(5) and g2.taken.wait(5))
+        for h in (g1, g2):
+            h.release()
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        with pool.lease("k", "B", start) as (w, _):
+            self.assertIsNot(w, a.worker)  # the other worker holds G2, but it would sit idle
+        self.assertEqual(len(start.made), 2)
+
+    def test_a_worker_that_frees_up_goes_to_a_request_waiting_for_one_of_its_files(self) -> None:
+        pool, start = self.new_pool(replicas=2), Starts()
+        first = {f: self.hold(pool, "k", f, start) for f in ("A", "B")}
+        self.assertTrue(all(h.taken.wait(5) for h in first.values()))
+        wa, wb = first["A"].worker, first["B"].worker
+        for h in first.values():
+            h.release()
+        a1, b1 = self.hold(pool, "k", "A", start), self.hold(pool, "k", "B", start)
+        self.assertTrue(a1.taken.wait(5) and b1.taken.wait(5))
+        b2, a2 = self.hold(pool, "k", "B", start), self.hold(pool, "k", "A", start)
+        self.assertFalse(b2.taken.wait(0.2) or a2.taken.is_set())  # both wait
+        a1.release()
+        self.assertTrue(a2.taken.wait(5))
+        self.assertIs(a2.worker, wa)
+        self.assertFalse(b2.taken.wait(0.2))  # B waits for its own worker rather than take A's
+        b1.release()
+        self.assertTrue(b2.taken.wait(5))
+        self.assertIs(b2.worker, wb)
+        self.assertEqual(len(start.made), 2)
+
     def test_past_max_open_only_idle_headers_are_closed(self) -> None:
         pool, start = self.new_pool(max_open=1), Starts()
         a = self.hold(pool, "k1", "A", start)
@@ -202,6 +273,34 @@ class TestWorkerPool(unittest.TestCase):
         self.assertTrue(b.taken.wait(5))
         self.assertIs(b.worker, a.worker)
         self.assertEqual(len(start.made), 1)
+
+    def test_the_memory_budget_counts_the_workers_still_starting(self) -> None:
+        pool, start = self.new_pool(replicas=4, budget=2000), Starts(kib=600)
+        a = self.hold(pool, "k", "A", start)
+        self.assertTrue(a.taken.wait(5))
+        start.gate.clear()
+        waiting = [self.hold(pool, "k", f, start) for f in ("B", "C", "D")]
+        self.assertTrue(wait_until(lambda: start.calls == 3))
+        time.sleep(0.2)
+        self.assertEqual(start.calls, 3)  # 600 ready and 2 x 600 starting fit 2000; a third start would not
+        start.gate.set()
+        a.release()
+        self.assertTrue(all(h.taken.wait(5) for h in waiting))
+
+    def test_with_a_budget_a_new_header_starts_one_worker_until_its_size_is_known(self) -> None:
+        pool, start = self.new_pool(replicas=4, budget=1000), Starts(kib=600)
+        start.gate.clear()
+        held = [self.hold(pool, "k", f, start) for f in ("A", "B", "C")]
+        time.sleep(0.2)
+        self.assertEqual(start.calls, 1)
+        start.gate.set()
+        self.assertTrue(wait_until(lambda: sum(h.taken.is_set() for h in held) == 1))
+        for h in held:
+            h._go.set()
+        for h in held:
+            h.release()
+        self.assertTrue(all(h.taken.is_set() and h.error is None for h in held))
+        self.assertEqual(len(start.made), 1)  # a second 600 would not fit 1000
 
     def test_over_the_budget_idle_workers_close_least_recently_used_first_and_busy_ones_stay(self) -> None:
         pool = self.new_pool(budget=1000)
@@ -287,8 +386,8 @@ class TestWorkerPool(unittest.TestCase):
                 key = rng.choice(list(starts))
                 file = f"F{rng.randrange(6)}"
                 with pool.lease(key, file, starts[key], restart=rng.random() < 0.05) as (w, _):
-                    if not w.lock.acquire(timeout=10):
-                        errors.append(f"{key}/{file}: the worker stayed busy")
+                    if not w.lock.acquire(blocking=False):
+                        errors.append(f"{key}/{file}: another request holds the worker")
                         continue
                     if w.closed:
                         errors.append(f"{key}/{file}: the worker was closed")
