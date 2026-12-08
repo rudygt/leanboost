@@ -44,17 +44,12 @@ unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData Ã
 
   let processThm := fun (exported : Bool) (cName : Name) (lvls : List Name) (ty : Expr) (hs : NormScan.HashState) => Id.run do
     let kind := NormScan.classifyDecl cName
-    let (rawH, hs1) := (NormScan.hashDeclType lvls ty).run hs
-    let (alphaE, _) := (NormScan.alphaExprGo ty).run {}
-    let (alphaH, hs2) := (NormScan.hashDeclType lvls alphaE).run hs1
     let (lvlMap, canonLvls) := NormScan.mkLevelMap lvls
-    let (normE, (_, flags)) := (NormScan.normExprGo lvlMap ty).run ({}, {})
-    let (normH, hs3) := (NormScan.hashDeclType canonLvls normE).run hs2
-    let lvlsStr := if lvls.isEmpty then "-"
-      else ",".intercalate (lvls.map Name.toString)
+    let (normE, _) := (NormScan.normExprGo lvlMap ty).run ({}, {})
+    let (normH, hsNext) := (NormScan.hashDeclType canonLvls normE).run hs
     let expFlag := if exported then "1" else "0"
-    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{rawH}\t{alphaH}\t{normH}\t{lvls.length}\t{lvlsStr}\t{flags.toTag}\n"
-    (kind, row, hs3)
+    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{normH}\n"
+    (kind, row, hsNext)
 
   -- 1. Exported constants from pub.olean
   for cinfo in mpub.constants do

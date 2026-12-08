@@ -31,12 +31,12 @@ class CatalogRow(NamedTuple):
 
     @classmethod
     def from_scan_line(cls, line: str) -> CatalogRow:
-        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, raw, alpha, norm, ..."""
+        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, norm"""
         f = line.rstrip("\n").split("\t")
-        if len(f) != 11:
-            raise ValueError(f"expected 11 stream-scan columns, got {len(f)}: {line[:200]!r}")
+        if len(f) != 6:
+            raise ValueError(f"expected 6 stream-scan columns, got {len(f)}: {line[:200]!r}")
         kind = "aux" if _REALIZED_CONGR.search(f[0]) else f[3]
-        return cls(f[1], f[0], f[7], f[2], kind, f[4] == "1")
+        return cls(f[1], f[0], f[5], f[2], kind, f[4] == "1")
 
 
 class ModuleFile(NamedTuple):
