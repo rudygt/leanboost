@@ -82,7 +82,7 @@ which matters whenever a file's imports change.
   four (`LEANBOOST_REPLICAS`), if the memory budget has room. The request takes whichever
   worker is free first.
 - A file goes back to the worker that checked it last, which keeps its checkpoints, so a check
-  after an edit elaborates only what changed. Each worker keeps checkpoints for its last eight
+  after an edit elaborates only what changed. Each worker keeps checkpoints for its last 16
   files (`LEANBOOST_MAX_FILES`).
 
 ### Sandboxes and managed daemons

@@ -9,7 +9,7 @@
 | `LEANBOOST_SESSION_NO_START=1` | reuse an externally managed session daemon; never stop, replace, or start one |
 | `LEANBOOST_MAX_OPEN` | sets of imports a project keeps warm workers for (default 2); a set of imports that a request is using stays past the limit until the request ends |
 | `LEANBOOST_REPLICAS` | workers per set of imports, so that checks of different files run at the same time (default: the number of CPUs, at most 4); another one starts only while a request waits for a worker and the memory budget has room (also `leanboost-session serve --replicas`) |
-| `LEANBOOST_MAX_FILES` | files whose checkpoints each worker keeps, least recently checked dropped first (default 8) |
+| `LEANBOOST_MAX_FILES` | files whose checkpoints each worker keeps, least recently checked dropped first (default 16) |
 | `LEANBOOST_SESSION_IDLE` | seconds before an idle daemon stops (default 900) |
 | `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, idle workers are closed, least recently used first, and no extra worker starts for a set of imports (also `leanboost-session serve --memory-percent`) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |

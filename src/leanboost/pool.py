@@ -26,7 +26,7 @@ from .engine import Worker
 # Workers per import set; extra ones start only while requests wait for one.
 DEFAULT_REPLICAS = int(os.environ.get("LEANBOOST_REPLICAS") or min(4, os.cpu_count() or 1))
 # Files whose checkpoints each worker keeps (`max_files` in every request to it).
-MAX_FILES = int(os.environ.get("LEANBOOST_MAX_FILES", "8"))
+MAX_FILES = int(os.environ.get("LEANBOOST_MAX_FILES", "16"))
 # Files the pool remembers a worker for, least recently used dropped first.
 AFFINITY_LIMIT = 4096
 
