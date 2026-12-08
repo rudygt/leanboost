@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .engine import WorkerSpec
-from .local_engine import _private_dirty_kib, ensure_session_binary
+from .local_engine import _anon_kib, ensure_session_binary
 from .toolchain import CACHE_ROOT, discover_native_preload, file_imports, lean_version
 
 DEFAULT_VSOCK_PORT = 5001
@@ -414,7 +414,7 @@ class UnixSocketWorker:
         return self.proc is not None and self.proc.poll() is None
 
     def parent_dirty_kib(self) -> int:
-        return _private_dirty_kib(self.pid)
+        return _anon_kib(self.pid)
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         req = dict(payload, timeout=timeout)
@@ -795,7 +795,7 @@ class FirecrackerWorker:
     def parent_dirty_kib(self) -> int:
         if not self.alive() or self.proc is None:
             return 0
-        return _private_dirty_kib(self.proc.pid)
+        return _anon_kib(self.proc.pid)
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         with self._lock:
@@ -924,7 +924,7 @@ class LazyFirecrackerWorker:
         if clone is not None:
             return clone.parent_dirty_kib()
         if builder is not None and builder.alive() and builder.proc is not None:
-            return _private_dirty_kib(builder.proc.pid)
+            return _anon_kib(builder.proc.pid)
         return 0
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:

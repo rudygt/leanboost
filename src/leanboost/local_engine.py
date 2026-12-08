@@ -152,10 +152,13 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     return bin_path
 
 
-def _private_dirty_kib(pid: int) -> int:
+def _anon_kib(pid: int) -> int:
+    """Resident anonymous memory, copy-on-write copies of private file mappings included. Read from `status`:
+    `smaps_rollup` walks every mapping, about 0.1 s for a worker that maps Mathlib, and the pool reads every
+    worker's size under its lock on each request."""
     try:
-        txt = Path(f"/proc/{pid}/smaps_rollup").read_text(encoding="utf-8")
-        m = re.search(r"^Private_Dirty:\s+(\d+) kB", txt, re.MULTILINE)
+        txt = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+        m = re.search(r"^RssAnon:\s+(\d+) kB", txt, re.MULTILINE)
         return int(m.group(1)) if m else 0
     except OSError:
         return 0
@@ -222,7 +225,7 @@ class LocalForkWorker:
         return self.proc.poll() is None
 
     def parent_dirty_kib(self) -> int:
-        return _private_dirty_kib(self.pid)
+        return _anon_kib(self.pid)
 
     def _send_line(self, line: str, timeout: float | None = None) -> dict[str, Any]:
         """One request line, one reply line. The parent elaborates a file's unchanged prefix before
