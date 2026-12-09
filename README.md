@@ -61,8 +61,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.3.1
-# or: pip install git+https://github.com/rudygt/leanboost@v0.3.1
+uv tool install git+https://github.com/rudygt/leanboost@v0.4.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.4.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
@@ -119,10 +119,35 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 - If the agent's sandbox does not allow background processes, start the daemon outside the
   sandbox ([how](docs/sessions.md#sandboxes-and-managed-daemons)).
 
+## Scoped builds (experimental)
+
+Changing one module makes Lake rebuild every module that imports it, because the changed module's
+`.olean` hash changed. But a change can only *affect* an importer if it alters the changed module's
+**public interface** — an exported declaration's signature, or an exported environment-extension
+entry (an `instance`, a `@[simp]` lemma, `notation`, `macro`, or other global `attribute`). An edit
+confined to proof terms, `private` declarations, or comments preserves the interface, so its
+importers need not be re-elaborated.
+
+`leanboost.interface` detects that from source, conservatively enough to gate a build on (with CI as
+the backstop):
+
+```python
+from leanboost.interface import change_interface_delta
+
+delta = change_interface_delta({"My.Module": (base_src, new_src)})
+if not delta.changed:
+    ...  # importers are unaffected — build only the changed modules, skip the closure
+```
+
+This release ships the detector as a library API; wiring it into the build is in progress. See
+[Scoped builds](docs/scoped-builds.md) for the API, the exact soundness contract, and the known gaps.
+
 ## Documentation
 
 - [Checking files](docs/sessions.md): every `leanboost-session` command, the daemon, the first
   run, and applying Lean's fixes from Python.
+- [Scoped builds](docs/scoped-builds.md): detecting when a change can't affect importers, so a build
+  can skip the importer closure.
 - [Finding lemmas](docs/lemmas.md): `leanboost-lemmas index`, `lookup` and `dups`, and what a
   statement key ignores.
 - [Profiling and fidelity](docs/profile-and-fidelity.md): per-command cost, and the checks that
@@ -134,8 +159,9 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 
 ## Status
 
-0.3.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
-lookups of the Tau Ceti agent worker described above. The commands and options may still
+0.4.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+lookups of the Tau Ceti agent worker described above. 0.4.0 adds `leanboost.interface`, the
+experimental [scoped-builds](docs/scoped-builds.md) detector. The commands and options may still
 change before 1.0.
 
 ## Development
