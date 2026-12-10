@@ -181,5 +181,204 @@ class ChangeAggregate(unittest.TestCase):
         self.assertLessEqual(len(d.attribute_samples), 3)
 
 
+# A module with a namespace, a structure, a multi-line definition and a multi-line signature, for
+# insertions at and inside declaration boundaries.
+MODULE = """namespace Foo
+
+structure S where
+  a : Nat
+
+def f (n : Nat) : Nat :=
+  match n with
+  | 0 => 1
+  | _ => 2
+
+theorem t (x : Nat) :
+    x = x := rfl
+
+end Foo
+"""
+
+
+def insert_after(anchor: str, text: str, base: str = MODULE) -> str:
+    i = base.index(anchor) + len(anchor)
+    return base[:i] + text + base[i:]
+
+
+class AdditionsThatChangeTheInterface(unittest.TestCase):
+    """Pure additions (no removed line) that still reach importers. Each was once misclassified as
+    interface-preserving: an addition is preserving only when it is provably outside the interface."""
+
+    def assertChanged(self, new: str, base: str = MODULE) -> InterfaceDelta:
+        d = interface_delta(base, new)
+        self.assertTrue(d.changed, f"missed: {new!r}")
+        return d
+
+    def test_instances_with_any_modifier(self):
+        for decl in ("public instance : Inhabited Nat := ⟨0⟩", "noncomputable instance : Inhabited Nat := ⟨0⟩",
+                     "protected instance : Inhabited Nat := ⟨0⟩", "public notation \"⋆\" => 1",
+                     "public macro \"m\" : term => `(1)", "public syntax \"s\" : term"):
+            with self.subTest(decl=decl):
+                self.assertGreaterEqual(self.assertChanged(insert_after("end Foo\n", decl + "\n")).new_attributes, 1)
+
+    def test_attribute_command_with_modifier(self):
+        for cmd in ("scoped attribute [simp] Foo.t", "local attribute [simp] Foo.t", "attribute [local simp] Foo.t"):
+            with self.subTest(cmd=cmd):
+                self.assertChanged(insert_after("end Foo\n", cmd + "\n"))
+
+    def test_multi_line_attribute_list(self):
+        new = insert_after("end Foo\n", "@[\n  simp\n]\ntheorem u : 1 = 1 := rfl\n")
+        self.assertEqual(self.assertChanged(new).new_attributes, 1)
+
+    def test_any_attribute_outside_the_inert_list(self):
+        for attr in ("norm_cast", "expose", "push_cast", "simps", "measurability", "continuity", "csimp", "refl",
+                     "symm", "trans", "match_pattern", "deprecated", "extern \"f\"", "my_custom_attr"):
+            with self.subTest(attr=attr):
+                self.assertChanged(insert_after("end Foo\n", f"@[{attr}] theorem u : 1 = 1 := rfl\n"))
+
+    def test_attribute_line_added_to_an_existing_declaration(self):
+        d = self.assertChanged(MODULE.replace("theorem t", "@[simp]\ntheorem t"))
+        self.assertGreaterEqual(d.new_attributes, 1)
+
+    def test_imports_and_exports(self):
+        for line in ("import Mathlib.Order.Basic", "public import Mathlib.Order.Basic",
+                     "meta import Mathlib.Order.Basic", "import all Mathlib.Order.Basic"):
+            with self.subTest(line=line):
+                self.assertChanged(line + "\n" + MODULE)
+        self.assertChanged(insert_after("end Foo\n", "export Foo (f)\n"))
+
+    def test_context_commands_above_existing_code(self):
+        for cmd in ("namespace Bar", "section", "public section", "noncomputable section", "variable {α : Type}",
+                    "universe u", "open Nat", "set_option autoImplicit true", "include x", "omit x", "end Foo"):
+            with self.subTest(cmd=cmd):
+                self.assertGreaterEqual(self.assertChanged(insert_after("namespace Foo\n", cmd + "\n")).other_changes, 1)
+
+    def test_open_in_prefixing_an_existing_declaration(self):
+        self.assertChanged(MODULE.replace("theorem t", "open Nat in\ntheorem t"))
+
+    def test_insertions_inside_existing_declarations(self):
+        cases = {
+            "structure field": ("  a : Nat\n", "  b : Nat\n"),
+            "match arm of a definition": ("  | 0 => 1\n", "  | 1 => 3\n"),
+            "binder line in a signature": ("theorem t (x : Nat)", "\n    (y : Nat)"),
+        }
+        for name, (anchor, text) in cases.items():
+            with self.subTest(name=name):
+                self.assertChanged(insert_after(anchor, text))
+
+    def test_inductive_constructor(self):
+        base = "inductive T where\n  | a\n  | b\n\ntheorem z : 1 = 1 := rfl\n"
+        self.assertChanged(insert_after("  | a\n", "  | c\n", base), base)
+
+    def test_new_name_used_by_existing_code_below(self):
+        # In `namespace Foo`, a new `Foo.x` changes what the later `x` in `theorem t` can resolve to.
+        d = self.assertChanged(insert_after("namespace Foo\n", "\ndef x : Nat := 0\n"))
+        self.assertIn("`x`", d.reason())
+
+    def test_new_field_name_used_below(self):
+        self.assertChanged(insert_after("namespace Foo\n", "\nstructure R where\n  x : Nat\n"))
+
+    def test_deriving_on_new_structure(self):
+        self.assertChanged(insert_after("end Foo\n", "structure T where\n  u : Nat\nderiving Repr\n"))
+
+    def test_unknown_command(self):
+        self.assertChanged(insert_after("end Foo\n", "my_register_simp_set foo\n"))
+
+    def test_axiom(self):
+        self.assertChanged(insert_after("end Foo\n", "axiom ax : False\n"))
+
+
+class AdditionsThatPreserveTheInterface(unittest.TestCase):
+    """The additive win the detector exists for: new declarations that cannot reach importers."""
+
+    def assertPreserved(self, new: str, base: str = MODULE) -> None:
+        d = interface_delta(base, new)
+        self.assertFalse(d.changed, d.reason())
+
+    def test_new_theorem_between_existing_declarations(self):
+        self.assertPreserved(insert_after("  | _ => 2\n", "\ntheorem f_zero : f 0 = 1 := by\n  simp [f]\n"))
+
+    def test_new_theorem_first_in_namespace(self):
+        self.assertPreserved(insert_after("namespace Foo\n", "\ntheorem one : 1 = 1 := rfl\n"))
+
+    def test_new_private_noncomputable_and_protected_declarations(self):
+        for decl in ("private def helper : Nat := 0", "noncomputable def g : Nat := 0",
+                     "protected theorem Foo.p : 1 = 1 := rfl", "private lemma q : 1 = 1 := rfl",
+                     "abbrev N := Nat", "opaque o : Nat", "example : 1 = 1 := rfl"):
+            with self.subTest(decl=decl):
+                self.assertPreserved(insert_after("end Foo\n", decl + "\n"))
+
+    def test_new_structure_and_inductive(self):
+        self.assertPreserved(insert_after("end Foo\n", "structure T where\n  u : Nat\n  v : Nat\n"))
+        self.assertPreserved(insert_after("end Foo\n", "inductive Color where\n  | red\n  | green\n"))
+
+    def test_inert_attributes(self):
+        self.assertPreserved(insert_after("end Foo\n", "@[inline] def g : Nat := 0\n"))
+        self.assertPreserved(insert_after("end Foo\n", "@[\n  nolint unusedArguments\n]\ntheorem w (h : 1 = 1) : 2 = 2 := rfl\n"))
+
+    def test_scope_opened_and_closed_by_the_addition(self):
+        self.assertPreserved(insert_after(
+            "end Foo\n", "section\nvariable (n : Nat)\nopen Nat\ntheorem w : n = n := rfl\nend\n"))
+        self.assertPreserved(insert_after("end Foo\n", "namespace Bar\ntheorem w : 1 = 1 := rfl\nend Bar\n"))
+
+    def test_open_in_prefix_of_a_new_declaration(self):
+        self.assertPreserved(insert_after("end Foo\n", "open Nat in\ntheorem w : 2 = 2 := rfl\n"))
+        self.assertPreserved(insert_after("end Foo\n", "open Nat in theorem w : 2 = 2 := rfl\n"))
+        self.assertPreserved(insert_after("end Foo\n", "set_option linter.unusedVariables false in\ntheorem w : 2 = 2 := rfl\n"))
+
+    def test_context_command_followed_only_by_end(self):
+        self.assertPreserved(insert_after("    x = x := rfl\n", "\nvariable (z : Nat)\ntheorem w : z = z := rfl\n"))
+
+    def test_read_only_command(self):
+        self.assertPreserved(insert_after("end Foo\n", "#check Foo.t\n"))
+
+
+class ModuleSystemImports(unittest.TestCase):
+    """In a file of Lean's module system a plain `import` is private: importers do not see it."""
+
+    BASE = "module\n\npublic import Mathlib.Logic.Basic\n\ntheorem a : 1 = 1 := rfl\n"
+
+    def with_import(self, line: str) -> str:
+        return self.BASE.replace("public import Mathlib.Logic.Basic\n", f"public import Mathlib.Logic.Basic\n{line}\n")
+
+    def test_private_imports_preserve_the_interface(self):
+        for line in ("import Mathlib.Order.Basic", "meta import Mathlib.Order.Basic", "import all Mathlib.Order.Basic"):
+            with self.subTest(line=line):
+                d = interface_delta(self.BASE, self.with_import(line))
+                self.assertFalse(d.changed, d.reason())
+
+    def test_public_import_changes_the_interface(self):
+        for line in ("public import Mathlib.Order.Basic", "public meta import Mathlib.Order.Basic"):
+            with self.subTest(line=line):
+                self.assertTrue(interface_delta(self.BASE, self.with_import(line)).changed)
+
+    def test_import_in_a_non_module_file_changes_the_interface(self):
+        base = "import Mathlib.Logic.Basic\n\ntheorem a : 1 = 1 := rfl\n"
+        self.assertTrue(interface_delta(base, base.replace("Basic\n", "Basic\nimport Mathlib.Order.Basic\n", 1)).changed)
+
+
+class DiffAlignment(unittest.TestCase):
+    def test_new_theorem_after_one_with_the_same_last_line(self):
+        # The diff can align the new theorem's last line with the existing theorem's, so the inserted
+        # block starts with an indented `rfl`; another alignment of the same edit is a clean addition.
+        base = "theorem a : 1 = 1 := by\n  rfl\n\ntheorem z : 3 = 3 := rfl\n"
+        new = base.replace("  rfl\n\n", "  rfl\n\ntheorem b : 2 = 2 := by\n  rfl\n\n", 1)
+        d = interface_delta(base, new)
+        self.assertFalse(d.changed, d.reason())
+
+
+class CharacterLiterals(unittest.TestCase):
+    def test_quote_character_does_not_open_a_string(self):
+        # `'"'` is a character literal; the comment after it must still be stripped.
+        self.assertEqual(strip_comments("def q := '\"' -- c\n").rstrip(), "def q := '\"'")
+
+    def test_prime_in_an_identifier_is_not_a_character_literal(self):
+        self.assertEqual(strip_comments("theorem t (h' : p) : p := h' -- c\n").rstrip(), "theorem t (h' : p) : p := h'")
+
+    def test_character_literal_then_simp_attribute(self):
+        new = BASE + "def q := '\"'\n@[simp] theorem v : 2 = 2 := rfl\n"
+        self.assertTrue(interface_delta(BASE, new).changed)
+
+
 if __name__ == "__main__":
     unittest.main()

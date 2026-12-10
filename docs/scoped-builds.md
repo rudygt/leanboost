@@ -46,25 +46,45 @@ else:
   `(base_src, new_src)`. `.changed` is `False` exactly when every modified module preserves its
   public interface; `.per_module` holds the per-module verdicts.
 - `interface_delta(base_src, new_src) -> InterfaceDelta` — one module. `.changed`, plus the counts
-  `.signature_changes` and `.new_attributes` (with `.signature_samples` / `.attribute_samples`), and
-  `.reason()` for a short human-readable explanation.
+  `.signature_changes`, `.new_attributes` and `.other_changes` (with `.signature_samples` /
+  `.attribute_samples` / `.other_samples`), and `.reason()` for a short human-readable explanation.
 - `strip_comments(text) -> str` — the Lean comment/docstring stripper the diff is built on, exposed
   for reuse.
 
 ## What counts as an interface change
 
-Conservative by design — safe to gate a build on, with CI as the backstop. A change is flagged
-interface-*changing* if either:
+Conservative by design — safe to gate a build on, with CI as the backstop. Comments and docstrings
+are stripped first. A change then **preserves** the interface only when it consists of:
 
-- **a code line was removed or changed** (after comments and docstrings are stripped). This catches
-  any changed or removed signature. It also flags a pure proof-body rewrite, which is importer-safe —
-  a safe-but-missed win, not a soundness hole.
-- **an added line registers a global environment-extension entry** — a channel marker anywhere inside
-  `@[...]` (`simp`, `instance`, `to_additive`, `norm_num`, …), a channel-introducing command
-  (`instance`, `notation`, `macro`, `syntax`, `infixl`, …), an `attribute [...]` command, or
-  `deriving`.
+- whitespace, comment or docstring edits, and
+- additions that are provably outside the interface of existing code: complete new declarations
+  (`theorem`, `lemma`, `def`, `abbrev`, `example`, `opaque`, `inductive`, `structure`, with optional
+  `private`/`protected`/`public`/`noncomputable`/`nonrec`/`partial`/`unsafe`) that
+  - are inserted at a declaration boundary, not inside an existing declaration;
+  - carry no attribute other than `nolint`, `inline`, `noinline` or `specialize`, and no `deriving`;
+  - introduce no name (declaration, field or constructor) that later code of the same module
+    mentions, since that code could now resolve the name differently;
+- scope and context commands (`namespace`, `section`, `open`, `variable`, `universe`, `set_option`,
+  `include`, `omit`, `end`) only where they cannot reach existing code: inside a scope the addition
+  itself opens and closes, as an `… in` prefix of a new declaration, or followed by nothing but `end`.
 
-Otherwise the change is interface-*preserving* and the importer closure is safe to skip.
+Everything else **changes** the interface:
+
+- **a removed or edited code line** (`signature_changes`): a changed signature or definition value
+  is never missed. A pure proof-body rewrite is flagged too, which is importer-safe — a missed win,
+  not a soundness hole.
+- **a new global environment-extension entry** (`new_attributes`): any attribute outside the short
+  inert list, on a new declaration or on an existing one (`@[simp]` on its own line above it,
+  however the `@[...]` is laid out across lines); an `instance`, `class`, `notation`, `macro`,
+  `syntax`, `infixl`, … with any modifier (`public`, `noncomputable`, `scoped`, …); an `attribute`
+  command with or without `scoped`/`local`; `deriving`.
+- **any other addition not proven safe** (`other_changes`): a line inserted inside an existing
+  declaration (a structure field, an inductive constructor, a binder line, a `match` arm of a
+  definition); an `export`; an `import`, except a private one in a file of Lean's module system (a
+  plain `import` after the `module` header is not visible to importers; `public import` is, and in a
+  non-module file every import is transitive); a scope or context command that reaches existing
+  code; a new name that existing code below now resolves to; an `axiom`; any command not recognized
+  above (custom commands are flagged, not assumed safe).
 
 ## What the caller owns
 
@@ -79,14 +99,18 @@ Otherwise the change is interface-*preserving* and the importer closure is safe 
 
 ## Residual gaps
 
-Two rare cases the source-level detector can miss, both caught by a normal CI rebuild:
+Two rare cases the source-level detector cannot see, both caught by a normal CI rebuild:
 
-- a **custom macro** that expands to a global channel without a literal marker in the source;
-- **name shadowing** — a new declaration that changes how an unqualified name resolves in a
-  downstream module.
+- a new public declaration can change how an **importer** resolves an unqualified name or dot
+  notation (the detector checks the changed module's own later code, but it is not given importers'
+  source);
+- a new private import can change how the module's own existing statements elaborate (a newly
+  visible instance is tried first), which changes their exported form.
 
-The fully sound version compares the base and new `.olean` environment-extension entries directly;
-that is future work. Until then, run this only where a CI rebuild backstops a missed interface change.
+The fully sound version compares the base and new module's environment-extension entries
+semantically; that is future work. A byte comparison of the `.olean` does not do: a rebuilt module's
+`.olean` is not byte-identical to the CI-built one even when its interface is unchanged. Until then,
+run this only where a CI rebuild backstops a missed interface change.
 
 ## Status
 

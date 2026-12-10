@@ -129,7 +129,9 @@ confined to proof terms, `private` declarations, or comments preserves the inter
 importers need not be re-elaborated.
 
 `leanboost.interface` detects that from source, conservatively enough to gate a build on (with CI as
-the backstop):
+the backstop): an addition counts as interface-preserving only when it is provably so — a complete
+new declaration at a declaration boundary, with no global attribute, that existing code does not
+refer to — and anything else counts as a change (see [docs/scoped-builds.md](docs/scoped-builds.md)):
 
 ```python
 from leanboost.interface import change_interface_delta
