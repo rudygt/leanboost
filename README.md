@@ -61,8 +61,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.4.0
-# or: pip install git+https://github.com/rudygt/leanboost@v0.4.0
+uv tool install git+https://github.com/rudygt/leanboost@v0.4.1
+# or: pip install git+https://github.com/rudygt/leanboost@v0.4.1
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
@@ -161,9 +161,11 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.4.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
-lookups of the Tau Ceti agent worker described above. 0.4.0 adds `leanboost.interface`, the
-experimental [scoped-builds](docs/scoped-builds.md) detector. The commands and options may still
+0.4.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+lookups of the Tau Ceti agent worker described above. 0.4.0 added `leanboost.interface`, the
+experimental [scoped-builds](docs/scoped-builds.md) detector; 0.4.1 fixes it classifying some
+interface-changing additions (a `public import`, a modified `instance`, an unlisted attribute, a line
+inserted inside an existing declaration) as interface-preserving. The commands and options may still
 change before 1.0.
 
 ## Development
