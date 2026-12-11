@@ -674,6 +674,27 @@ class TestFileSession(unittest.TestCase):
         key = lambda r: sorted((d["line"], d["severity"], d["message"]) for d in r["diagnostics"])  # noqa: E731
         self.assertEqual(key(warm), key(fresh))
 
+    def test_a_proof_edit_reuses_later_notation3_commands(self) -> None:
+        """Mathlib's `notation3` only elaborates a term, as a declaration does, so a proof edit above it
+        keeps the reuse. A stand-in command of the same syntax kind stands for Mathlib's here."""
+        f = self.tmp / "Notation3.lean"
+        base = (
+            "namespace Mathlib.Notation3\n"
+            "syntax (name := notation3) \"notation3 \" str \" => \" term : command\n"
+            "macro_rules | `(notation3 $s => $t) => `(notation $s:str => $t)\n"
+            "end Mathlib.Notation3\n\n"
+            "theorem n1 : True := True.intro\n\n"
+            "notation3 \"TT\" => True\n\n"
+            "theorem n2 : TT := trivial\n\n"
+            "theorem n3 : TT := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+        f.write_text(base.replace(":= True.intro", ":= by\n  trivial"), encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
+
     def _reused_after_proof_edit(self, name: str) -> tuple[Path, str, int]:
         """Check three theorems, then edit the first proof: the check reuses the later commands, whose
         states still hold the old proof. Returns the file, its text and the number of reused commands."""

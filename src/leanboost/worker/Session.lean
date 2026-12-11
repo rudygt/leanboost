@@ -279,7 +279,8 @@ partial def proofBody? (stx : Syntax) : Option Syntax :=
     if kw.isAtom && ["theorem", "lemma", "example"].contains kw.getAtomVal then decl.getArgs.back? else none
 
 /-- Commands whose elaboration cannot observe the proof of an earlier theorem: declarations, the
-file's structure, and syntax extensions. -/
+file's structure, and syntax extensions. Mathlib's `notation3` is one: it elaborates its expansion as a
+term and defines a delaborator, which sees no more of a proof than a declaration does. -/
 def proofBlindKinds : Array SyntaxNodeKind := #[
   ``Lean.Parser.Command.declaration, ``Lean.Parser.Command.«section», ``Lean.Parser.Command.«namespace»,
   ``Lean.Parser.Command.«end», ``Lean.Parser.Command.«open», ``Lean.Parser.Command.«variable»,
@@ -289,7 +290,7 @@ def proofBlindKinds : Array SyntaxNodeKind := #[
   ``Lean.Parser.Command.«notation», ``Lean.Parser.Command.«mixfix», ``Lean.Parser.Command.«syntax»,
   ``Lean.Parser.Command.syntaxAbbrev, ``Lean.Parser.Command.syntaxCat, ``Lean.Parser.Command.«macro»,
   ``Lean.Parser.Command.«macro_rules», ``Lean.Parser.Command.«elab», ``Lean.Parser.Command.«elab_rules»,
-  ``Lean.Parser.Command.grindPattern, ``Lean.Parser.Command.eoi]
+  ``Lean.Parser.Command.grindPattern, ``Lean.Parser.Command.eoi, `Mathlib.Notation3.notation3]
 
 /-- Whether elaborating `stx` cannot observe the proof of an earlier theorem, so that an edit inside that
 proof leaves the command's result as it was. Commands not known to be blind are taken to see:
