@@ -1,0 +1,107 @@
+diff --git a/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean b/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
+index 8bea16e14..36eab8a6b 100644
+--- a/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
++++ b/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
+@@ -923,7 +923,7 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+       have hmul3 : 3 * (m.choose 3 * y) = m * ((m - 1) * (m - 2) / 2) * y := by
+         rw [← mul_assoc, three_mul_choose_three]
+       have h3r2 : 3 ^ (r + 2) ∣ 3 * (m.choose 3 * y) := by
+-        rw [hmul3, show r + 2 = r + 2 by rfl, pow_add]
++        rw [hmul3, pow_add]
+         exact mul_dvd_mul (dvd_mul_of_dvd_left (Nat.ordProj_dvd m 3) _) (by simpa using h9)
+       have h3r1 : 3 ^ (r + 1) ∣ m.choose 3 * y :=
+         (mul_dvd_mul_iff_left (by decide : 3 ≠ 0)).mp (by
+@@ -941,7 +941,6 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+     have hY0_mod : Y₀ % 3 = 1 := by
+       have hY0_ne0 : Y₀ % 3 ≠ 0 := fun h0 ↦ h9 ⟨Y₀ / 3, by omega⟩
+       have hY0_ne2 : Y₀ % 3 ≠ 2 := fun h2 ↦ hnot ⟨h9, h2⟩
+-      have := Nat.mod_lt Y₀ (by decide : 0 < 3)
+       omega
+     have hhead_fac : m * U ^ (2 * k) + m.choose 3 * U ^ (2 * (k - 1)) * y =
+         m * U ^ (2 * (k - 1)) * (U ^ 2 + ((m - 1) * (m - 2) / 2) * Y₀) := by
+@@ -972,7 +971,6 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+       Nat.mod_eq_zero_of_dvd h3_factor
+     have hm_sub_even : 2 ∣ (m - 1) * (m - 2) :=
+       ⟨k * (m - 2), by rw [show m - 1 = 2 * k by dsimp [m]]; ring⟩
+-    have hm_lt : m % 3 < 3 := Nat.mod_lt m (by decide)
+     rcases (by omega : m % 3 = 0 ∨ m % 3 = 1 ∨ m % 3 = 2) with hm0 | hm1 | hm2
+     · have hmod_q : (m - 1) * (m - 2) / 2 % 3 = 1 := by
+         have hm3 : m ≥ 3 := by omega
+@@ -985,17 +983,13 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+         interval_cases ((m - 1) * (m - 2) / 2 % 3) <;> simp at heq_mod ⊢
+       rw [Nat.add_mod, hU2_mod, Nat.mul_mod, hmod_q, hY0_mod] at hmod_sum
+       omega
+-    · have h3_half : 3 ∣ (m - 1) * (m - 2) / 2 := by
+-        have h3_m1 : 3 ∣ m - 1 := Nat.dvd_of_mod_eq_zero (by omega)
++    all_goals
++      have h3_half : 3 ∣ (m - 1) * (m - 2) / 2 := by
+         have h3_prod : 3 ∣ 2 * ((m - 1) * (m - 2) / 2) := by
+-          rw [Nat.mul_div_cancel' hm_sub_even]; exact dvd_mul_of_dvd_left h3_m1 _
+-        exact (by decide : Nat.Coprime 3 2).dvd_of_dvd_mul_left h3_prod
+-      rw [Nat.add_mod, hU2_mod, Nat.mul_mod, Nat.mod_eq_zero_of_dvd h3_half] at hmod_sum
+-      omega
+-    · have h3_half : 3 ∣ (m - 1) * (m - 2) / 2 := by
+-        have h3_m2 : 3 ∣ m - 2 := Nat.dvd_of_mod_eq_zero (by omega)
+-        have h3_prod : 3 ∣ 2 * ((m - 1) * (m - 2) / 2) := by
+-          rw [Nat.mul_div_cancel' hm_sub_even]; exact dvd_mul_of_dvd_right h3_m2 _
++          rw [Nat.mul_div_cancel' hm_sub_even]
++          first
++            | exact dvd_mul_of_dvd_left (Nat.dvd_of_mod_eq_zero (by omega)) _
++            | exact dvd_mul_of_dvd_right (Nat.dvd_of_mod_eq_zero (by omega)) _
+         exact (by decide : Nat.Coprime 3 2).dvd_of_dvd_mul_left h3_prod
+       rw [Nat.add_mod, hU2_mod, Nat.mul_mod, Nat.mod_eq_zero_of_dvd h3_half] at hmod_sum
+       omega
+@@ -1070,6 +1064,13 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+   have hy₀_odd : Odd y₀ := by
+     rcases hU_odd with ⟨q, hq⟩
+     exact ⟨2 * q ^ 2 + 2 * q + 1, by dsimp only [y₀]; rw [hq]; ring⟩
++  have hq_ne2 : ∀ q : ℕ, q ∣ y₀ → q ≠ 2 := fun q hqy h2 ↦
++    (Nat.not_even_iff_odd.mpr hy₀_odd) (even_iff_two_dvd.mpr (h2 ▸ hqy))
++  have hq5_of : ∀ q : ℕ, q.Prime → q ∣ y₀ → q ≠ 3 → 5 ≤ q := fun q hq hqy hq_ne3 ↦ by
++    have hq2 := hq.two_le
++    by_contra! hq_lt
++    interval_cases q <;>
++      first | exact hq_ne2 _ hqy rfl | exact hq_ne3 rfl | exact absurd hq (by decide)
+   by_cases hcase4 : 3 ∣ y₀ ∧ ¬ 9 ∣ y₀ ∧ (y₀ / 3) % 3 = 2
+   · obtain ⟨h3y, _, hY0_mod⟩ := hcase4
+     set Y₀ : ℕ := y₀ / 3
+@@ -1086,20 +1087,14 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+       by_cases hq_dvd : q ∣ Y₀ ^ e
+       · have hqY0 : q ∣ Y₀ := hq.dvd_of_dvd_pow hq_dvd
+         have hqy : q ∣ y₀ := dvd_trans hqY0 ⟨3, by rw [hy3_eq]; ring⟩
+-        have hq_ne2 : q ≠ 2 := fun h2 ↦
+-          (Nat.not_even_iff_odd.mpr hy₀_odd) (even_iff_two_dvd.mpr (h2 ▸ hqy))
+         have hq_ne3 : q ≠ 3 := fun h3 ↦ by
+           have : Y₀ % 3 = 0 := Nat.mod_eq_zero_of_dvd (h3 ▸ hqY0)
+           omega
+-        have hq5 : 5 ≤ q := by
+-          have hq2 := hq.two_le; by_contra! hq_lt
+-          interval_cases q <;>
+-            first | exact hq_ne2 rfl | exact hq_ne3 rfl | exact absurd hq (by decide)
+         calc (Y₀ ^ e).factorization q ≤ z.factorization q :=
+               (Nat.factorization_le_iff_dvd (pow_pos (by omega) e).ne'
+                 (by omega)).mpr (pow_dvd_pow_of_dvd ⟨3, by rw [hy3_eq]; ring⟩ e) q
+           _ ≤ (2 * k + 1).factorization q :=
+-              prime_ge_five_factorization_le rfl hz_sum hq hq5 hqy
++              prime_ge_five_factorization_le rfl hz_sum hq (hq5_of q hq hqy hq_ne3) hqy
+       · rw [Nat.factorization_eq_zero_of_not_dvd hq_dvd]; exact Nat.zero_le _
+     have h5e_le : 5 ^ e ≤ 2 * k + 1 :=
+       calc 5 ^ e ≤ Y₀ ^ e := Nat.pow_le_pow_left hY0_ge5 e
+@@ -1121,16 +1116,10 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+       intro q hq
+       by_cases hqz : q ∣ z
+       · have hqy : q ∣ y₀ := hq.dvd_of_dvd_pow (hqz : q ∣ y₀ ^ e)
+-        have hq_ne2 : q ≠ 2 := fun h2 ↦
+-          (Nat.not_even_iff_odd.mpr hy₀_odd) (even_iff_two_dvd.mpr (h2 ▸ hqy))
+         rcases eq_or_ne q 3 with rfl | hq_ne3
+         · exact three_factorization_le_of_not_case_four hk1 rfl hqy
+             (fun h ↦ hcase4 ⟨hqy, h⟩) hz_sum
+-        · have hq5 : 5 ≤ q := by
+-            have hq2 := hq.two_le; by_contra! hq_lt
+-            interval_cases q <;>
+-              first | exact hq_ne2 rfl | exact hq_ne3 rfl | exact absurd hq (by decide)
+-          exact prime_ge_five_factorization_le rfl hz_sum hq hq5 hqy
++        · exact prime_ge_five_factorization_le rfl hz_sum hq (hq5_of q hq hqy hq_ne3) hqy
+       · rw [Nat.factorization_eq_zero_of_not_dvd hqz]; exact Nat.zero_le _
+     have hz_le : z ≤ 2 * k + 1 := Nat.le_of_dvd (by omega) hz_dvd
+     have hk4 : 4 ≤ k := by by_contra! hlt; interval_cases k <;> omega

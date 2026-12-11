@@ -1,0 +1,297 @@
+{
+ "summary": {
+  "candidate_checks": 16,
+  "candidate_wall_s": 52.5,
+  "candidate_cpu_s": 52.9,
+  "candidate_median_wall_s": 2.984,
+  "baseline_wall_s": 109.9,
+  "baseline_cpu_s": 110.9,
+  "peak_pss_mib": 2015.7
+ },
+ "files": [
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "peak_pss_mib": 996.8
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "peak_pss_mib": 1675.4
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "peak_pss_mib": 1847.8
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "peak_pss_mib": 2015.7
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "peak_pss_mib": 1934.1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "peak_pss_mib": 1774.7
+  }
+ ],
+ "rows": [
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "baseline",
+   "sha": "3011c3a611a299fac6a4c1a4737d59debdabadf05915b910623f764f97cb84ad",
+   "wall_s": 14.704,
+   "cpu_s": 14.69,
+   "pss_after_mib": 1018.5,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 97
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "9a94041f42abac12a57e671bbc7880bf1d06454a949fd1318f01ca5c0ad85eda",
+   "loop_check_s": 0.841,
+   "wall_s": 1.112,
+   "cpu_s": 1.12,
+   "pss_after_mib": 1039.1,
+   "ok": true,
+   "reused_cmds": 24,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "85ea673b521f2f5c37ca9e210fbbea36e5041ca97e3b3fe3622a4cc3394cfc23",
+   "loop_check_s": 0.502,
+   "wall_s": 0.784,
+   "cpu_s": 0.81,
+   "pss_after_mib": 1049.9,
+   "ok": false,
+   "reused_cmds": 24,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "baseline",
+   "sha": "f8c80a8503d225df7140657ef7f35c9c3e84995d22199c87f847c57934856a5d",
+   "wall_s": 26.164,
+   "cpu_s": 26.4,
+   "pss_after_mib": 1383.2,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 66
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "5d358d2d341495c9ff9b3da80c6e7199a88f13db53ec8d22b33c8bd9b625472f",
+   "loop_check_s": 1.368,
+   "wall_s": 1.683,
+   "cpu_s": 1.69,
+   "pss_after_mib": 1442.6,
+   "ok": true,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "f0228ee7ce873f593b7be12c0957a1720439d9ca79a52948e6a9caa0afa2bb54",
+   "loop_check_s": 1.471,
+   "wall_s": 1.771,
+   "cpu_s": 1.8,
+   "pss_after_mib": 1464.0,
+   "ok": true,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "340117e453d477ce5ad344b35de3b1a0361d9df6bcc968d600e07d9c35991339",
+   "loop_check_s": 2.857,
+   "wall_s": 3.304,
+   "cpu_s": 3.31,
+   "pss_after_mib": 1462.3,
+   "ok": true,
+   "reused_cmds": 13,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "784569d1da3136d0d0720996cee7f3a53677145e14820c4ad728924cb337b8ac",
+   "loop_check_s": 3.031,
+   "wall_s": 3.312,
+   "cpu_s": 3.34,
+   "pss_after_mib": 1454.5,
+   "ok": true,
+   "reused_cmds": 13,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "baseline",
+   "sha": "0e8328072c21dbc61939a699c33ca2785766824cee207315ae25aaa90d00d6de",
+   "wall_s": 16.276,
+   "cpu_s": 16.53,
+   "pss_after_mib": 1651.5,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 65
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "fa76a714d5e0a51c9e1d355c4fc62e548af879efe7f453b9030e5d005e99b22a",
+   "loop_check_s": 5.307,
+   "wall_s": 5.676,
+   "cpu_s": 5.68,
+   "pss_after_mib": 1707.1,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "b552cb73e4826c70e8aa8b78e714551296647df92d1b560a0ac786927351eaf4",
+   "loop_check_s": 2.638,
+   "wall_s": 2.932,
+   "cpu_s": 2.97,
+   "pss_after_mib": 1733.0,
+   "ok": true,
+   "reused_cmds": 34,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "3661aad1f6a09d5dac3ca62501c410274f0b73bb005a19df8485e7caa21bd0e9",
+   "loop_check_s": 2.459,
+   "wall_s": 2.953,
+   "cpu_s": 2.98,
+   "pss_after_mib": 1722.2,
+   "ok": true,
+   "reused_cmds": 34,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "baseline",
+   "sha": "3c5bc604b0f491cb7df0c0456194c265e2a6f4e5925691032c0b56592e0818f9",
+   "wall_s": 21.67,
+   "cpu_s": 21.94,
+   "pss_after_mib": 1658.1,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 62
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "80f861f96814d37e754a1198879ebd3ce487489327b8d3088b214e3177c58143",
+   "loop_check_s": 7.297,
+   "wall_s": 7.598,
+   "cpu_s": 7.59,
+   "pss_after_mib": 1760.7,
+   "ok": false,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "56d0c5098229ee9684de5f8a85b92e1e783c5026e318727a263b3fb61ea6b8fb",
+   "loop_check_s": 2.742,
+   "wall_s": 2.956,
+   "cpu_s": 3.0,
+   "pss_after_mib": 1806.6,
+   "ok": true,
+   "reused_cmds": 11,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "06a9d35483a5a33cb3b8b70d6091c80246936b79d7d798dc13fd553654f9c350",
+   "loop_check_s": 2.598,
+   "wall_s": 3.011,
+   "cpu_s": 3.08,
+   "pss_after_mib": 1724.7,
+   "ok": false,
+   "reused_cmds": 0,
+   "added_cmds": 0
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "baseline",
+   "sha": "e9a46315aa9a1d4e2bc8c011a6fb79304d28912c395c81eef427bdc597c690e3",
+   "wall_s": 15.118,
+   "cpu_s": 15.11,
+   "pss_after_mib": 1663.9,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 50
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "c795702e6f7951cf973a77e9aeef06c1a8580b3c923c4969033d38dd57a21998",
+   "loop_check_s": 4.189,
+   "wall_s": 4.421,
+   "cpu_s": 4.42,
+   "pss_after_mib": 1723.7,
+   "ok": false,
+   "reused_cmds": 19,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "e451b754a2d1bca4d564bfdf4819a5f8a002ce9b7848be7b46417e169653a0b4",
+   "loop_check_s": 4.422,
+   "wall_s": 4.848,
+   "cpu_s": 4.89,
+   "pss_after_mib": 1764.9,
+   "ok": true,
+   "reused_cmds": 19,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "50e49ef14568e2c8dbbc0474c17b216733031abcf36dcfd450735949ac67c14a",
+   "loop_check_s": 4.3,
+   "wall_s": 4.575,
+   "cpu_s": 4.61,
+   "pss_after_mib": 1759.9,
+   "ok": true,
+   "reused_cmds": 14,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "baseline",
+   "sha": "0fe94c3da72965d9dd8d799096af3899a585f0d7d1d47a46865c258cf55a0850",
+   "wall_s": 15.994,
+   "cpu_s": 16.26,
+   "pss_after_mib": 1731.5,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 82
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "candidate",
+   "sha": "565708eedf365affd348b847a5b044bb6ca076bfca99aea78dbd704bbc8ec162",
+   "loop_check_s": 1.169,
+   "wall_s": 1.566,
+   "cpu_s": 1.56,
+   "pss_after_mib": 1703.3,
+   "ok": true,
+   "reused_cmds": 13,
+   "added_cmds": 1
+  }
+ ]
+}

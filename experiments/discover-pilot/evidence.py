@@ -20,14 +20,15 @@ def events(path: Path) -> list[dict]:
 def run_summary(run: Path) -> dict:
     ledger = [r for r in events(run / "ledger.jsonl") if not r.get("error")]
     logs = sorted(p for p in run.glob("*.jsonl") if p.name != "ledger.jsonl")
-    attempts = accepted = declined = 0
+    attempts = accepted = declined = unchanged = 0
     net = dict(tactics=0, tokens=0, lines=0, heartbeats=0)
     for log in logs:
         ev = events(log)
         its = [e for e in ev if e["event"] == "iteration"]
         attempts += len(its)
         accepted += sum(1 for e in its if e.get("accepted"))
-        declined += sum(1 for e in its if e.get("reason") == "no_proposal")
+        declined += sum(1 for e in its if (e.get("reason") or "").startswith("no_proposal"))
+        unchanged += sum(1 for e in its if (e.get("reason") or "").startswith("no_change"))
         done = next((e for e in ev if e["event"] == "done"), None)
         if done and done.get("diff"):
             for k in net:
@@ -53,6 +54,7 @@ def run_summary(run: Path) -> dict:
         "attempts": attempts,
         "accepted": accepted,
         "declined": declined,
+        "unchanged": unchanged,
         "net": net,
         "first_check": {
             "plain_wall_s": round(part(p_rows, "baseline", "wall_s"), 1),

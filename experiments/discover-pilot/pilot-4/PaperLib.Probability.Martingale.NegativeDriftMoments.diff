@@ -1,0 +1,133 @@
+diff --git a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+index beb892635..2697c7bde 100644
+--- a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
++++ b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+@@ -527,6 +527,8 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+   let U : Ω → ℝ := fun ω ↦ max B (excursionProc B γ X a d ω)
+   let d_tilde : Ω → ℝ := fun ω ↦ X (m + 1) ω - X m ω + γ
+   have hB_pos : 0 < B := by linarith
++  have hU_ge : ∀ ω, B ≤ U ω := fun ω ↦ le_max_left _ _
++  have hU_nn : ∀ ω, 0 ≤ U ω := fun ω ↦ hB_pos.le.trans (hU_ge ω)
+   have hZd_sm : StronglyMeasurable[ℱ m] (excursionProc B γ X a d) :=
+     stronglyMeasurable_excursionProc hX_adapt B γ a d
+   have hΔ_int := integrable_sub_of_integrable_abs_sub_rpow (by linarith) hX_adapt hInc_int m
+@@ -556,8 +558,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       hInc_int a d
+     refine ((integrable_const (B ^ q)).add hZ_q).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-    rw [Real.norm_eq_abs, abs_of_nonneg (Real.rpow_nonneg hU_nn q), Pi.add_apply]
++    rw [Real.norm_eq_abs, abs_of_nonneg (Real.rpow_nonneg (hU_nn ω) q), Pi.add_apply]
+     have hBq : 0 ≤ B ^ q := Real.rpow_nonneg hB_pos.le q
+     have hZq : 0 ≤ (excursionProc B γ X a d ω) ^ q :=
+       Real.rpow_nonneg (excursionProc_nonneg hX_nonneg B hγ.le a d ω) q
+@@ -575,13 +576,12 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     refine ((((hU_rpow_int q₁ hq₁_0 hq₁_p).const_mul ((p - 1) / p)).add
+       (hd_tilde_p_int.const_mul (1 / p))).const_mul s).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-    have hy := young_rpow_mul_le hU_nn (abs_nonneg (d_tilde ω)) zero_lt_one
++    have hy := young_rpow_mul_le (hU_nn ω) (abs_nonneg (d_tilde ω)) zero_lt_one
+       (by linarith : (1 : ℝ) < p) (s - 1)
+     rw [Real.rpow_one] at hy
+     dsimp only [f₁, q₁]
+     rw [Real.norm_eq_abs, abs_mul, abs_mul, abs_of_pos (by linarith : 0 < s),
+-      abs_of_nonneg (Real.rpow_nonneg hU_nn _), mul_assoc, Pi.add_apply]
++      abs_of_nonneg (Real.rpow_nonneg (hU_nn ω) _), mul_assoc, Pi.add_apply]
+     exact mul_le_mul_of_nonneg_left hy (by linarith)
+   have hf₂_int : Integrable f₂ P := by
+     have hsm : StronglyMeasurable f₂ := ((stronglyMeasurable_const.mul
+@@ -590,16 +590,15 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     rcases le_or_gt s 2 with hs2 | hs2
+     · refine (hd_tilde_sq_int.const_mul (C₁ * B ^ (s - 2))).mono' hsm.aestronglyMeasurable
+         (ae_of_all _ fun ω ↦ ?_)
+-      have hU_ge : B ≤ U ω := le_max_left B _
+-      have hU_nn : 0 ≤ U ω := hB_pos.le.trans hU_ge
+       have hUs2_le : (U ω) ^ (s - 2) ≤ B ^ (s - 2) := by
+         have hneg : s - 2 = -(2 - s) := by ring
+-        rw [hneg, Real.rpow_neg hU_nn, Real.rpow_neg hB_pos.le]
++        rw [hneg, Real.rpow_neg (hU_nn ω), Real.rpow_neg hB_pos.le]
+         exact inv_anti₀ (Real.rpow_pos_of_pos hB_pos (2 - s))
+-          (Real.rpow_le_rpow hB_pos.le hU_ge (by linarith))
++          (Real.rpow_le_rpow hB_pos.le (hU_ge ω) (by linarith))
+       dsimp only [f₂]
+       rw [Real.norm_eq_abs,
+-        abs_of_nonneg (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg hU_nn _)) (sq_nonneg _))]
++        abs_of_nonneg
++          (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (sq_nonneg _))]
+       exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hUs2_le hC₁_pos.le) (sq_nonneg _)
+     · let q₂ : ℝ := (s - 2) * p / (p - 2)
+       have hq₂_0 : 0 ≤ q₂ := div_nonneg (mul_nonneg (by linarith) (by linarith)) (by linarith)
+@@ -607,14 +606,13 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       refine ((((hU_rpow_int q₂ hq₂_0 hq₂_p).const_mul ((p - 2) / p)).add
+         (hd_tilde_p_int.const_mul (2 / p))).const_mul C₁).mono' hsm.aestronglyMeasurable
+         (ae_of_all _ fun ω ↦ ?_)
+-      have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-      have hy := young_rpow_mul_le hU_nn (abs_nonneg (d_tilde ω)) (by norm_num : (0 : ℝ) < 2)
++      have hy := young_rpow_mul_le (hU_nn ω) (abs_nonneg (d_tilde ω)) (by norm_num : (0 : ℝ) < 2)
+         hp (s - 2)
+       rw [Real.rpow_two, sq_abs] at hy
+       dsimp only [f₂, q₂]
+       rw [Real.norm_eq_abs, abs_of_nonneg
+-        (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg hU_nn _)) (sq_nonneg _)), mul_assoc,
+-        Pi.add_apply]
++        (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (sq_nonneg _)),
++        mul_assoc, Pi.add_apply]
+       exact mul_le_mul_of_nonneg_left hy hC₁_pos.le
+   have hf₃_int : Integrable f₃ P := by
+     have hsm : StronglyMeasurable f₃ := ((stronglyMeasurable_const.mul
+@@ -623,16 +621,14 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+         hd_tilde_sm.norm))
+     refine (hd_tilde_p_int.const_mul (C₂ * B ^ (s - p))).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_ge : B ≤ U ω := le_max_left B _
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans hU_ge
+     have hUsp_le : (U ω) ^ (s - p) ≤ B ^ (s - p) := by
+       have hneg : s - p = -(p - s) := by ring
+-      rw [hneg, Real.rpow_neg hU_nn, Real.rpow_neg hB_pos.le]
++      rw [hneg, Real.rpow_neg (hU_nn ω), Real.rpow_neg hB_pos.le]
+       exact inv_anti₀ (Real.rpow_pos_of_pos hB_pos (p - s))
+-        (Real.rpow_le_rpow hB_pos.le hU_ge (by linarith))
++        (Real.rpow_le_rpow hB_pos.le (hU_ge ω) (by linarith))
+     dsimp only [f₃]
+     rw [Real.norm_eq_abs, abs_of_nonneg (mul_nonneg
+-      (mul_nonneg hC₂_pos.le (Real.rpow_nonneg hU_nn _)) (Real.rpow_nonneg (abs_nonneg _) p))]
++      (mul_nonneg hC₂_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (Real.rpow_nonneg (abs_nonneg _) p))]
+     exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hUsp_le hC₂_pos.le)
+       (Real.rpow_nonneg (abs_nonneg _) p)
+   have hptw : ∀ ω ∈ E,
+@@ -725,8 +721,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       hp1 hp2 hp3 hd1 hsq1 hp_bd hdr hωE
+     have hdr_ω : (P[fun ω' ↦ X (m + 1) ω' - X m ω' | ℱ m]) ω ≤ -α := hdr (hB_β.trans hωE.2.2)
+     have hd_ω : (P[d_tilde | ℱ m]) ω ≤ -(α / 2) := by dsimp only [γ] at hd1; linarith
+-    have hU_ge : B ≤ U ω := le_max_left B _
+-    have hU_pos : 0 < U ω := hB_pos.trans_le hU_ge
++    have hU_pos : 0 < U ω := hB_pos.trans_le (hU_ge ω)
+     have h1_le : (s * (U ω) ^ (s - 1)) * (P[d_tilde | ℱ m]) ω ≤ -s * (α / 2) * (U ω) ^ (s - 1) := by
+       have := mul_pos (by linarith : 0 < s) (Real.rpow_pos_of_pos hU_pos (s - 1))
+       nlinarith
+@@ -739,7 +734,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       have := mul_pos hC₂_pos (Real.rpow_pos_of_pos hU_pos (s - p))
+       nlinarith
+     have hpoly := drift_polynomial_nonpos_of_le hs1 hp hα hC₁_pos hC₂_pos hθ_tilde hB1
+-      hB_large hU_ge
++      hB_large (hU_ge ω)
+     linarith
+   have hint_ce_nonpos : ∫ ω in E, (P[f₁ | ℱ m] ω + P[f₂ | ℱ m] ω + P[f₃ | ℱ m] ω) ∂P ≤ 0 := by
+     simpa using integral_mono_ae
+@@ -924,12 +919,13 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+         have hZ_eq : excursionProc B γ X (k₀ + 1) d₀ ω = X n ω + γ * (d₀ : ℝ) := by
+           have := excursionProc_eq_of_mem_stayAboveEvent B γ X (k₀ + 1) d₀ hstay
+           simpa [show k₀ + 1 + d₀ = n by omega] using this
++        have hd₀ : 0 ≤ γ * (d₀ : ℝ) := by positivity
+         have hZ_ge1 : 1 + γ * (d₀ : ℝ) ≤ excursionProc B γ X (k₀ + 1) d₀ ω := by
+           rw [hZ_eq]; linarith [lt_of_le_of_lt hB1 hXn_gt]
+         have hZ_geX : X n ω ≤ excursionProc B γ X (k₀ + 1) d₀ ω := by
+-          rw [hZ_eq]; linarith [show 0 ≤ γ * (d₀ : ℝ) by positivity]
++          rw [hZ_eq]; linarith
+         have hZ_pos : 0 < excursionProc B γ X (k₀ + 1) d₀ ω := by
+-          linarith [show 0 ≤ γ * (d₀ : ℝ) by positivity]
++          linarith
+         have hprod :
+             (X n ω) ^ r * (1 + γ * (d₀ : ℝ)) ^ (s - r) ≤
+               (excursionProc B γ X (k₀ + 1) d₀ ω) ^ s := by

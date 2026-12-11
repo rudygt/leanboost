@@ -1,8 +1,8 @@
 # Empirical evidence: leanboost in a model's edit-and-check loop
 
-This addendum records a measurement made on 11 December 2026: three Claude models simplified
-proofs in six files of a real research library, and every rewrite they proposed was checked
-twice, once with plain Lean and once with leanboost. The data and scripts are in
+This addendum records a measurement made on 11 December 2026: three Claude models, in four runs,
+simplified proofs in six files of a real research library, and every rewrite they proposed was
+checked twice, once with plain Lean and once with leanboost. The data and scripts are in
 [`experiments/discover-pilot/`](../experiments/discover-pilot/). Every number below comes from
 [`evidence.py`](../experiments/discover-pilot/evidence.py) run on that data, except those in
 [The gate](#the-gate), which come from
@@ -10,19 +10,20 @@ twice, once with plain Lean and once with leanboost. The data and scripts are in
 
 ## Summary
 
-Three models made 90 attempts at shorter proofs. 62 of them produced a rewrite to check; in the
-others the model declined or changed nothing. Checking those 62 one after another, as the models
+The models made 120 attempts at shorter proofs. 78 of them produced a rewrite to check; in the
+others the model declined or changed nothing. Checking those 78 one after another, as the models
 produced them:
 
-- **leanboost used one sixth of the CPU** of plain `lean`: 212 CPU-s against 1,336 CPU-s for the
-  62 rewrites, and 2.6× less wall time (210 s against 539 s).
-- **The first check of each file costs more with leanboost** in wall time (332 s against 159 s
-  for 18 first checks), and slightly less CPU. Counting it, leanboost still used 3.2× less CPU and
+- **leanboost used one sixth of the CPU** of plain `lean`: 265 CPU-s against 1,700 CPU-s for the
+  78 rewrites, and 2.6× less wall time (263 s against 687 s).
+- **The first check of each file costs more with leanboost** in wall time (442 s against 211 s
+  for 24 first checks), and slightly less CPU. Counting it, leanboost still used 3.1× less CPU and
   1.3× less wall time over the whole runs, and less memory at peak.
-- **Both agreed on every verdict:** on all 62 rewrites, plain `lean` and leanboost agreed on
+- **Both agreed on every verdict:** on all 78 rewrites, plain `lean` and leanboost agreed on
   whether the file compiled.
-- **The gate held:** each of the 47 accepted rewrites, checked again afterwards with code that
-  re-elaborates the whole file, keeps every statement, definition, attribute and axiom.
+- **The gate held:** each of the 47 accepted rewrites of the first three runs, checked again
+  afterwards with code that re-elaborates the whole file, keeps every statement, definition,
+  attribute and axiom. The fourth run used the corrected gate.
 
 ## Setup
 
@@ -38,8 +39,8 @@ produced them:
   5%), and keep every statement, definition, attribute and axiom (`leanboost-session fidelity`).
   The edit is kept if it passes and reverted otherwise, and the model sees the errors on its
   next attempt. Five attempts per file, at most three on one proof, so 30 model calls per run.
-- **Models:** Claude Opus 5.5 at medium effort, Claude Sonnet 5.5 at medium effort, and Claude
-  Haiku 5.5 at xhigh effort, called through Amazon Bedrock.
+- **Models:** Claude Opus 5.5 at medium effort, Claude Sonnet 5.5 at medium effort (twice, with
+  two rules for declining), and Claude Haiku 5.5 at xhigh effort, called through Amazon Bedrock.
 - **Machine:** one Linux worker, AMD Ryzen 7 PRO 8700GE (8 cores, 16 threads), 64 GB RAM, with
   a 14 GB memory cap on the run.
 
@@ -62,14 +63,14 @@ leanboost agreed on whether every candidate compiled (0 disagreements).
 
 ### Checking a candidate
 
-62 rewrites over the three runs, each checked after the ones before it:
+78 rewrites over the four runs, each checked after the ones before it:
 
 | | Plain `lean` | leanboost | Ratio |
 |---|---|---|---|
-| Wall time, all 62 | 539 s | 210 s | 2.6× |
-| CPU time, all 62 | 1,336 CPU-s | 212 CPU-s | 6.3× |
-| Median wall time per rewrite, by run | 9.3 s, 9.5 s, 7.5 s | 4.6 s, 1.1 s, 2.8 s | |
-| Peak memory, by run | 2,058, 2,052, 2,047 MiB | 1,742, 1,871, 2,033 MiB | |
+| Wall time, all 78 | 687 s | 263 s | 2.6× |
+| CPU time, all 78 | 1,700 CPU-s | 265 CPU-s | 6.4× |
+| Median wall time per rewrite, by run | 9.3 s, 9.5 s, 7.5 s, 9.2 s | 4.6 s, 1.1 s, 2.8 s, 3.0 s | |
+| Peak memory, by run | 2,058, 2,052, 2,047, 2,047 MiB | 1,742, 1,871, 2,033, 2,016 MiB | |
 
 Plain `lean` elaborates on several threads, so its CPU time is about 2.5× its wall time.
 leanboost checks on one thread and reuses every command the edit did not touch, so its CPU time
@@ -77,12 +78,12 @@ and wall time are about equal, and small.
 
 ### The first check of each file
 
-Before the first rewrite, each file is checked once as it is: 18 checks, one per file and run.
+Before the first rewrite, each file is checked once as it is: 24 checks, one per file and run.
 
 | | Plain `lean` | leanboost |
 |---|---|---|
-| Wall time | 159 s | 332 s |
-| CPU time | 399 CPU-s | 334 CPU-s |
+| Wall time | 211 s | 442 s |
+| CPU time | 529 CPU-s | 445 CPU-s |
 
 leanboost's first check takes about twice as long in wall time: it elaborates on one thread and
 keeps a checkpoint after every command. Each later rewrite then saves about 5 s of wall time, so
@@ -93,22 +94,25 @@ from the first check.
 
 Each run had 30 model calls, five attempts per file.
 
-| | Opus 5.5, medium | Sonnet 5.5, medium | Haiku 5.5, xhigh |
-|---|---|---|---|
-| Accepted rewrites | 24 | 10 | 13 |
-| Declined, or returned no rewrite | 1 | 18 | 6 |
-| Net tactics | −184 | −147 | −177 |
-| Net syntax tokens | −1,749 | −1,781 | −1,925 |
-| Net lines | −113 | −104 | −90 |
-| Net heartbeats | −38.8M | −98.3M | −176.3M |
-| Model spend | $12.29 | $3.10 | $0.94 |
-| Model time, 30 calls | 35 min | 3.6 min | 99 min |
-| Output tokens | 287K | 36K | 1.67M |
+| | Opus 5.5, medium | Sonnet 5.5, medium | Haiku 5.5, xhigh | Sonnet 5.5, medium, again |
+|---|---|---|---|---|
+| May decline | any attempt | any attempt | from the 3rd at a proof | from the 3rd at a proof |
+| Accepted rewrites | 24 | 10 | 13 | 10 |
+| Declined, or returned no rewrite | 1 | 18 | 6 | 6 |
+| Returned the proof unchanged | 0 | 2 | 1 | 8 |
+| Net tactics | −184 | −147 | −177 | −63 |
+| Net syntax tokens | −1,749 | −1,781 | −1,925 | −837 |
+| Net lines | −113 | −104 | −90 | −31 |
+| Net heartbeats | −38.8M | −98.3M | −176.3M | −89.6M |
+| Model spend | $12.29 | $3.10 | $0.94 | $3.39 |
+| Model time, 30 calls | 35 min | 3.6 min | 99 min | 12 min |
+| Output tokens | 287K | 36K | 1.67M | 161K |
 
-The Haiku run was told it could decline only from the third attempt at a proof; the others could
-decline at any attempt. Model spend is computed from the tokens each call used, at Anthropic's
-list prices per million tokens (cache writes and reads at their own rates), which the proposer's
-`--price-*` options hold.
+The fourth run repeated the second with one change: Sonnet could decline only from its third attempt
+at a proof. It declined less, but returned the proof unchanged more often, and its extra attempts
+failed to compile or were not simpler. Model spend is computed from the tokens each call used, at
+Anthropic's list prices per million tokens (cache writes and reads at their own rates), which the
+proposer's `--price-*` options hold.
 
 ## What the numbers mean
 
@@ -128,7 +132,7 @@ list prices per million tokens (cache writes and reads at their own rates), whic
 
 The runs kept an edit only if `leanboost-session fidelity` found no change to any statement,
 definition, attribute or axiom. Reviewing that gate afterwards found a bug in the version used
-for the Sonnet and Haiku runs: after a proof edit that adds internal constants (an `omega` or
+for the second and third runs: after a proof edit that adds internal constants (an `omega` or
 `grind` proof's `_proof_N` lemmas, a `native_decide` axiom), the reused later states lack them,
 and axioms reached through them went missing. It was fixed in leanboost 0.5.1, together with
 four changes the gate did not see (`abbrev` to `def`, `instance` to `def`, an instance's
@@ -172,7 +176,7 @@ python3 experiments/discover-pilot/replay_plain_lean.py --project ~/formal-paper
 python3 experiments/discover-pilot/replay_leanboost.py --project ~/formal-papers --run runs/pilot-2
 
 # the numbers in this page
-python3 experiments/discover-pilot/evidence.py runs/pilot-1 runs/pilot-2 runs/pilot-3
+python3 experiments/discover-pilot/evidence.py runs/pilot-1 runs/pilot-2 runs/pilot-3 runs/pilot-4
 
 # the gate recheck of the accepted rewrites (see the script for the two code versions)
 python3 experiments/discover-pilot/recheck_interface.py compare runs/pilot-1 runs/pilot-2 runs/pilot-3

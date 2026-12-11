@@ -1,4 +1,4 @@
-# Discover pilot: three models simplifying PaperLib proofs
+# Discover pilot: three models, four runs, simplifying PaperLib proofs
 
 The data and scripts behind [docs/empirical-evidence.md](../../docs/empirical-evidence.md).
 
@@ -7,6 +7,7 @@ The data and scripts behind [docs/empirical-evidence.md](../../docs/empirical-ev
 | `pilot-1/` | Claude Opus 5.5, medium effort |
 | `pilot-2/` | Claude Sonnet 5.5, medium effort |
 | `pilot-3/` | Claude Haiku 5.5, xhigh effort |
+| `pilot-4/` | Claude Sonnet 5.5, medium effort, declining only from the third attempt at a proof |
 
 Each run folder holds, per file, the loop's log (`<module>.jsonl`), every candidate it checked
 (`<module>.candidates/<sha256>.lean`) and the change it kept (`<module>.diff`), plus the model calls

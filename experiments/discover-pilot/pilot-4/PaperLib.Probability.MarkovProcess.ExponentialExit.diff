@@ -1,0 +1,92 @@
+diff --git a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+index c1866450c..56cf5d202 100644
+--- a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
++++ b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+@@ -1115,8 +1115,10 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+   let κ : ℝ := ε₂ + K * Real.exp (-θ * β)
+   have hκ0 : 0 ≤ κ := by positivity
+   have hκ1 : κ ≤ 1 := by linarith only [hε₂_η, hη64, hK64]
++  have hκeq : 1 - ε₂ - K * Real.exp (-θ * β) = 1 - κ := by dsimp [κ]; ring
+   let E₀ : ℝ := C₀ * β * Real.exp (-ρ₀ * β)
+   let E_g : ℝ := C_g * β ^ 2 * Real.exp (-ρ₀ * β)
++  have hE₀nn : 0 ≤ E₀ := by positivity
+   obtain ⟨hg_int, hg_mean⟩ := hmean_g ((le_max_right _ _).trans hβ_12) hc hs₂ hε₂ hg_bounds
+     hg_anti hg_cal hg_upper hg_lower herr
+   have hg_pt : ∀ z ≥ 0, |g (c * z) - Real.exp (-z)| ≤ E₀ :=
+@@ -1126,6 +1128,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+   let P₃ : ℝ := β ^ 3 * Real.exp (-ρ * β)
+   have hP₂_nn : 0 ≤ P₂ := by positivity
+   let E_m : ℝ := C_m * P₂
++  have hEm_nn : 0 ≤ E_m := by positivity
+   have hEm_half : E_m ≤ 1 / 2 := by
+     have hsq := sq_mul_exp_neg_le hρ (zero_le_one.trans hβ1)
+     have hlog : Real.log M₂ ≤ (ρ / 2) * β := by
+@@ -1149,9 +1152,9 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+       0 < meanSurvival (G u) := by
+     intro u
+     have hlow' : ∀ t ≥ 0, (1 - κ) * g t ≤ G u t := fun t ht ↦ by
+-      linarith [hG_lower u t ht, show 1 - ε₂ - K * Real.exp (-θ * β) = 1 - κ by dsimp [κ]; ring]
++      linarith [hG_lower u t ht, hκeq]
+     obtain ⟨hu_int, hu_up, hu_low⟩ := basin_single_mean_bounds hc hs₂ hε₂ hη0 hη64 hs₂_η hε₂_η
+-      hκ0 hκ1 hβ1 (by positivity) (by positivity) hg_int hg_pt hg_mean
++      hκ0 hκ1 hβ1 hE₀nn (by positivity) hg_int hg_pt hg_mean
+       (hG_bounds u) (hG_anti u) (hG_upper u) (hG_step u) hlow'
+     have h1 : β * η ≤ C * P₂ := by
+       rw [show β * η = C * (β ^ 1 * Real.exp (-δ * β)) by dsimp [η]; ring]
+@@ -1194,8 +1197,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+   refine ⟨hg_int, fun u ↦ ⟨(hGu_all u).1, (hGu_all u).2.2.2⟩, fun u ↦ ?_, fun u t ht ↦ ?_,
+     fun u v ↦ ?_⟩
+   · exact ((hGu_all u).2.1.trans (by
+-      linarith only [hR_bound, hη0, hκ0, show 0 ≤ E₀ by positivity,
+-        show 0 ≤ E_m by positivity])).trans_eq hRHS_eq
++      linarith only [hR_bound, hη0, hκ0, hE₀nn, hEm_nn])).trans_eq hRHS_eq
+   · obtain ⟨_, hu_abs, hu_half, hu_pos⟩ := hGu_all u
+     let m_u : ℝ := meanSurvival (G u)
+     let r : ℝ := m_u / c
+@@ -1204,14 +1206,13 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+     have hexp_rt := abs_exp_neg_mul_sub_exp_neg_le hu_half ht
+     have hlow_diff : Real.exp (-t) - G u (m_u * t) ≤ κ + E₀ + 2 * E_m := by
+       have h1 : (1 - κ) * g (m_u * t) ≤ G u (m_u * t) := by
+-        linarith [hG_lower u (m_u * t) (mul_nonneg hu_pos.le ht),
+-          show 1 - ε₂ - K * Real.exp (-θ * β) = 1 - κ by dsimp [κ]; ring]
++        linarith [hG_lower u (m_u * t) (mul_nonneg hu_pos.le ht), hκeq]
+       have h2 : Real.exp (-(r * t)) - E₀ ≤ g (m_u * t) := by
+         rw [hmu_eq]; linarith only [(abs_sub_le_iff.mp (hg_pt (r * t) hrt0)).2]
+       have h3 : Real.exp (-(r * t)) - κ - E₀ ≤ (1 - κ) * (Real.exp (-(r * t)) - E₀) := by
+         have hexp_le1 : Real.exp (-(r * t)) ≤ 1 := by
+           rw [← Real.exp_zero]; exact Real.exp_le_exp.mpr (by linarith only [hrt0])
+-        nlinarith only [hκ0, hκ1, hexp_le1, show 0 ≤ E₀ by positivity]
++        nlinarith only [hκ0, hκ1, hexp_le1, hE₀nn]
+       have hGu_ge := h3.trans ((mul_le_mul_of_nonneg_left h2 (sub_nonneg.mpr hκ1)).trans h1)
+       linarith only [hGu_ge, (abs_sub_le_iff.mp hexp_rt).2, hu_abs]
+     have hup_diff : G u (m_u * t) - Real.exp (-t) ≤ 2 * η + E₀ + 2 * E_m := by
+@@ -1220,8 +1221,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+           mul_le_mul_of_nonneg_right (by linarith [(le_div_iff₀ hc).mp hu_half]) ht
+         have ht_2η : t ≤ 2 * η := by nlinarith only [hc, hcu, hlt, hs₂_η]
+         have hGu_1 : G u (m_u * t) ≤ 1 := (hG_bounds u _ (mul_nonneg hu_pos.le ht)).2
+-        linarith only [ht_2η, hGu_1, Real.add_one_le_exp (-t),
+-          show 0 ≤ E₀ by positivity, show 0 ≤ E_m by positivity]
++        linarith only [ht_2η, hGu_1, Real.add_one_le_exp (-t), hE₀nn, hEm_nn]
+       · let x : ℝ := m_u * t - s₂
+         have hx0 : 0 ≤ x := sub_nonneg.mpr hge
+         have h1 : G u (m_u * t) ≤ ε₂ + g (c * (x / c)) := by
+@@ -1236,8 +1236,8 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+         linarith only [h1, h2, (abs_sub_le_iff.mp h3).1, (abs_sub_le_iff.mp hexp_rt).1,
+           hu_abs, hε₂_η]
+     have habs : |G u (m_u * t) - Real.exp (-t)| ≤ 2 * η + κ + E₀ + 4 * E_m :=
+-      abs_sub_le_iff.mpr ⟨by linarith only [hup_diff, hκ0, show 0 ≤ E_m by positivity],
+-        by linarith only [hlow_diff, hη0, show 0 ≤ E_m by positivity]⟩
++      abs_sub_le_iff.mpr ⟨by linarith only [hup_diff, hκ0, hEm_nn],
++        by linarith only [hlow_diff, hη0, hEm_nn]⟩
+     exact (habs.trans hR_bound).trans_eq hRHS_eq
+   · have hu_abs := (hGu_all u).2.1
+     obtain ⟨_, hv_abs, hv_half, hv_pos⟩ := hGu_all v
+@@ -1252,7 +1252,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+       (div_le_div_of_nonneg_left (abs_nonneg _) (by norm_num) hv_half).trans
+         (div_le_div_of_nonneg_right hnum (by norm_num))
+     exact ((hdiv.trans_eq (by ring : (2 * E_m) / (1 / 2) = 4 * E_m)).trans
+-      (by linarith only [hR_bound, hη0, hκ0, show 0 ≤ E₀ by positivity])).trans_eq hRHS_eq
++      (by linarith only [hR_bound, hη0, hκ0, hE₀nn])).trans_eq hRHS_eq
+ 
+ /-! ### Benchmark exponential profile and sharpness counterexample -/
+ 
