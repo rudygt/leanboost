@@ -48,6 +48,35 @@ class OneProofBackend:
         return {"ok": True, "declarations": []}
 
 
+class RecordingBackend(OneProofBackend):
+    """Records each profile's `fresh`; a file without `by` profiles as one tactic fewer, so a term-mode
+    rewrite is simpler."""
+
+    def __init__(self) -> None:
+        self.fresh: list[bool] = []
+
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+        self.fresh.append(fresh)
+        prof = super().profile(file_path, fresh=fresh, timeout=timeout)
+        if " by" not in file_path.read_text(encoding="utf-8"):
+            prof["commands"][0].update(tactics=1, tokens=5)
+            prof.update(total_tactics=1, total_tokens=5)
+        return prof
+
+
+class TestDiscoverBaseline(unittest.TestCase):
+    def test_no_profile_is_fresh_so_each_reuses_what_the_last_elaboration_left(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("theorem t : True := by\n  trivial\n", encoding="utf-8")
+            backend = RecordingBackend()
+            report = run_discover(f, backend, lambda ctx: "theorem t : True := trivial\n", mode="simplify",
+                                  max_iters=1)
+            self.assertEqual(report["accepted"], 1, report)
+            self.assertGreaterEqual(len(backend.fresh), 3)  # the baseline, the candidate, the final text
+            self.assertNotIn(True, backend.fresh)
+
+
 class TestDiscoverTimeouts(unittest.TestCase):
     def test_a_proposer_that_times_out_is_a_rejected_attempt_and_the_run_still_reports(self) -> None:
         with tempfile.TemporaryDirectory() as d:

@@ -543,9 +543,10 @@ def run_discover(
         if on_event is not None:
             on_event(ev)
 
-    # 1. Immutable baseline profile + semantic interface.
+    # 1. Immutable baseline profile + semantic interface. Profiled like the candidates (not `fresh`, which
+    # keeps nothing), so the interface check and the first candidate reuse what this elaboration leaves.
     t_base = time.perf_counter()
-    base_prof = backend.profile(work_path, fresh=True, timeout=timeout)
+    base_prof = backend.profile(work_path, fresh=False, timeout=timeout)
     baseline_s = time.perf_counter() - t_base
     if not base_prof.get("ok"):
         return {
@@ -785,8 +786,8 @@ def run_discover(
         # Always leave `work_path` at the last verified `best_text`.
         work_path.write_text(best_text, encoding="utf-8")
 
-    # Final fresh profile against baseline for apples-to-apples reporting.
-    final_prof = backend.profile(work_path, fresh=True, timeout=timeout) if accepted_count > 0 else base_prof
+    # The best text, profiled as the baseline was; it was checked when it was accepted, so this reuses that.
+    final_prof = backend.profile(work_path, fresh=False, timeout=timeout) if accepted_count > 0 else base_prof
     overall_diff = compare_profile(base_prof, final_prof)
     report = {
         "ok": True,
