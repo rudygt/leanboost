@@ -36,7 +36,9 @@ BUDGET_EXHAUSTED = 3
 SYSTEM = """You rewrite one Lean 4 command (a theorem, lemma or definition) from a file that builds on \
 Mathlib, as the request describes. A checker compiles your rewrite in place of the original and rejects \
 it if it fails to compile, adds warnings, changes the statement (name, binders, type), changes the value \
-of a non-theorem definition, or uses new axioms, `sorry` or `native_decide`.
+of a non-theorem definition, or uses new axioms, `sorry` or `native_decide`. Projects often treat \
+warnings as errors and run Mathlib's style linters: keep every line at most 100 characters, and leave \
+no unused variables, unused `have`s or unreachable tactics.
 
 The whole file comes first, for its definitions, lemmas and notation; the request after it names the \
 command to rewrite.
