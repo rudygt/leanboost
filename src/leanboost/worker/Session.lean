@@ -133,6 +133,8 @@ structure CmdCheckpoint where
 structure FileCache where
   text : String
   cps  : Array CmdCheckpoint
+  /-- The most recent saved version seen by this worker. Overlay requests keep its slot. -/
+  saved : Bool := false
 
 structure HeaderSpec where
   isModule : Bool
@@ -1803,6 +1805,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
   let op := str "op"
   let inlineText? := (reqJson.getObjValAs? String "text").toOption
+  let isOverlay := (reqJson.getObjValAs? Bool "overlay").toOption.getD false
 
   -- With a `file_path` or inline `text`, a lookup goes through the file's sync below, as a check does.
   if op == "lookup" && (str "file_path").isEmpty && inlineText?.isNone then
@@ -1816,7 +1819,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let filePath := str "file_path"
   let relPath := str "rel_path" (if filePath.isEmpty then "<snippet>" else filePath)
   let cacheKey := str "cache_key" relPath
-  let fullText ← match inlineText? with
+  let sourceText ← match inlineText? with
     | some txt => pure txt
     | none =>
       try
@@ -1824,7 +1827,9 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       catch ex =>
         return Json.mkObj [("forked", Json.bool false), ("error", Json.str ex.toString)]
 
-  let ictx := Parser.mkInputContext fullText relPath
+  let ictx := Parser.mkInputContext sourceText relPath
+  -- Parser offsets refer to its input, which can differ from the source at CRLF line endings.
+  let fullText := ictx.inputString
   let (hdrCur, hdrParser, hdrParseMsgs) ← Parser.parseHeader ictx
   if hdrParseMsgs.hasErrors then
     let mut pdiags : Array DiagEntry := #[]
@@ -1893,8 +1898,16 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let stored := targetLine?.isNone || res.reused > 0 || res.extendsBase
   let mut stMut := stMut0
   if stored then
-    let older := (versions.filter (·.text != fullText)).extract 0 (maxVersions - 1)
-    stMut := { stMut with fileCaches := storeVersions stMut.fileCaches maxFiles cacheKey (#[{ text := fullText, cps := res.cps }] ++ older) }
+    let saved? := versions.find? (·.saved)
+    let current : FileCache := {
+      text := fullText, cps := res.cps
+      saved := !isOverlay || saved?.any (·.text == fullText) }
+    let recent := (versions.filter (·.text != fullText)).extract 0 (maxVersions - 1)
+    let mut older := if isOverlay then recent else recent.map fun v => { v with saved := false }
+    if isOverlay && !current.saved && !(older.any (·.saved)) then
+      if let some saved := saved? then
+        older := (older.extract 0 (maxVersions - 2)).push saved
+    stMut := { stMut with fileCaches := storeVersions stMut.fileCaches maxFiles cacheKey (#[current] ++ older) }
   if res.added > 0 then
     if let some lastCp := res.cps.back? then
       stMut := { stMut with toMark := stMut.toMark.push lastCp.stateAfter.env }

@@ -117,13 +117,15 @@ class TestUncheckedExitStatus(unittest.TestCase):
         (self.tmp / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n")
         self.file = self.tmp / "A.lean"
         self.file.write_text("theorem t : True := trivial\n")
-        daemon = patch("leanboost.check.ensure_daemon", return_value=self.tmp / "session.sock")
-        daemon.start()
-        self.addCleanup(daemon.stop)
 
     def run_check(self, answer: Any) -> tuple[int, str]:
         out = io.StringIO()
-        with patch("leanboost.check._rpc", side_effect=answer), redirect_stdout(out), redirect_stderr(out):
+        with (
+            patch("leanboost.check.ensure_daemon", return_value=self.tmp / "session.sock"),
+            patch("leanboost.check._rpc", side_effect=answer),
+            redirect_stdout(out),
+            redirect_stderr(out),
+        ):
             rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--no-fix"])
         return rc, out.getvalue()
 
@@ -142,7 +144,7 @@ class TestUncheckedExitStatus(unittest.TestCase):
 
     def test_no_start_without_a_running_session_exits_3_and_starts_nothing(self) -> None:
         out = io.StringIO()
-        with patch("leanboost.check.ensure_daemon") as start, redirect_stdout(out), redirect_stderr(out):
+        with patch("leanboost.session.subprocess.Popen") as start, redirect_stdout(out), redirect_stderr(out):
             rc = session_main(["check", str(self.file), "--root", str(self.tmp),
                                "--session-dir", str(self.tmp / "none"), "--no-start"])
         self.assertEqual(rc, 3, out.getvalue())

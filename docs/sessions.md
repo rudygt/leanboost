@@ -83,10 +83,14 @@ rather than an inline CLI string, multi-line Lean code needs no shell escaping.
   module still need to be written and built on disk so Lean can load its `.olean`).
 - `check --fix` is rejected with an overlay (exit 2), and `LEANBOOST_CHECK_FIX=1` is ignored so
   dry-run checks never edit disk.
+- `profile` and `fidelity` can save their JSON reports to a separate path with `--save`.
 - From Python or the daemon JSON-RPC socket, pass `text="..."` to `check`, `goals`, `try_tactic`
-  (`try`), `try_many`, `profile`, `interface` or `statement_key`. The worker caches up to three
-  recent versions per file, so speculative candidates share prefix checkpoints with the copy on
-  disk without evicting it.
+  (`try`), `try_many`, `profile`, `interface` or `statement_key`. Supply `file_path` when passing
+  `text` to `statement_key`. For clients that connect directly to the socket, a `ping` reply with
+  `"overlays": true` indicates that the daemon accepts `text`.
+- A worker caches up to three recent versions per file. Once it has cached the saved version,
+  it reserves a slot for it so speculative candidates can keep sharing its prefix checkpoints.
+  Changes to imports can use a different worker.
 
 ## `native`
 
@@ -130,7 +134,8 @@ leanboost-session serve --root . --session-dir /tmp/leanboost-myproject --idle 0
 
 `check --no-start` then uses only that daemon, and exits 3 if it is not running.
 `LEANBOOST_SESSION_NO_START=1` makes every command reuse the running daemon and never stop,
-replace or start one.
+replace or start one. In either mode, an overlay request exits 3 if the running daemon lacks
+overlay support.
 
 ## The first run
 

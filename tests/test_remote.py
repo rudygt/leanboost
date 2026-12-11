@@ -159,19 +159,25 @@ class TestProjectConeCollection(unittest.TestCase):
             # Local package build outputs: Top -> Mid -> Leaf, plus Unrelated (not imported!)
             plib = proj / ".lake/build/lib/lean/Pkg"
             plib.mkdir(parents=True)
-            (proj / "Pkg/Leaf.lean").write_text("import Mathlib\ndef leaf := 1\n")
+            (proj / "Pkg/Leaf.lean").write_text("import Mathlib\nimport Lean.Local\ndef leaf := 1\n")
             (proj / "Pkg/Mid.lean").write_text("import Pkg.Leaf\ndef mid := leaf\n")
             (proj / "Pkg/Unrelated.lean").write_text("def unrelated := 99\n")
             for name in ("Leaf", "Mid", "Unrelated"):
                 (plib / f"{name}.olean").write_bytes(f"olean-{name}".encode())
                 (plib / f"{name}.olean.private").write_bytes(f"priv-{name}".encode())
+            namespaced = plib.parent / "Lean"
+            namespaced.mkdir()
+            (namespaced / "Local.olean").write_bytes(b"project-lean-extension")
 
             sysroot = Path(td) / "sysroot"
             (sysroot / "bin").mkdir(parents=True)
+            syslib = sysroot / "lib/lean"
+            syslib.mkdir(parents=True)
+            (syslib / "Lean.olean").write_bytes(b"toolchain-lean")
             spec = WorkerSpec(
                 sysroot=sysroot,
-                lean_path=(str(proj / ".lake/build/lib/lean"), str(mlib)),
-                header_src="import Mathlib\nimport Pkg.Mid\n",
+                lean_path=(str(proj / ".lake/build/lib/lean"), str(mlib), str(syslib)),
+                header_src="import Mathlib\nimport Lean\nimport Pkg.Mid\n",
                 init_rel_path="Pkg/Top.lean",
                 module_name="Pkg.Top",
                 package_name="Pkg",
@@ -183,7 +189,7 @@ class TestProjectConeCollection(unittest.TestCase):
             rels = [rel for rel, _, _ in cone]
             self.assertEqual(
                 rels,
-                ["Pkg/Leaf.olean", "Pkg/Leaf.olean.private", "Pkg/Mid.olean", "Pkg/Mid.olean.private"],
+                ["Lean/Local.olean", "Pkg/Leaf.olean", "Pkg/Leaf.olean.private", "Pkg/Mid.olean", "Pkg/Mid.olean.private"],
             )
 
 
@@ -418,6 +424,24 @@ class TestDeferredSocketAndRemoteWithLean(unittest.TestCase):
             self.assertTrue(skey["ok"], skey)
             self.assertEqual(len(skey["norm_key"]), 32)
 
+            for value in range(3):
+                candidate = f"import SharedBase\n\ndef candidateValue := baseConst + {value}\n"
+                overlay = pools[0].check(files[0], text=candidate)
+                self.assertTrue(overlay["ok"], overlay)
+            saved = pools[0].check(files[0])
+            self.assertTrue(saved["ok"], saved)
+            self.assertEqual(saved["added_cmds"], 0, saved)
+
+            crlf_target = files[0].with_name("Crlf.lean")
+            crlf = "import SharedBase\r\n" + "\r\n" * 24 + (
+                "theorem first : True := trivial\r\ntheorem last : True := trivial\r\n"
+            )
+            warm = pools[0].check(crlf_target, text=crlf)
+            self.assertTrue(warm["ok"], warm)
+            broken = pools[0].check(crlf_target, text=crlf.replace("trivial", "invalid", 1))
+            self.assertFalse(broken["ok"], broken)
+            self.assertTrue(any("invalid" in d["message"] for d in broken["diagnostics"]), broken)
+
             # Test Kimina `/api/check` & `/verify` endpoints over the exact same Unix socket!
             def http_post(path: str, body: dict[str, Any]) -> dict[str, Any]:
                 conn = UnixHTTPConnection(sock_path, timeout=60.0)
@@ -619,6 +643,33 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertEqual(eng.snapshots, 1)
             w.close()
             self.assertFalse(w.alive())
+
+            # A candidate runs on the clone even when a disk check already scheduled the snapshot.
+            overlay = {"op": "check", "text": "theorem candidate : True := trivial", "overlay": True}
+            for disk_request_first in (False, True):
+                with self.subTest(disk_request_first=disk_request_first):
+                    eng = FakeEngine(fail=False)
+                    b = FakeBuilder()
+                    w = fe.LazyFirecrackerWorker(engine=eng, spec=spec, builder=b, ctx=ctx)  # type: ignore[arg-type]
+                    if disk_request_first:
+                        with patch.object(fe.threading, "Thread") as background:
+                            self.assertEqual(w.execute({"op": "check"})["served_by"], "builder")
+                            background.return_value.start.assert_called_once()
+                    self.assertEqual(eng.snapshots, 0)
+                    self.assertEqual(w.execute(overlay)["served_by"], "clone")
+                    self.assertEqual(eng.snapshots, 1)
+                    w.close()
+
+            # If a cold snapshot fails, the builder can check the candidate without later snapshotting it.
+            eng = FakeEngine(fail=True)
+            b = FakeBuilder()
+            w = fe.LazyFirecrackerWorker(engine=eng, spec=spec, builder=b, ctx=ctx)  # type: ignore[arg-type]
+            with patch.object(fe, "fc_api"):
+                self.assertEqual(w.execute(overlay)["served_by"], "builder")
+                self.assertFalse(w.may_snapshot())
+                w.snapshot_now()
+            self.assertEqual(eng.snapshots, 1)
+            w.close()
 
             # A failed snapshot resumes the builder, which keeps answering; it is not retried.
             eng = FakeEngine(fail=True)
@@ -1768,13 +1819,15 @@ class TestReviewRegressions(unittest.TestCase):
             (proj / "Pkg").mkdir(parents=True)
             (lib / "Pkg").mkdir(parents=True)
             (proj / "Pkg" / "A.lean").write_text("import Pkg.B\ndef a := 1\n", encoding="utf-8")
-            (proj / "Pkg" / "B.lean").write_text("def b := 2\n", encoding="utf-8")
+            (proj / "Pkg" / "B.lean").write_text("import Lean.Local\ndef b := 2\n", encoding="utf-8")
             (proj / "Pkg" / "Unused.lean").write_text("def u := 3\n", encoding="utf-8")
             for name in ("A", "B", "Unused"):
                 (lib / "Pkg" / f"{name}.olean").write_bytes(b"olean")
+            (lib / "Lean").mkdir()
+            (lib / "Lean" / "Local.olean").write_bytes(b"olean")
             cone = _collect_local_cone(lib, proj, "import Pkg.A\n")
             rels = [rel for rel, _ in cone]
-            self.assertEqual(rels, ["Pkg/A.olean", "Pkg/B.olean"])
+            self.assertEqual(rels, ["Lean/Local.olean", "Pkg/A.olean", "Pkg/B.olean"])
 
             # engine.py error message includes unix_socket
             with patch.dict(os.environ, {"LEANBOOST_ENGINE": "bogus"}):

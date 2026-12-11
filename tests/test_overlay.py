@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -24,6 +25,7 @@ from leanboost.session import (
     ensure_daemon,
     extract_header_info,
     load_overlay_text,
+    session_rpc,
     stop_daemon,
 )
 from leanboost.session import main as session_main
@@ -98,8 +100,10 @@ class TestApplyEdits(unittest.TestCase):
     def test_rejects_missing_ambiguous_empty_and_malformed_edits(self) -> None:
         with self.assertRaisesRegex(ValueError, "not found"):
             apply_edits("def x := 1\n", [{"old": "missing", "new": "2"}])
-        with self.assertRaisesRegex(ValueError, "matched 2 times"):
+        with self.assertRaisesRegex(ValueError, "matched more than once"):
             apply_edits("a\na\n", [{"old": "a", "new": "b"}])
+        with self.assertRaisesRegex(ValueError, "matched more than once"):
+            apply_edits("-- aaa\n", [{"old": "aa", "new": "b"}])
         with self.assertRaisesRegex(ValueError, "non-empty"):
             apply_edits("def x := 1\n", [{"old": "", "new": "2"}])
         with self.assertRaisesRegex(ValueError, "string 'old' and 'new'"):
@@ -178,6 +182,14 @@ class TestLoadOverlayText(unittest.TestCase):
         bad_shape.write_text('{"edits": "nope"}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "JSON array"):
             load_overlay_text(self.target, edits_path=str(bad_shape))
+
+    def test_preserves_crlf_content_and_matches_crlf_edits(self) -> None:
+        saved = "theorem t : True := by\r\n  sorry\r\n"
+        self.target.write_bytes(saved.encode("utf-8"))
+        edits = self.tmp / "edits.json"
+        edits.write_text(json.dumps([{"old": "by\r\n  sorry", "new": "by\r\n  trivial"}]), encoding="utf-8")
+        self.assertEqual(load_overlay_text(self.target, content_path=str(self.target)), saved)
+        self.assertEqual(load_overlay_text(self.target, edits_path=str(edits)), saved.replace("sorry", "trivial"))
 
 
 class TestExtractHeaderInfoWithText(unittest.TestCase):
@@ -258,6 +270,47 @@ class TestOverlayCliValidation(unittest.TestCase):
                 self.assertEqual(rc, 2, out)
                 self.assertIn("not allowed with argument", out)
 
+    def test_no_start_rejects_an_older_daemon_for_overlays(self) -> None:
+        args = [str(self.file), "--root", str(self.tmp), "--session-dir", str(self.tmp), "--content", str(self.cand)]
+        with (
+            patch("leanboost.session._rpc", return_value={"ok": True, "build": "old"}) as rpc,
+            patch("leanboost.check._rpc") as check_rpc,
+            patch("leanboost.session.subprocess.Popen") as start,
+        ):
+            rc, out = self._run_cli(["check", *args, "--no-start"])
+            self.assertEqual(rc, 3, out)
+            self.assertIn("does not support dry-run overlays", out)
+
+            with patch.dict(os.environ, {"LEANBOOST_SESSION_NO_START": "1"}):
+                for cmd in ("check", "profile"):
+                    rc, out = self._run_cli([cmd, *args])
+                    self.assertEqual(rc, 3, out)
+                    self.assertIn("does not support dry-run overlays", out)
+
+            with self.assertRaisesRegex(ConnectionError, "does not support dry-run overlays"):
+                session_rpc(self.tmp, {"op": "check", "file_path": str(self.file), "text": ""}, 5.0)
+            self.assertEqual([call.args[1] for call in rpc.call_args_list], [{"op": "ping"}] * 4)
+            check_rpc.assert_not_called()
+            start.assert_not_called()
+
+    def test_profile_and_fidelity_reject_save_paths_that_alias_the_target(self) -> None:
+        ghost = self.tmp / "Ghost.lean"
+        symlink = self.tmp / "symlink.json"
+        symlink.symlink_to(self.file)
+        hardlink = self.tmp / "hardlink.json"
+        hardlink.hardlink_to(self.file)
+        original = self.file.read_bytes()
+        with patch("leanboost.session.ensure_daemon") as start:
+            for cmd in ("profile", "fidelity"):
+                for target, output in ((ghost, ghost), (self.file, self.file), (self.file, symlink), (self.file, hardlink)):
+                    with self.subTest(cmd=cmd, output=output.name):
+                        rc, out = self._run_cli([cmd, str(target), "--content", str(self.cand), "--save", str(output)])
+                        self.assertEqual(rc, 2, out)
+                        self.assertIn("--save must use a separate path", out)
+            start.assert_not_called()
+        self.assertFalse(ghost.exists())
+        self.assertEqual(self.file.read_bytes(), original)
+
     def test_check_disables_env_fix_with_overlay_and_forwards_empty_text(self) -> None:
         seen: list[dict[str, Any]] = []
         empty = self.tmp / "empty.lean"
@@ -329,11 +382,11 @@ class TestOverlayCliValidation(unittest.TestCase):
 
 class TestRemoteWorkerOverlayText(unittest.TestCase):
     def test_remote_worker_sends_overlay_text_without_reading_disk(self) -> None:
-        sent: list[dict[str, Any]] = []
+        sent: list[tuple[str, dict[str, Any]]] = []
 
         class FakeTransport:
             def request_json(self, method: str, path: str, body: dict[str, Any], timeout: float = 0.0) -> tuple[int, dict[str, Any]]:
-                sent.append(body)
+                sent.append((path, body))
                 return 200, {"ok": True, "diagnostics": []}
 
         spec = WorkerSpec(
@@ -354,11 +407,22 @@ class TestRemoteWorkerOverlayText(unittest.TestCase):
             lake_manifest=None,
             cone=[],
         )
-        res = worker.execute({"op": "check", "file_path": "/nonexistent/Ghost.lean", "rel_path": "Ghost.lean", "text": ""})
+        payload = {"op": "check", "file_path": "/nonexistent/Ghost.lean", "rel_path": "Ghost.lean",
+                   "text": "", "overlay": True}
+        res = worker.execute(payload)
         self.assertTrue(res["ok"], res)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["file_text"], "")
-        self.assertIn("file_sha256", sent[0])
+        path, body = sent[0]
+        self.assertEqual(path, "/api/v1/session/execute-overlay")
+        self.assertEqual(body["file_text"], "")
+        self.assertIn("file_sha256", body)
+
+        with patch.object(worker.transport, "request_json", return_value=(404, {"error": "not found"})) as rpc:
+            rejected = worker.execute(payload)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertIn("does not support dry-run overlays", rejected["error"])
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[1], path)
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
@@ -444,7 +508,7 @@ class TestOverlayWithLean(unittest.TestCase):
         self.assertFalse(ghost.exists())
         cand = self.tmp / "spec.lean"
         cand.write_text("theorem spec (n : Nat) : n + 0 = n := Nat.add_zero n\n", encoding="utf-8")
-        rc, out = self._cli("check", str(ghost), "--content", str(cand))
+        rc, out = self._cli("check", str(ghost), "--content", str(cand), "--no-start")
         self.assertEqual(rc, 0, out)
         self.assertFalse(ghost.exists())
 
@@ -551,6 +615,19 @@ class TestOverlayWithLean(unittest.TestCase):
         self.assertTrue(key_res.get("ok"), key_res)
         self.assertTrue(key_res.get("norm_key"), key_res)
 
+        req = {
+            "op": "statement_key",
+            "statement": "1 <@!> 2 = 3",
+            "imports": ["Init"],
+            "text": 'infixl:65 " <@!> " => Nat.add\n',
+        }
+        missing_path = session_rpc(self.sessions, req, timeout=90.0)
+        self.assertFalse(missing_path.get("ok"), missing_path)
+        self.assertIn("requires file_path", missing_path["error"])
+        notation_res = session_rpc(self.sessions, dict(req, file_path=str(f)), timeout=90.0)
+        self.assertTrue(notation_res.get("ok"), notation_res)
+        self.assertTrue(notation_res.get("used_file_env"), notation_res)
+
     def test_overlay_changing_imports_builds_and_loads_overlay_import(self) -> None:
         proj = Path(tempfile.mkdtemp(prefix="leanboost-overlay-imports-"))
         self.addCleanup(shutil.rmtree, proj, True)
@@ -629,10 +706,37 @@ class TestOverlayWithLean(unittest.TestCase):
         self.assertTrue(cand["ok"], cand)
         self.assertGreaterEqual(cand.get("cached_cmds", 0), 2, cand)
 
-        # Disk version stays in the worker's 3-version cache, so re-checking disk adds nothing.
+        # An overlay identical to the saved file must retain its saved status.
+        self.assertTrue(pool.check(f, text=disk_src)["ok"])
+        for i in range(3):
+            variant = pool.check(f, text=f"def candidateIndex := {i}\n" + disk_src)
+            self.assertTrue(variant["ok"], variant)
+
+        # Even with more distinct versions than cache slots, the disk check still hits its prefix.
         back = pool.check(f)
         self.assertTrue(back["ok"], back)
         self.assertEqual(back.get("added_cmds"), 0, back)
+
+    def test_warm_crlf_edit_matches_plain_lean_diagnostics(self) -> None:
+        target = self.root / "Crlf.lean"
+        saved = "\r\n" * 24 + "theorem first : True := trivial\r\n" + "theorem last : True := trivial\r\n"
+        target.write_bytes(saved.encode("utf-8"))
+        edits = self.tmp / "crlf-edits.json"
+        edits.write_text(json.dumps([{"old": "trivial\r\ntheorem last", "new": "invalid\r\ntheorem last"}]))
+        candidate = self.root / "CrlfOracle.lean"
+        candidate.write_bytes(saved.replace("trivial\r\ntheorem last", "invalid\r\ntheorem last").encode("utf-8"))
+
+        rc, out = self._cli("check", str(target))
+        self.assertEqual(rc, 0, out)
+        rc, out = self._cli("check", str(target), "--edits", str(edits), "--json")
+        oracle = subprocess.run([str(find_lean_sysroot() / "bin/lean"), "--json", str(candidate)],
+                                cwd=self.root, capture_output=True, text=True, check=False)
+        self.assertEqual(oracle.returncode, 1, oracle.stdout + oracle.stderr)
+        self.assertEqual(rc, 1, out)
+        expected = [d["data"] for d in map(json.loads, oracle.stdout.splitlines()) if d["severity"] == "error"]
+        errors = [d["message"] for d in json.loads(out)["diagnostics"] if d["severity"] == "error"]
+        self.assertEqual(errors, expected)
+        self.assertEqual(target.read_bytes(), saved.encode("utf-8"))
 
 
 if __name__ == "__main__":

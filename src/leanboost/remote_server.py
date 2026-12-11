@@ -6,7 +6,7 @@ ports. Serves two HTTP/1.1 layers over that socket:
 
 1. Kimina-compatible routes: `GET /health`, `POST /api/check`, `POST /verify`.
 2. leanboost routes: `POST /api/v1/manifests/ensure`, `POST /api/v1/cas/missing`,
-   `POST /api/v1/cas/upload`, and `POST /api/v1/session/execute`.
+   `POST /api/v1/cas/upload`, `POST /api/v1/session/execute`, and `POST /api/v1/session/execute-overlay`.
 """
 
 from __future__ import annotations
@@ -61,6 +61,7 @@ MAX_CAS_UPLOAD_BYTES = 128 << 20
 MAX_CAS_ENTRY_BYTES = 64 << 20
 MAX_CAS_TOTAL_DECOMPRESSED_BYTES = 256 << 20
 CAS_PRUNE_MIN_AGE_S = 60.0
+OVERLAY_EXECUTE_PATH = "/api/v1/session/execute-overlay"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -821,7 +822,7 @@ class RemoteSessionHub:
             if file_text is None:
                 return 409, {"ok": False, "need_text": True, "file_sha256": file_sha}
 
-        if op != "lookup" and file_text is None:
+        if file_text is None and (op != "lookup" or req.get("overlay") is True):
             return 400, {"ok": False, "error": "file_text or cached file_sha256 is required"}
         if file_text is not None and not header_src:
             header_src, _, _ = extract_snippet_header(file_text)
@@ -899,6 +900,7 @@ class RemoteSessionHub:
                     "max_parallel",
                     "src",
                     "fresh",
+                    "overlay",
                     "infotree",
                     "allow_empty_header",
                 ):
@@ -1286,7 +1288,9 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                         },
                     )
                     return
-                if path == "/api/v1/session/execute":
+                if path in ("/api/v1/session/execute", OVERLAY_EXECUTE_PATH):
+                    if path == OVERLAY_EXECUTE_PATH:
+                        body["overlay"] = True
                     code, res = hub.execute_session(body)
                     self._send_json(code, res)
                     return

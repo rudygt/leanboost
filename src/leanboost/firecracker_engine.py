@@ -133,7 +133,7 @@ def _collect_local_cone(root_build: Path, project_dir: Path | None, header_src: 
 
     while stack:
         mod = stack.pop()
-        if mod in visited or mod.split(".", 1)[0] in ("Init", "Std", "Lean"):
+        if mod in visited:
             continue
         visited.add(mod)
         rel_base = Path(*mod.split("."))
@@ -896,9 +896,8 @@ class _Builder:
 class LazyFirecrackerWorker:
     """The worker for a header that has no context snapshot yet.
 
-    The VM that ran `init_header` answers the first request itself. A background thread then snapshots it
-    and moves the worker to a clone of the snapshot. The first result does not wait for the snapshot, and
-    from then on the worker holds a clone's small private memory instead of the builder's.
+    The VM that ran `init_header` can answer a regular request while the snapshot is still pending.
+    Overlay requests wait to move to a clone so the shared snapshot stays free of candidate text.
     """
 
     def __init__(self, *, engine: FirecrackerEngine, spec: WorkerSpec, builder: _Builder, ctx: _Context) -> None:
@@ -931,6 +930,8 @@ class LazyFirecrackerWorker:
         return 0
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+        if payload.get("overlay") is True and self.may_snapshot():
+            self.snapshot_now()
         with self._lock:
             if self._clone is not None:
                 return self._clone.execute(payload, timeout=timeout)

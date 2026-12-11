@@ -225,12 +225,12 @@ def cli_profile(args: argparse.Namespace) -> int:
 
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
-    ok, text = _cli_overlay(args, f, root, "leanboost-profile")
+    ok, text = _cli_overlay(args, f, root, "leanboost-profile", save_path=args.save)
     if not ok:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
-        sock = ensure_daemon(sdir, root)
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
     except ConnectionError as exc:
         print(f"leanboost-profile: {exc}", file=sys.stderr)
         return 3
@@ -307,12 +307,12 @@ def cli_fidelity(args: argparse.Namespace) -> int:
 
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
-    ok, text = _cli_overlay(args, f, root, "leanboost-fidelity")
+    ok, text = _cli_overlay(args, f, root, "leanboost-fidelity", save_path=args.save)
     if not ok:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
-        sock = ensure_daemon(sdir, root)
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
     except ConnectionError as exc:
         print(f"leanboost-fidelity: {exc}", file=sys.stderr)
         return 3

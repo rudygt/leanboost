@@ -49,7 +49,9 @@ leanboost-session check MyProject/Foo.lean
 
 `my-server` is anything `ssh` accepts as a target. `LEANBOOST_REMOTE_SSH` (or `--ssh`) replaces
 the SSH command, for example `ssh -i /path/to/key`. `LEANBOOST_REMOTE` can also be
-`unix:///path/to/server.sock`, for a socket that is already forwarded or local.
+`unix:///path/to/server.sock`, for a socket that is already forwarded or local. For dry-run
+overlays on an existing socket, run a server version that supports overlays. Older servers
+reject overlay requests and can still serve regular disk checks.
 
 ### Manage the server
 
@@ -92,11 +94,14 @@ only when the same variable is set in the server's own environment, so set it on
 ## `firecracker`: workers in microVMs
 
 The Firecracker engine runs each worker in a networkless KVM microVM, and talks to it over
-`AF_VSOCK`. The first time a set of imports is needed, a microVM loads them and answers that
-first request itself. Its memory is then saved as a snapshot in the background, and the worker
+`AF_VSOCK`. The first time a regular check needs a set of imports, a microVM loads them and answers
+the request itself. Its memory is then saved as a snapshot in the background, and the worker
 moves to a copy-on-write clone of the snapshot. A later worker for the same imports restores a
 clone in milliseconds instead of loading them again. A proof runs with no network and sees only
 the microVM's own disks.
+
+A dry-run overlay on a cold context waits for the snapshot before the worker checks the candidate.
+If the snapshot fails, the builder can still check the candidate in its private VM.
 
 ```sh
 LEANBOOST_ENGINE=firecracker leanboost-session check MyProject/Foo.lean

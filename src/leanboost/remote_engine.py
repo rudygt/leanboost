@@ -31,7 +31,7 @@ from typing import Any
 
 from .engine import WorkerSpec
 from .firecracker_engine import UnixHTTPConnection
-from .remote_server import extract_snippet_header
+from .remote_server import OVERLAY_EXECUTE_PATH, extract_snippet_header
 from .session import BUILD_ID, _resolve_root, read_lakefile
 from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, lean_version
 
@@ -442,9 +442,10 @@ def collect_project_cone(spec: WorkerSpec) -> tuple[str, dict[str, Any] | None, 
         toolchain = f"leanprover/lean4:v{lean_version(spec.sysroot)}"
 
     local_lib_dirs: list[Path] = []
+    sys_lib = (spec.sysroot / "lib" / "lean").resolve()
     for lp_str in spec.lean_path:
         lp = Path(lp_str).resolve()
-        if lp.is_dir() and lp not in git_dep_lib_dirs:
+        if lp.is_dir() and lp != sys_lib and lp not in git_dep_lib_dirs:
             local_lib_dirs.append(lp)
 
     if not local_lib_dirs:
@@ -466,7 +467,7 @@ def collect_project_cone(spec: WorkerSpec) -> tuple[str, dict[str, Any] | None, 
 
     while queue:
         mod = queue.pop()
-        if mod in visited or mod.split(".", 1)[0] in ("Init", "Std", "Lean"):
+        if mod in visited:
             continue
         visited.add(mod)
         rel_olean = Path(*mod.split(".")).with_suffix(".olean")
@@ -578,6 +579,8 @@ class RemoteWorker:
 
     def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
         op = str(payload.get("op") or "")
+        overlay = payload.get("overlay") is True
+        endpoint = OVERLAY_EXECUTE_PATH if overlay else "/api/v1/session/execute"
         file_path_str = str(payload.get("file_path") or "")
         file_text: str | None = payload.get("text")
         file_sha = ""
@@ -625,7 +628,7 @@ class RemoteWorker:
         try:
             for _ in range(3):
                 code, res = self.transport.request_json(
-                    "POST", "/api/v1/session/execute", req, timeout=timeout + 30.0
+                    "POST", endpoint, req, timeout=timeout + 30.0
                 )
                 if code == 409 and res.get("need_text") and file_text is not None:
                     req["file_text"] = file_text
@@ -633,6 +636,9 @@ class RemoteWorker:
                 if code == 409 and res.get("missing_digests"):
                     self._sync_missing_cas([str(d) for d in res["missing_digests"]])
                     continue
+                if code == 404 and overlay:
+                    return {"ok": False, "error": "Remote server does not support dry-run overlays. "
+                            "Restart it with a build that supports overlays"}
                 if code != 200:
                     return {"ok": False, "error": str(res.get("error") or f"remote status {code}")}
                 if file_sha:

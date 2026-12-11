@@ -131,21 +131,11 @@ def cli_check(args: argparse.Namespace) -> int:
             print(f"leanboost-check: {exc}", file=sys.stderr)
             return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-    if args.no_start:
-        sock = sdir / "session.sock"
-        try:
-            running = _rpc(sock, {"op": "ping"}, 5.0).get("ok") is True
-        except (OSError, ValueError):
-            running = False
-        if not running:
-            print(f"leanboost-check: no running session at {sdir}", file=sys.stderr)
-            return 3
-    else:
-        try:
-            sock = ensure_daemon(sdir, root)
-        except ConnectionError as exc:
-            print(f"leanboost-check: {exc}", file=sys.stderr)
-            return 3
+    try:
+        sock = ensure_daemon(sdir, root, no_start=args.no_start, require_overlay=has_overlay)
+    except ConnectionError as exc:
+        print(f"leanboost-check: {exc}", file=sys.stderr)
+        return 3
     catalog = Path(os.environ.get("LEANBOOST_LEMMA_DB") or (store_path(root) if root else Path("/nonexistent")))
     home = package_name(root) if root else ""
     suggested: dict[str, list[tuple[str, str, str]]] = {}

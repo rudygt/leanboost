@@ -286,12 +286,12 @@ def apply_edits(
             raise ValueError(f"edit #{idx} must have string 'old' and 'new' fields")
         if not old:
             raise ValueError(f"edit #{idx}: 'old' must be non-empty")
-        hits = text.count(old)
-        if hits == 0:
+        start = text.find(old)
+        if start < 0:
             raise ValueError(f"edit #{idx}: 'old' text not found in {target or 'input'}")
-        if hits > 1:
-            raise ValueError(f"edit #{idx}: 'old' text matched {hits} times in {target or 'input'} (must be unique)")
-        text = text.replace(old, new, 1)
+        if text.find(old, start + 1) != -1:
+            raise ValueError(f"edit #{idx}: 'old' text matched more than once in {target or 'input'} (must be unique)")
+        text = text[:start] + new + text[start + len(old):]
     return text
 
 
@@ -310,7 +310,7 @@ def load_overlay_text(
     if content_path is not None:
         if content_path == "-":
             return sys.stdin.read()
-        return Path(content_path).read_text(encoding="utf-8")
+        return Path(content_path).read_bytes().decode("utf-8")
     if edits_path is not None:
         if not target.is_file():
             raise FileNotFoundError(f"no such file: {target}")
@@ -327,7 +327,7 @@ def load_overlay_text(
             edits = None
         if not isinstance(edits, list):
             raise ValueError(f"{edits_path} must be a JSON array of edits or an object with an 'edits' array")
-        return apply_edits(target.read_text(encoding="utf-8"), edits, target=target, root=root)
+        return apply_edits(target.read_bytes().decode("utf-8"), edits, target=target, root=root)
     return None
 
 
@@ -474,6 +474,8 @@ class FileSessionPool:
             info = extract_header_info(p, self.root, text=text)
             with self._lease_file(info, restart=restart) as lease:
                 req = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"], max_files=MAX_FILES)
+                if text is not None:
+                    req["overlay"] = True
                 res = lease.worker.execute(req, timeout=timeout)
                 lease.checked = payload["op"] == "check" and "diagnostics" in res
             if not res.get("header_changed"):
@@ -861,9 +863,10 @@ class FileSessionPool:
         (`norm_keys_any_level_order`). Reuses any warm worker already holding the exact same import set;
         when `file_path` is a `module` file, boots a module worker so `importArts` omits `.olean.private`
         and subsequent `check` calls share the same parent. When the imports alone do not elaborate the
-        statement (it mentions a declaration of `file_path` itself), it is elaborated again after the
-        whole of `file_path` (or `text`, when supplied): the worker brings its checkpoints of the file up
-        to date, as a check would, first."""
+        statement, it is elaborated again after the whole of `file_path`. With `text`, `file_path` is
+        required and the retry sees the overlay's declarations and notation."""
+        if text is not None and file_path is None:
+            raise ValueError("statement_key with text requires file_path")
         p = file_path.resolve() if file_path is not None and (text is not None or file_path.is_file()) else None
         info = extract_header_info(p, self.root, text=text) if p is not None else None
         sysroot, lean_path = self._resolve_context(imports)
@@ -905,7 +908,7 @@ class FileSessionPool:
                     header_errors = list(w.ready_info.get("header_errors") or [])
                 parse_error = any(str(d.get("message", "")).startswith(("unexpected token", "expected"))
                                   for d in res.get("diagnostics") or [])
-                if not res.get("ok") and p is not None and info is not None and not parse_error:
+                if not res.get("ok") and p is not None and (text is not None or not parse_error):
                     # The file's own worker, as a check uses: another with the same imports may differ in header.
                     in_file_payload: dict[str, Any] = {"op": "lookup", "src": src, "file_path": str(p)}
                     if text is not None:
@@ -1007,7 +1010,10 @@ def _rpc(sock_path: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]
 
 def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]:
     """A request to the session daemon serving `session_dir`, which must already be running."""
-    return _rpc(session_dir / "session.sock", req, timeout)
+    sock = session_dir / "session.sock"
+    if req.get("text") is not None:
+        sock = ensure_daemon(session_dir, None, no_start=True, require_overlay=True)
+    return _rpc(sock, req, timeout)
 
 
 def _daemon_ping(sock_path: Path) -> dict[str, Any] | None:
@@ -1036,16 +1042,27 @@ def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
     return str(info.get("build", "")) == BUILD_ID
 
 
-def ensure_daemon(session_dir: Path, root: Path | None, *, max_open: int = DEFAULT_MAX_OPEN) -> Path:
-    """The socket of a daemon running this build for `session_dir`. A daemon from other code is stopped first:
-    it would answer the ops it lacks with `Unknown op`. When `LEANBOOST_SESSION_NO_START=1`, an existing
-    daemon is always reused and no new daemon is spawned."""
-    no_start = os.environ.get("LEANBOOST_SESSION_NO_START") == "1"
+def ensure_daemon(
+    session_dir: Path,
+    root: Path | None,
+    *,
+    max_open: int = DEFAULT_MAX_OPEN,
+    no_start: bool = False,
+    require_overlay: bool = False,
+) -> Path:
+    """Get a daemon socket, starting or replacing the daemon as needed unless no-start mode is enabled.
+
+    In no-start mode, require a running daemon and check overlay support for requests that need it."""
+    no_start = no_start or os.environ.get("LEANBOOST_SESSION_NO_START") == "1"
     sock_path = session_dir / "session.sock"
-    if _can_reuse_daemon(_daemon_ping(sock_path), no_start=no_start):
+    info = _daemon_ping(sock_path)
+    if info is not None and _can_reuse_daemon(info, no_start=no_start):
+        if no_start and require_overlay and info.get("overlays") is not True:
+            raise ConnectionError(f"session daemon at {session_dir} does not support dry-run overlays. "
+                                  "Restart it with a build that supports overlays")
         return sock_path
     if no_start:
-        raise ConnectionError(f"no running leanboost session at {session_dir} (LEANBOOST_SESSION_NO_START=1)")
+        raise ConnectionError(f"no running session at {session_dir}")
 
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = session_dir / "session.lock"
@@ -1142,6 +1159,7 @@ def serve_daemon(
                         "pid": os.getpid(),
                         "build": BUILD_ID,
                         "engine": pool.engine.name,
+                        "overlays": True,
                     }
                 elif op == "status":
                     res = pool.status()
@@ -1363,7 +1381,9 @@ def cli_native(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cli_overlay(args: argparse.Namespace, f: Path, root: Path | None, prog: str) -> tuple[bool, str | None]:
+def _cli_overlay(
+    args: argparse.Namespace, f: Path, root: Path | None, prog: str, *, save_path: str | None = None
+) -> tuple[bool, str | None]:
     """Load `--content` / `--edits` for a CLI command; returns `(ok, text)`."""
     content_path = getattr(args, "content", None)
     edits_path = getattr(args, "edits", None)
@@ -1372,6 +1392,10 @@ def _cli_overlay(args: argparse.Namespace, f: Path, root: Path | None, prog: str
         return False, None
     try:
         text = load_overlay_text(f, content_path=content_path, edits_path=edits_path, root=root)
+        if text is not None and save_path:
+            output = Path(save_path).resolve()
+            if output == f or (output.exists() and f.exists() and output.samefile(f)):
+                raise ValueError("--save must use a separate path from the overlay target")
     except (OSError, ValueError) as exc:
         print(f"{prog}: {exc}", file=sys.stderr)
         return False, None
@@ -1386,7 +1410,7 @@ def cli_goals(args: argparse.Namespace) -> int:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
-        sock = ensure_daemon(sdir, root)
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
     except ConnectionError as exc:
         print(f"leanboost-goals: {exc}", file=sys.stderr)
         return 3
@@ -1433,7 +1457,7 @@ def cli_try(args: argparse.Namespace) -> int:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
-        sock = ensure_daemon(sdir, root)
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
     except ConnectionError as exc:
         print(f"leanboost-try: {exc}", file=sys.stderr)
         return 3
@@ -1484,7 +1508,7 @@ def cli_try_many(args: argparse.Namespace) -> int:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
-        sock = ensure_daemon(sdir, root)
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
     except ConnectionError as exc:
         print(f"leanboost-try-many: {exc}", file=sys.stderr)
         return 3
