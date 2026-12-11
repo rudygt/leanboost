@@ -33,8 +33,9 @@ leanboost-session fidelity MyProject/Foo.lean --baseline base_iface.json
 ```
 
 `fidelity` extracts every non-auxiliary declaration's visibility, kind, universe parameters,
-type hashes, non-theorem (`def`) body hash, attributes, and transitive kernel axioms (as
-`#print axioms` reports them, also in `module` files), and verifies against `--baseline` that:
+type hashes, non-theorem (`def`) body hash, attributes, reducibility, instance priority, and
+transitive kernel axioms (as `#print axioms` reports them, also in `module` files), and verifies
+against `--baseline` that:
 
 - no public declaration was removed or changed kind or universe parameters;
 - every public declaration's type is alpha-equivalent with the same binder info
@@ -44,6 +45,11 @@ type hashes, non-theorem (`def`) body hash, attributes, and transitive kernel ax
 - every public declaration has the same attributes (`@[simp]`, `@[irreducible]`, ...), and the
   file's `attribute [...]` commands are unchanged. Attributes are compared as written, so moving
   one between `@[...]` and an `attribute` command counts as a change;
+- every public declaration keeps its reducibility, whether it is an instance and with which
+  priority, and whether it is a class, as Lean's environment records them. These catch changes
+  no attribute shows: `abbrev` to `def`, `instance` to `def`, a new `(priority := ...)`;
+- no private definition that both versions have changed its type or value, since public
+  definitions that use it would mean something else. Private theorems' proofs may change;
 - no declaration gained new axioms, and `sorryAx` appears only where the baseline had it.
 
 Adding or removing `private` helper lemmas passes; `--forbid-added-public` also rejects new

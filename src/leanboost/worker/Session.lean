@@ -1050,7 +1050,14 @@ def extractInterface (baseEnv : Environment) (envs : Array Environment)
       ("norm_type_hash", Json.str normH),
       ("value_hash", valHashJson),
       ("attrs", Json.arr (((attrsOf.getD nameStr #[]).qsort (· < ·)).map Json.str)),
-      ("axioms", Json.arr (axioms.map Json.str))
+      ("axioms", Json.arr (axioms.map Json.str)),
+      -- What the environment records, however the source said it: `abbrev`, `instance`, `class`.
+      ("reducibility", Json.str ((reprStr (getReducibilityStatusCore finalEnv n)).replace "Lean.ReducibilityStatus." "")),
+      ("instance_priority",
+        match (Meta.instanceExtension.getState finalEnv).instanceNames.find? n with
+        | some e => toJson e.priority
+        | none => Json.null),
+      ("is_class", Json.bool (isClass finalEnv n))
     ]
     items := items.push (nameStr, obj)
   let sorted := items.qsort fun a b => a.1 < b.1

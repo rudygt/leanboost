@@ -277,9 +277,40 @@ class TestProfileAndFidelityWithLean(unittest.TestCase):
         respelled = base_src.replace("by\n  rfl", "rfl").replace("@[simp] theorem foo", "@[ simp ]\ntheorem foo")
         self.assertEqual(violations(respelled), set())
         self.assertEqual(violations(base_src.replace("@[simp] theorem foo", "theorem foo")), {("attrs_changed", "foo")})
-        self.assertEqual(violations(base_src.replace("@[irreducible] def g", "def g")), {("attrs_changed", "g")})
+        self.assertEqual(violations(base_src.replace("@[irreducible] def g", "def g")),
+                         {("attrs_changed", "g"), ("reducibility_changed", "g")})
         self.assertEqual(violations(base_src.replace("attribute [simp] bar\n", "")), {("attribute_commands_changed", None)})
         self.assertEqual(violations(base_src.replace("@[simp] theorem last", "theorem last")), {("attrs_changed", "last")})
+
+    def test_interface_fidelity_rejects_changes_only_the_environment_records(self) -> None:
+        """`abbrev`, `instance` and its priority, `class`, and a private definition's value: none of them is
+        an `@[...]` attribute, and each changes what the file means to the files that import it."""
+        f = self.tmp / "EnvFacts.lean"
+        base_src = (
+            "abbrev A := Nat\n\n"
+            "instance foo : Inhabited Nat := ⟨3⟩\n\n"
+            "instance (priority := low) bar : Inhabited Bool := ⟨true⟩\n\n"
+            "class C (α : Type) where x : α\n\n"
+            "private def k : Nat := by exact 1\n\n"
+            "def pub : Nat := k + 0\n\n"
+            "theorem t (n : Nat) : n = n := by\n  rfl\n"
+        )
+        f.write_text(base_src, encoding="utf-8")
+        base = self.pool.interface(f)
+        self.assertTrue(base["ok"], base)
+
+        def violations(src: str) -> set[tuple[str, str | None]]:
+            f.write_text(src, encoding="utf-8")
+            cand = self.pool.interface(f)
+            self.assertTrue(cand["ok"], cand)
+            return {(v["kind"], v["decl"]) for v in compare_interface(base, cand)["violations"]}
+
+        self.assertEqual(violations(base_src.replace("by\n  rfl", "rfl").replace("by exact 1", "1")), set())
+        self.assertEqual(violations(base_src.replace("abbrev A", "def A")), {("reducibility_changed", "A")})
+        self.assertIn(("instance_changed", "foo"), violations(base_src.replace("instance foo", "def foo")))
+        self.assertEqual(violations(base_src.replace("(priority := low) bar", "bar")), {("instance_changed", "bar")})
+        self.assertIn(("class_changed", "C"), violations(base_src.replace("class C", "structure C")))
+        self.assertEqual(violations(base_src.replace("by exact 1", "by exact 2")), {("private_def_changed", "k")})
 
     def test_attributes_on_a_command_that_expands_to_a_declaration_are_kept(self) -> None:
         # Mathlib's `lemma`: its own command kind, with the same modifiers as `theorem`.

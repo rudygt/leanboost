@@ -25,6 +25,21 @@ def _public_by_name(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
+def _private_by_name(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        d["name"]: d
+        for d in snapshot.get("declarations") or []
+        if d.get("visibility") == "priv"
+    }
+
+
+_ENV_FACTS = (
+    ("reducibility", "reducibility_changed"),
+    ("instance_priority", "instance_changed"),
+    ("is_class", "class_changed"),
+)
+
+
 def compare_interface(
     baseline: dict[str, Any],
     candidate: dict[str, Any],
@@ -82,6 +97,12 @@ def compare_interface(
                 "detail": f"{b.get('attrs')} -> {c.get('attrs')}",
             })
 
+        # What the environment records, however the source said it (`abbrev`, `instance (priority := ...)`,
+        # `class`). Snapshots saved before these fields existed are not compared on them.
+        for key, kind in _ENV_FACTS:
+            if key in b and key in c and b[key] != c[key]:
+                violations.append({"kind": kind, "decl": name, "detail": f"{b[key]} -> {c[key]}"})
+
         base_ax = set(b.get("axioms") or [])
         cand_ax = set(c.get("axioms") or [])
         new_ax = sorted(cand_ax - base_ax)
@@ -98,6 +119,21 @@ def compare_interface(
             "decl": None,
             "detail": f"{baseline.get('attribute_commands')} -> {candidate.get('attribute_commands')}",
         })
+
+    # A private definition's value is part of what the public ones that use it mean.
+    base_priv = _private_by_name(baseline)
+    for name, c in sorted(_private_by_name(candidate).items()):
+        b = base_priv.get(name)
+        if b is None or b.get("kind") == "theorem" or c.get("kind") == "theorem":
+            continue
+        changed = [key for key in ("kind", "level_params", "alpha_type_hash", "value_hash") if c.get(key) != b.get(key)]
+        changed += [key for key, _ in _ENV_FACTS if key in b and key in c and b[key] != c[key]]
+        if changed:
+            violations.append({
+                "kind": "private_def_changed",
+                "decl": name,
+                "detail": f"private {b.get('kind')} changed: {', '.join(changed)}",
+            })
 
     # Never allow `sorryAx` in any declaration (public or private) unless baseline already had it on that decl.
     base_all = {d["name"]: d for d in baseline.get("declarations") or []}
