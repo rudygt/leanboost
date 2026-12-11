@@ -52,6 +52,10 @@ against `--baseline` that:
   definitions that use it would mean something else. Private theorems' proofs may change;
 - no declaration gained new axioms, and `sorryAx` appears only where the baseline had it.
 
+A baseline that failed to elaborate, or that is not a `fidelity` snapshot, fails the check
+(`baseline_invalid`), and `profile` never calls a candidate `pareto-simpler` than a baseline that
+failed. `--save` and `--baseline` must name different files.
+
 Adding or removing `private` helper lemmas passes; `--forbid-added-public` also rejects new
 public declarations. Exit code is `0` on `PASS` and `1` on `FAIL`.
 

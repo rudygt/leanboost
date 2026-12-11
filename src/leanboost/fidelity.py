@@ -50,6 +50,13 @@ def compare_interface(
     """Verify that `candidate` preserves the public semantic interface of `baseline`."""
     violations: list[dict[str, Any]] = []
 
+    # A baseline that failed to elaborate, or is not an interface snapshot, has few or no declarations to
+    # compare: with nothing to compare, every candidate would pass.
+    if not baseline.get("ok") or not isinstance(baseline.get("declarations"), list):
+        detail = (str(baseline.get("error") or "the baseline failed to elaborate") if "declarations" in baseline
+                  else "the baseline is not an interface snapshot")
+        violations.append({"kind": "baseline_invalid", "decl": None, "detail": detail})
+
     if not candidate.get("ok"):
         diags = [d for d in candidate.get("diagnostics") or [] if d.get("severity") == "error"]
         msg = diags[0]["message"] if diags else str(candidate.get("error") or "candidate failed to elaborate")
@@ -230,7 +237,8 @@ def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
     # and heartbeats within +5% of baseline.
     hb_ok = b_hb == 0 or c_hb <= int(b_hb * 1.05)
     simpler = (c_tac < b_tac or c_tok < b_tok) and c_tac <= b_tac and c_tok <= b_tok
-    pareto_simpler = bool(candidate.get("ok")) and simpler and hb_ok and c_warn <= b_warn
+    # Against a baseline that failed to elaborate, "simpler" means nothing.
+    pareto_simpler = bool(baseline.get("ok")) and bool(candidate.get("ok")) and simpler and hb_ok and c_warn <= b_warn
     return {
         "baseline_ms": round(b_ms, 2),
         "candidate_ms": round(c_ms, 2),
@@ -251,9 +259,23 @@ def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
         "delta_lines": c_lines - b_lines,
         "baseline_warnings": b_warn,
         "candidate_warnings": c_warn,
+        "baseline_ok": bool(baseline.get("ok")),
         "pareto_simpler": pareto_simpler,
         "decl_deltas": deltas,
     }
+
+
+def _load_baseline(args: argparse.Namespace, prog: str) -> tuple[bool, dict[str, Any] | None]:
+    """Read `--baseline` before anything is saved: `--save` to the same file would replace it first."""
+    if not args.baseline:
+        return True, None
+    try:
+        if args.save and Path(args.save).resolve() == Path(args.baseline).resolve():
+            raise ValueError("--save and --baseline must be different files")
+        return True, json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return False, None
 
 
 def cli_profile(args: argparse.Namespace) -> int:
@@ -262,7 +284,8 @@ def cli_profile(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
     ok, text = _cli_overlay(args, f, root, "leanboost-profile", save_path=args.save)
-    if not ok:
+    ok_base, base = _load_baseline(args, "leanboost-profile")
+    if not ok or not ok_base:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
@@ -278,8 +301,7 @@ def cli_profile(args: argparse.Namespace) -> int:
         Path(args.save).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     diff: dict[str, Any] | None = None
-    if args.baseline:
-        base = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    if base is not None:
         diff = compare_profile(base, res)
 
     if args.json:
@@ -344,7 +366,8 @@ def cli_fidelity(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
     ok, text = _cli_overlay(args, f, root, "leanboost-fidelity", save_path=args.save)
-    if not ok:
+    ok_base, base = _load_baseline(args, "leanboost-fidelity")
+    if not ok or not ok_base:
         return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
@@ -359,8 +382,7 @@ def cli_fidelity(args: argparse.Namespace) -> int:
     if args.save:
         Path(args.save).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    if args.baseline:
-        base = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+    if base is not None:
         verdict = compare_interface(
             base,
             res,

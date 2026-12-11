@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from leanboost.fidelity import compare_interface, compare_profile
 from leanboost.session import FileSessionPool
+from leanboost.session import main as session_cli
 from leanboost.toolchain import find_lean_sysroot
 
 
@@ -45,6 +48,46 @@ def _decl(
 
 
 class TestCompareInterface(unittest.TestCase):
+    def test_a_baseline_that_failed_or_is_not_a_snapshot_fails_the_comparison(self) -> None:
+        """With no declarations to compare, any candidate would pass."""
+        cand = {"ok": True, "declarations": [_decl("foo")]}
+        failed = {"ok": False, "error": "elaboration failed", "declarations": []}
+        not_a_snapshot = {"ok": True, "commands": [], "total_heartbeats": 1}  # a profile, say
+        for base in (failed, not_a_snapshot):
+            v = compare_interface(base, cand)
+            self.assertFalse(v["ok"], v)
+            self.assertEqual([x["kind"] for x in v["violations"]], ["baseline_invalid"])
+
+    def test_against_a_baseline_that_failed_nothing_is_simpler(self) -> None:
+        base = {"ok": False, "total_tactics": 9, "total_tokens": 90, "total_heartbeats": 100}
+        cand = {"ok": True, "total_tactics": 5, "total_tokens": 50, "total_heartbeats": 100}
+        self.assertFalse(compare_profile(base, cand)["pareto_simpler"])
+        self.assertTrue(compare_profile(dict(base, ok=True), cand)["pareto_simpler"])
+
+    def test_save_and_baseline_on_one_file_are_refused_before_anything_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f, snap = Path(d) / "Foo.lean", Path(d) / "base.json"
+            f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+            baseline = json.dumps({"ok": True, "declarations": [_decl("t")]})
+            snap.write_text(baseline, encoding="utf-8")
+            for cmd in ("fidelity", "profile"):
+                with self.subTest(cmd), patch("leanboost.session.ensure_daemon") as daemon:
+                    rc = session_cli([cmd, str(f), "--root", d, "--save", str(snap), "--baseline", str(snap)])
+                    self.assertEqual(rc, 2)
+                    daemon.assert_not_called()
+                    self.assertEqual(snap.read_text(encoding="utf-8"), baseline)
+
+    def test_with_save_the_candidate_is_still_checked_against_the_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f, base_path, out = Path(d) / "Foo.lean", Path(d) / "base.json", Path(d) / "cand.json"
+            f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+            base_path.write_text(json.dumps({"ok": True, "declarations": [_decl("t"), _decl("u")]}), encoding="utf-8")
+            cand = {"ok": True, "declarations": [_decl("t")]}  # `u` was removed
+            with patch("leanboost.session.ensure_daemon"), patch("leanboost.session._rpc", return_value=cand):
+                rc = session_cli(["fidelity", str(f), "--root", d, "--save", str(out), "--baseline", str(base_path)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out.read_text(encoding="utf-8")), cand)
+
     def test_identical_interface_and_private_helper_addition_pass(self) -> None:
         base = {"ok": True, "declarations": [_decl("foo", axioms=["propext"]), _decl("bar", kind="def", value_hash="v1")]}
         cand = {
