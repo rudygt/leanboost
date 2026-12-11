@@ -57,6 +57,37 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
   candidate. `--parallel` sets how many run at once (default 4, at most 8) and `--timeout`
   the limit per tactic (default 10 s).
 
+## Dry-run overlays (`--content` and `--edits`)
+
+`check`, `goals`, `try`, `try-many`, `profile` and `fidelity` accept a candidate file or patch
+in memory without touching the target file on disk:
+
+```sh
+leanboost-session check MyProject/Foo.lean --content /tmp/candidate.lean
+leanboost-session check MyProject/Foo.lean --edits /tmp/patch.json
+leanboost-session goals MyProject/Foo.lean 42 --edits /tmp/patch.json
+leanboost-session fidelity MyProject/Foo.lean --baseline base.json --edits /tmp/patch.json
+```
+
+Pass `-` to read `--content` or `--edits` from stdin. Because overlays come from a file or stdin
+rather than an inline CLI string, multi-line Lean code needs no shell escaping.
+
+- `--content PATH` evaluates `PATH` (or stdin) in place of `FILE`. `FILE` does not need to exist
+  on disk yet; its path still determines the project root, module name and `leanOptions`.
+- `--edits PATH` reads JSON search/replace edits and applies them sequentially in memory to
+  `FILE`'s text on disk. Both `{"edits": [{"file": "...", "old": "...", "new": "..."}]}` and a
+  bare JSON array `[...]` are accepted; `"file"` is optional, and every `"old"` must be
+  non-empty and match uniquely at its step.
+- Overlays apply to one target file. Passing multiple files to `check` with an overlay, or an
+  edit whose `"file"` names another file, exits 2 (cross-file edits that change an imported
+  module still need to be written and built on disk so Lean can load its `.olean`).
+- `check --fix` is rejected with an overlay (exit 2), and `LEANBOOST_CHECK_FIX=1` is ignored so
+  dry-run checks never edit disk.
+- From Python or the daemon JSON-RPC socket, pass `text="..."` to `check`, `goals`, `try_tactic`
+  (`try`), `try_many`, `profile`, `interface` or `statement_key`. The worker caches up to three
+  recent versions per file, so speculative candidates share prefix checkpoints with the copy on
+  disk without evicting it.
+
 ## `native`
 
 `leanboost-session native` builds Mathlib's tactics as native code once per Mathlib version

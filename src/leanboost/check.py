@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import autofix
-from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon
+from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon, load_overlay_text
 
 MAX_SUGGESTED = 4  # unknown names per run that get suggestions
 
@@ -36,9 +36,12 @@ def _relative(root: Path | None, file: Path) -> str:
     return str(file)
 
 
-def _check(sock: Path, file: Path, timeout: float) -> dict[str, Any]:
+def _check(sock: Path, file: Path, timeout: float, *, text: str | None = None) -> dict[str, Any]:
+    req: dict[str, Any] = {"op": "check", "file_path": str(file), "timeout": timeout}
+    if text is not None:
+        req["text"] = text
     try:
-        return _rpc(sock, {"op": "check", "file_path": str(file), "timeout": timeout}, timeout=timeout + 30.0)
+        return _rpc(sock, req, timeout=timeout + 30.0)
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": f"session unavailable ({exc})"}
 
@@ -103,12 +106,30 @@ def cli_check(args: argparse.Namespace) -> int:
     from .lemmas import package_name, store_path
 
     files = [Path(f).resolve() for f in args.files]
-    missing = [str(f) for f in files if not f.is_file()]
-    if missing:
-        print(f"leanboost-check: no such file: {', '.join(missing)}", file=sys.stderr)
-        return 2
-    fix = args.fix if args.fix is not None else os.environ.get("LEANBOOST_CHECK_FIX") == "1"
+    content_path = getattr(args, "content", None)
+    edits_path = getattr(args, "edits", None)
+    has_overlay = content_path is not None or edits_path is not None
+    if has_overlay:
+        if len(files) != 1:
+            print("leanboost-check: --content and --edits require a single target file", file=sys.stderr)
+            return 2
+        if args.fix is True:
+            print("leanboost-check: --fix cannot be used with --content or --edits", file=sys.stderr)
+            return 2
+    if content_path is None:
+        missing = [str(f) for f in files if not f.is_file()]
+        if missing:
+            print(f"leanboost-check: no such file: {', '.join(missing)}", file=sys.stderr)
+            return 2
+    fix = False if has_overlay else (args.fix if args.fix is not None else os.environ.get("LEANBOOST_CHECK_FIX") == "1")
     root = _resolve_root(args.root, files[0])
+    overlay_text: str | None = None
+    if has_overlay:
+        try:
+            overlay_text = load_overlay_text(files[0], content_path=content_path, edits_path=edits_path, root=root)
+        except (OSError, ValueError) as exc:
+            print(f"leanboost-check: {exc}", file=sys.stderr)
+            return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     if args.no_start:
         sock = sdir / "session.sock"
@@ -133,7 +154,7 @@ def cli_check(args: argparse.Namespace) -> int:
     for f in files:
         rel = _relative(root, f)
         started = time.monotonic()
-        res = _check(sock, f, args.timeout)
+        res = _check(sock, f, args.timeout, text=overlay_text) if overlay_text is not None else _check(sock, f, args.timeout)
         fixes: list[str] = []
         kept = False
         if fix and res.get("diagnostics") and res.get("status") != "timeout":

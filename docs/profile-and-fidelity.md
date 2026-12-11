@@ -48,3 +48,7 @@ type hashes, non-theorem (`def`) body hash, attributes, and transitive kernel ax
 
 Adding or removing `private` helper lemmas passes; `--forbid-added-public` also rejects new
 public declarations. Exit code is `0` on `PASS` and `1` on `FAIL`.
+
+Both `profile` and `fidelity` also accept `--content` and `--edits`
+([Dry-run overlays](sessions.md#dry-run-overlays---content-and---edits)) to evaluate a candidate
+against `--baseline` without modifying the file on disk.

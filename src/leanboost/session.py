@@ -192,9 +192,12 @@ def import_spec(
     return name, all_, public or not is_module, meta
 
 
-def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, Any]:
+def extract_header_info(
+    file_path: Path, root: Path | None = None, *, text: str | None = None
+) -> dict[str, Any]:
     """Extract exact header source through the last `import` line, module name, and header key."""
-    text = file_path.read_text(encoding="utf-8")
+    if text is None:
+        text = file_path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
     imports: list[str] = []
     import_specs: list[tuple[str, bool, bool, bool]] = []
@@ -243,6 +246,89 @@ def extract_header_info(file_path: Path, root: Path | None = None) -> dict[str, 
         "rel_path": rel_path,
         "module_name": mod_name,
     }
+
+
+def apply_edits(
+    base_text: str,
+    edits: list[dict[str, Any]],
+    *,
+    target: Path | None = None,
+    root: Path | None = None,
+) -> str:
+    """Apply exact-match search/replace edits to `base_text` in memory.
+
+    Each entry is ``{"old": str, "new": str}`` with an optional ``"file"`` path. When ``"file"`` and
+    ``target`` are given, the entry must resolve to ``target``: in-memory overlays apply to one file
+    (cross-file edits require building the imported module on disk). Every ``old`` string must be
+    non-empty and occur exactly once in the text at its step in the sequence."""
+    target_resolved = target.resolve() if target is not None else None
+    text = base_text
+    for idx, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict):
+            raise ValueError(f"edit #{idx} must be an object with 'old' and 'new' strings")
+        raw_file = edit.get("file")
+        if raw_file is not None:
+            if not isinstance(raw_file, str) or not raw_file:
+                raise ValueError(f"edit #{idx}: 'file' must be a non-empty string")
+            if target_resolved is not None:
+                ef = Path(raw_file)
+                candidates = [ef.resolve()] if ef.is_absolute() else [
+                    *([(root / ef).resolve()] if root is not None else []),
+                    (Path.cwd() / ef).resolve(),
+                ]
+                if target_resolved not in candidates:
+                    raise ValueError(
+                        f"edit #{idx} targets {raw_file!r}, not {target}; "
+                        "in-memory --edits supports one target file (cross-file edits require building on disk)"
+                    )
+        old, new = edit.get("old"), edit.get("new")
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError(f"edit #{idx} must have string 'old' and 'new' fields")
+        if not old:
+            raise ValueError(f"edit #{idx}: 'old' must be non-empty")
+        hits = text.count(old)
+        if hits == 0:
+            raise ValueError(f"edit #{idx}: 'old' text not found in {target or 'input'}")
+        if hits > 1:
+            raise ValueError(f"edit #{idx}: 'old' text matched {hits} times in {target or 'input'} (must be unique)")
+        text = text.replace(old, new, 1)
+    return text
+
+
+def load_overlay_text(
+    target: Path,
+    *,
+    content_path: str | None = None,
+    edits_path: str | None = None,
+    root: Path | None = None,
+) -> str | None:
+    """Resolve dry-run overlay text from `--content PATH` or `--edits PATH` (`-` reads stdin).
+
+    Returns ``None`` when neither option is set. Raises ``OSError`` or ``ValueError`` on bad input."""
+    if content_path is not None and edits_path is not None:
+        raise ValueError("--content and --edits cannot be used together")
+    if content_path is not None:
+        if content_path == "-":
+            return sys.stdin.read()
+        return Path(content_path).read_text(encoding="utf-8")
+    if edits_path is not None:
+        if not target.is_file():
+            raise FileNotFoundError(f"no such file: {target}")
+        raw = sys.stdin.read() if edits_path == "-" else Path(edits_path).read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {edits_path}: {exc}") from exc
+        if isinstance(parsed, dict):
+            edits = parsed.get("edits")
+        elif isinstance(parsed, list):
+            edits = parsed
+        else:
+            edits = None
+        if not isinstance(edits, list):
+            raise ValueError(f"{edits_path} must be a JSON array of edits or an object with an 'edits' array")
+        return apply_edits(target.read_text(encoding="utf-8"), edits, target=target, root=root)
+    return None
 
 
 NATIVE_HINT = (
@@ -383,8 +469,9 @@ class FileSessionPool:
     ) -> tuple[dict[str, Any], Worker, dict[str, Any], bool]:
         """`payload` run on `p`'s worker, again on a fresh one if the file's header changed under it: the result,
         the worker, the file's header info, and whether the request was the worker's first."""
+        text = payload.get("text")
         for restart in (force_restart, True):
-            info = extract_header_info(p, self.root)
+            info = extract_header_info(p, self.root, text=text)
             with self._lease_file(info, restart=restart) as lease:
                 req = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"], max_files=MAX_FILES)
                 res = lease.worker.execute(req, timeout=timeout)
@@ -485,7 +572,9 @@ class FileSessionPool:
             self._reflog_cache = (stamp, ns)
         return ns
 
-    def _stale_imports(self, p: Path) -> tuple[dict[str, str], dict[str, tuple[Any, ...]]]:
+    def _stale_imports(
+        self, p: Path, *, imports: tuple[str, ...] | None = None
+    ) -> tuple[dict[str, str], dict[str, tuple[Any, ...]]]:
         """This package's modules that `p` imports, directly or not, whose `.olean` Lake must rebuild or confirm.
 
         Lean loads an import's `.olean` without comparing it with the source, so after an edit to an
@@ -553,7 +642,7 @@ class FileSessionPool:
                         stale[module] = _MOVED
             return is_affected
 
-        for m in self._imports_of(p):
+        for m in (self._imports_of(p) if imports is None else imports):
             if self._own_source(m) is not None:
                 visit(m)
         return dict(sorted(stale.items())), fingerprints
@@ -578,7 +667,9 @@ class FileSessionPool:
         except OSError as exc:
             return False, str(exc)
 
-    def _restoring_imports(self, p: Path, run: Any, timeout: float, *, diagnostics: bool = False) -> dict[str, Any]:
+    def _restoring_imports(
+        self, p: Path, run: Any, timeout: float, *, diagnostics: bool = False, text: str | None = None
+    ) -> dict[str, Any]:
         """Run `run(force_restart)` against up-to-date imports, or say plainly that they could not be built.
 
         Imports of this package whose `.olean` predates an edit or the checkout's last move are built
@@ -587,7 +678,12 @@ class FileSessionPool:
         and the run is repeated. Either build takes every import of `p` whose source is in this
         checkout, since Lean names only the first `.olean` it cannot load, and Lake restores or rebuilds the
         outputs of those imports and of their own imports in one pass."""
-        own = [m for m in self._imports_of(p) if self._own_source(m) is not None]
+        if text is None:
+            direct = self._imports_of(p)
+        else:
+            hdr = extract_header_info(p, self.root, text=text)
+            direct = hdr["imports"] if hdr["has_explicit_imports"] else ()
+        own = [m for m in direct if self._own_source(m) is not None]
         built: list[str] = []
         took = 0.0
 
@@ -610,13 +706,13 @@ class FileSessionPool:
                 ]
             return failed
 
-        stale, before = self._stale_imports(p)
+        stale, before = self._stale_imports(p, imports=direct)
         force_restart = False
         if stale:
-            rel = {"rel_path": extract_header_info(p, self.root)["rel_path"]}
+            rel = {"rel_path": extract_header_info(p, self.root, text=text)["rel_path"]}
             if failed := build(sorted({*stale, *own}), stale, rel):
                 return failed
-            _, after = self._stale_imports(p)
+            _, after = self._stale_imports(p, imports=direct)
             self._confirmed.update(after)
             # A rebuilt `.olean` may be a transitive import, which the warm header's key does not see.
             force_restart = after != before
@@ -630,11 +726,14 @@ class FileSessionPool:
             res["build_s"] = round(took, 2)
         return res
 
-    def check(self, file_path: Path, *, timeout: float = 300.0) -> dict[str, Any]:
+    def check(self, file_path: Path, *, timeout: float = 300.0, text: str | None = None) -> dict[str, Any]:
         p = file_path.resolve()
+        payload: dict[str, Any] = {"op": "check", "file_path": str(p)}
+        if text is not None:
+            payload["text"] = text
 
         def run(force_restart: bool) -> dict[str, Any]:
-            res, w, info, cold = self._run_on_file(p, {"op": "check", "file_path": str(p)}, timeout, force_restart)
+            res, w, info, cold = self._run_on_file(p, payload, timeout, force_restart)
             res["rel_path"] = info["rel_path"]
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
@@ -644,7 +743,7 @@ class FileSessionPool:
                 res["hint"] = "\n".join(hints)  # once per worker start, not on every check
             return res
 
-        return self._restoring_imports(p, run, timeout, diagnostics=True)
+        return self._restoring_imports(p, run, timeout, diagnostics=True, text=text)
 
     def _execute(self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool) -> dict[str, Any]:
         res, w, info, cold = self._run_on_file(p, payload, timeout, force_restart)
@@ -654,7 +753,9 @@ class FileSessionPool:
             res["header_errors"] = header_errors
         return res
 
-    def goals(self, file_path: Path, line: int, *, col: int | None = None, timeout: float = 60.0) -> dict[str, Any]:
+    def goals(
+        self, file_path: Path, line: int, *, col: int | None = None, timeout: float = 60.0, text: str | None = None
+    ) -> dict[str, Any]:
         p = file_path.resolve()
         payload: dict[str, Any] = {
             "op": "goals",
@@ -663,7 +764,9 @@ class FileSessionPool:
         }
         if col is not None:
             payload["col"] = int(col)
-        return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
+        if text is not None:
+            payload["text"] = text
+        return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
 
     def try_tactic(
         self,
@@ -673,6 +776,7 @@ class FileSessionPool:
         *,
         col: int | None = None,
         timeout: float = 10.0,
+        text: str | None = None,
     ) -> dict[str, Any]:
         p = file_path.resolve()
         payload: dict[str, Any] = {
@@ -683,7 +787,9 @@ class FileSessionPool:
         }
         if col is not None:
             payload["col"] = int(col)
-        return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout)
+        if text is not None:
+            payload["text"] = text
+        return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
 
     def try_many(
         self,
@@ -695,6 +801,7 @@ class FileSessionPool:
         timeout: float = 10.0,
         stop_on_proved: bool = True,
         max_parallel: int = 4,
+        text: str | None = None,
     ) -> dict[str, Any]:
         """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`."""
         p = file_path.resolve()
@@ -713,22 +820,30 @@ class FileSessionPool:
         }
         if col is not None:
             payload["col"] = int(col)
+        if text is not None:
+            payload["text"] = text
         return self._restoring_imports(
-            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout
+            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout, text=text
         )
 
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 300.0) -> dict[str, Any]:
+    def profile(
+        self, file_path: Path, *, fresh: bool = False, timeout: float = 300.0, text: str | None = None
+    ) -> dict[str, Any]:
         p = file_path.resolve()
         payload: dict[str, Any] = {"op": "profile", "file_path": str(p), "fresh": bool(fresh)}
+        if text is not None:
+            payload["text"] = text
         return self._restoring_imports(
-            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True
+            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True, text=text
         )
 
-    def interface(self, file_path: Path, *, timeout: float = 300.0) -> dict[str, Any]:
+    def interface(self, file_path: Path, *, timeout: float = 300.0, text: str | None = None) -> dict[str, Any]:
         p = file_path.resolve()
         payload: dict[str, Any] = {"op": "interface", "file_path": str(p)}
+        if text is not None:
+            payload["text"] = text
         return self._restoring_imports(
-            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True
+            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True, text=text
         )
 
     def statement_key(
@@ -739,6 +854,7 @@ class FileSessionPool:
         opens: tuple[str, ...] = (),
         file_path: Path | None = None,
         timeout: float = 60.0,
+        text: str | None = None,
     ) -> dict[str, Any]:
         """The `NormStmtExpr` key of `statement` elaborated against `imports` (`norm_key`, the key the lemma
         store gives a theorem) and its keys under every order of its universe parameters
@@ -746,10 +862,10 @@ class FileSessionPool:
         when `file_path` is a `module` file, boots a module worker so `importArts` omits `.olean.private`
         and subsequent `check` calls share the same parent. When the imports alone do not elaborate the
         statement (it mentions a declaration of `file_path` itself), it is elaborated again after the
-        whole of `file_path` as it is on disk: the worker brings its checkpoints of the file up to date,
-        as a check would, first."""
-        p = file_path.resolve() if file_path is not None and file_path.is_file() else None
-        info = extract_header_info(p, self.root) if p is not None else None
+        whole of `file_path` (or `text`, when supplied): the worker brings its checkpoints of the file up
+        to date, as a check would, first."""
+        p = file_path.resolve() if file_path is not None and (text is not None or file_path.is_file()) else None
+        info = extract_header_info(p, self.root, text=text) if p is not None else None
         sysroot, lean_path = self._resolve_context(imports)
 
         imports_sig = self._imports_sig(sysroot, lean_path, imports)
@@ -791,7 +907,10 @@ class FileSessionPool:
                                   for d in res.get("diagnostics") or [])
                 if not res.get("ok") and p is not None and info is not None and not parse_error:
                     # The file's own worker, as a check uses: another with the same imports may differ in header.
-                    in_file = self._execute(p, {"op": "lookup", "src": src, "file_path": str(p)}, timeout, restart_file)
+                    in_file_payload: dict[str, Any] = {"op": "lookup", "src": src, "file_path": str(p)}
+                    if text is not None:
+                        in_file_payload["text"] = text
+                    in_file = self._execute(p, in_file_payload, timeout, restart_file)
                     restart_file = False
                     if in_file.get("ok"):
                         res = in_file
@@ -818,7 +937,7 @@ class FileSessionPool:
             return out
 
         if p is not None:
-            return self._restoring_imports(p, run, timeout)
+            return self._restoring_imports(p, run, timeout, text=text)
         return run(False)
 
     def status(self) -> dict[str, Any]:
@@ -1014,6 +1133,9 @@ def serve_daemon(
                 last_activity[0] = time.monotonic()
                 req = json.loads(raw.decode("utf-8"))
                 op = req.get("op")
+                text = req.get("text")
+                if text is not None and not isinstance(text, str):
+                    raise ValueError("text must be a string")
                 if op == "ping":
                     res: dict[str, Any] = {
                         "ok": True,
@@ -1029,13 +1151,14 @@ def serve_daemon(
                     stop_event.set()
                     return
                 elif op == "check":
-                    res = pool.check(Path(req["file_path"]), timeout=float(req.get("timeout", 300.0)))
+                    res = pool.check(Path(req["file_path"]), timeout=float(req.get("timeout", 300.0)), text=text)
                 elif op == "goals":
                     res = pool.goals(
                         Path(req["file_path"]),
                         int(req["line"]),
                         col=int(req["col"]) if req.get("col") is not None else None,
                         timeout=float(req.get("timeout", 60.0)),
+                        text=text,
                     )
                 elif op == "try":
                     res = pool.try_tactic(
@@ -1044,6 +1167,7 @@ def serve_daemon(
                         str(req["tactic"]),
                         col=int(req["col"]) if req.get("col") is not None else None,
                         timeout=float(req.get("timeout", 10.0)),
+                        text=text,
                     )
                 elif op == "try_many":
                     res = pool.try_many(
@@ -1054,17 +1178,20 @@ def serve_daemon(
                         timeout=float(req.get("timeout", 10.0)),
                         stop_on_proved=bool(req.get("stop_on_proved", True)),
                         max_parallel=int(req.get("max_parallel", 4)),
+                        text=text,
                     )
                 elif op == "profile":
                     res = pool.profile(
                         Path(req["file_path"]),
                         fresh=bool(req.get("fresh", False)),
                         timeout=float(req.get("timeout", 300.0)),
+                        text=text,
                     )
                 elif op == "interface":
                     res = pool.interface(
                         Path(req["file_path"]),
                         timeout=float(req.get("timeout", 300.0)),
+                        text=text,
                     )
                 elif op == "statement_key":
                     fp = Path(req["file_path"]) if req.get("file_path") else None
@@ -1074,6 +1201,7 @@ def serve_daemon(
                         opens=tuple(req.get("opens") or ()),
                         file_path=fp,
                         timeout=float(req.get("timeout", 60.0)),
+                        text=text,
                     )
                 else:
                     res = {"ok": False, "error": f"Unknown op: {op!r}"}
@@ -1235,23 +1363,43 @@ def cli_native(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cli_overlay(args: argparse.Namespace, f: Path, root: Path | None, prog: str) -> tuple[bool, str | None]:
+    """Load `--content` / `--edits` for a CLI command; returns `(ok, text)`."""
+    content_path = getattr(args, "content", None)
+    edits_path = getattr(args, "edits", None)
+    if content_path is None and not f.is_file():
+        print(f"{prog}: no such file: {args.file}", file=sys.stderr)
+        return False, None
+    try:
+        text = load_overlay_text(f, content_path=content_path, edits_path=edits_path, root=root)
+    except (OSError, ValueError) as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return False, None
+    return True, text
+
+
 def cli_goals(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
-    if not f.is_file():
-        print(f"leanboost-goals: no such file: {args.file}", file=sys.stderr)
-        return 2
     root = _resolve_root(args.root, f)
+    ok, text = _cli_overlay(args, f, root, "leanboost-goals")
+    if not ok:
+        return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
         sock = ensure_daemon(sdir, root)
     except ConnectionError as exc:
         print(f"leanboost-goals: {exc}", file=sys.stderr)
         return 3
-    res = _rpc(
-        sock,
-        {"op": "goals", "file_path": str(f), "line": args.line, "col": args.col, "timeout": args.timeout},
-        timeout=args.timeout + 30.0,
-    )
+    req: dict[str, Any] = {
+        "op": "goals",
+        "file_path": str(f),
+        "line": args.line,
+        "col": args.col,
+        "timeout": args.timeout,
+    }
+    if text is not None:
+        req["text"] = text
+    res = _rpc(sock, req, timeout=args.timeout + 30.0)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1279,28 +1427,27 @@ def cli_goals(args: argparse.Namespace) -> int:
 
 def cli_try(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
-    if not f.is_file():
-        print(f"leanboost-try: no such file: {args.file}", file=sys.stderr)
-        return 2
     root = _resolve_root(args.root, f)
+    ok, text = _cli_overlay(args, f, root, "leanboost-try")
+    if not ok:
+        return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
         sock = ensure_daemon(sdir, root)
     except ConnectionError as exc:
         print(f"leanboost-try: {exc}", file=sys.stderr)
         return 3
-    res = _rpc(
-        sock,
-        {
-            "op": "try",
-            "file_path": str(f),
-            "line": args.line,
-            "col": args.col,
-            "tactic": args.tactic,
-            "timeout": args.timeout,
-        },
-        timeout=args.timeout + 30.0,
-    )
+    req: dict[str, Any] = {
+        "op": "try",
+        "file_path": str(f),
+        "line": args.line,
+        "col": args.col,
+        "tactic": args.tactic,
+        "timeout": args.timeout,
+    }
+    if text is not None:
+        req["text"] = text
+    res = _rpc(sock, req, timeout=args.timeout + 30.0)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1331,10 +1478,10 @@ def cli_try(args: argparse.Namespace) -> int:
 
 def cli_try_many(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
-    if not f.is_file():
-        print(f"leanboost-try-many: no such file: {args.file}", file=sys.stderr)
-        return 2
     root = _resolve_root(args.root, f)
+    ok, text = _cli_overlay(args, f, root, "leanboost-try-many")
+    if not ok:
+        return 2
     sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
     try:
         sock = ensure_daemon(sdir, root)
@@ -1344,20 +1491,19 @@ def cli_try_many(args: argparse.Namespace) -> int:
     par = max(1, min(8, int(args.parallel)))
     batches = max(1, (len(args.tactics) + par - 1) // par)
     rpc_timeout = min(300.0, float(args.timeout) * batches + 40.0)
-    res = _rpc(
-        sock,
-        {
-            "op": "try_many",
-            "file_path": str(f),
-            "line": args.line,
-            "col": args.col,
-            "tactics": list(args.tactics),
-            "timeout": args.timeout,
-            "stop_on_proved": not bool(args.all),
-            "max_parallel": par,
-        },
-        timeout=rpc_timeout,
-    )
+    req: dict[str, Any] = {
+        "op": "try_many",
+        "file_path": str(f),
+        "line": args.line,
+        "col": args.col,
+        "tactics": list(args.tactics),
+        "timeout": args.timeout,
+        "stop_on_proved": not bool(args.all),
+        "max_parallel": par,
+    }
+    if text is not None:
+        req["text"] = text
+    res = _rpc(sock, req, timeout=rpc_timeout)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1387,6 +1533,20 @@ def cli_try_many(args: argparse.Namespace) -> int:
                 extra = f": {str(msg).splitlines()[0][:100]}"
         print(f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}")
     return 0 if res.get("ok") else 1
+
+
+def _add_overlay_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_mutually_exclusive_group()
+    g.add_argument(
+        "--content",
+        default=None,
+        help="evaluate this file's text (or `-` for stdin) in memory instead of reading the target from disk",
+    )
+    g.add_argument(
+        "--edits",
+        default=None,
+        help="apply JSON search/replace edits from this file (or `-` for stdin) in memory without modifying disk",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1431,6 +1591,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--no-fix", dest="fix", action="store_false")
     p_check.add_argument("--no-start", action="store_true",
                          help="use only a running session daemon; exit 3 if there is none")
+    _add_overlay_args(p_check)
 
     p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
     p_goals.add_argument("file")
@@ -1440,6 +1601,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_goals.add_argument("--session-dir", default=None)
     p_goals.add_argument("--timeout", type=float, default=60.0)
     p_goals.add_argument("--json", action="store_true")
+    _add_overlay_args(p_goals)
 
     p_try = sub.add_parser("try", help="Try a tactic at <file> <line> in an isolated forked child without editing <file>")
     p_try.add_argument("file")
@@ -1450,6 +1612,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_try.add_argument("--root", default=None)
     p_try.add_argument("--session-dir", default=None)
     p_try.add_argument("--json", action="store_true")
+    _add_overlay_args(p_try)
 
     p_try_many = sub.add_parser(
         "try-many",
@@ -1465,6 +1628,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_try_many.add_argument("--root", default=None)
     p_try_many.add_argument("--session-dir", default=None)
     p_try_many.add_argument("--json", action="store_true")
+    _add_overlay_args(p_try_many)
 
     p_profile = sub.add_parser("profile", help="Per-command elaboration time and deterministic heartbeats")
     p_profile.add_argument("file")
@@ -1478,6 +1642,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_profile.add_argument("--root", default=None)
     p_profile.add_argument("--session-dir", default=None)
     p_profile.add_argument("--json", action="store_true")
+    _add_overlay_args(p_profile)
 
     p_fidelity = sub.add_parser("fidelity", help="Snapshot or verify a file's public semantic interface and axioms")
     p_fidelity.add_argument("file")
@@ -1489,6 +1654,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fidelity.add_argument("--root", default=None)
     p_fidelity.add_argument("--session-dir", default=None)
     p_fidelity.add_argument("--json", action="store_true")
+    _add_overlay_args(p_fidelity)
 
     p_remote = sub.add_parser("remote", help="Manage an SSH-forwarded remote execution server (setup, status, stop, tunnel)")
     p_remote.add_argument("remote_cmd", choices=("setup", "status", "stop", "tunnel"))
