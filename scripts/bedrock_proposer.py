@@ -38,6 +38,9 @@ Mathlib, as the request describes. A checker compiles your rewrite in place of t
 it if it fails to compile, adds warnings, changes the statement (name, binders, type), changes the value \
 of a non-theorem definition, or uses new axioms, `sorry` or `native_decide`.
 
+The whole file comes first, for its definitions, lemmas and notation; the request after it names the \
+command to rewrite.
+
 Reply with exactly one ```lean code block holding the complete replacement for the whole command, \
 statement included, and nothing after it. If you see no rewrite that meets the objective, reply with the \
 single word NONE."""
@@ -61,6 +64,19 @@ def worst_case(prompt_chars: int, max_tokens: int, prices: dict[str, float]) -> 
     return (prompt_chars / 2 * max(prices["in"], prices["cache_write"]) + max_tokens * prices["out"]) / 1_000_000
 
 
+def file_context(path: str | None, max_chars: int) -> str:
+    """The current file, for its local definitions and lemmas; when longer than `max_chars`, its last
+    `max_chars` characters. Placed before the request and cached, so later attempts on the same file
+    version reread it at the cache price."""
+    if not path or max_chars <= 0:
+        return ""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    return text[-max_chars:]
+
+
 def lean_block(text: str) -> str | None:
     """The last fenced code block of `text`, or None when the reply has none or declines."""
     blocks = re.findall(r"```(?:lean4?|)\s*\n(.*?)```", text, flags=re.S)
@@ -77,6 +93,8 @@ def main() -> int:
     ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"))
     ap.add_argument("--max-tokens", type=int, default=16000)
     ap.add_argument("--region", default=None)
+    ap.add_argument("--context-chars", type=int, default=150_000,
+                    help="how much of the file to send ahead of the request (0: none)")
     ap.add_argument("--price-in", type=float, default=4.0)
     ap.add_argument("--price-out", type=float, default=20.0)
     ap.add_argument("--price-cache-write", type=float, default=5.0)
@@ -87,8 +105,9 @@ def main() -> int:
 
     ctx = json.load(sys.stdin)
     prompt = ctx["prompt"]
+    context = file_context(ctx.get("file_path"), args.context_chars)
     spent = ledger_spent(args.ledger)
-    worst = worst_case(len(SYSTEM) + len(prompt), args.max_tokens, prices)
+    worst = worst_case(len(SYSTEM) + len(context) + len(prompt), args.max_tokens, prices)
     if spent + worst > args.budget_usd:
         print(f"budget: ${spent:.2f} of ${args.budget_usd:.2f} spent; this call could cost up to ${worst:.2f}",
               file=sys.stderr)
@@ -104,13 +123,18 @@ def main() -> int:
         "file": ctx.get("file_path"), "target": ctx.get("target_decl"), "attempt": ctx.get("attempt"),
         "model": args.model, "effort": args.effort,
     }
+    content: list[dict[str, Any]] = []
+    if context:
+        content.append({"type": "text", "text": f"The file:\n```lean\n{context}\n```",
+                        "cache_control": {"type": "ephemeral"}})
+    content.append({"type": "text", "text": prompt})
     try:
         resp = client.messages.create(
             model=args.model,
             max_tokens=args.max_tokens,
             system=SYSTEM,
             output_config={"effort": args.effort},
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "user", "content": content}],
         )
     except anthropic.APIStatusError as exc:
         record.update(error=f"{exc.status_code}: {exc.message}", seconds=round(time.perf_counter() - t0, 1), cost_usd=0)

@@ -37,6 +37,15 @@ class TestBedrockProposer(unittest.TestCase):
     def test_the_worst_case_covers_a_full_length_reply(self) -> None:
         self.assertGreaterEqual(proposer.worst_case(4000, 16000, PRICES), 16000 * 20.0 / 1e6)
 
+    def test_the_file_context_keeps_the_end_of_a_long_file(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "A.lean"
+            f.write_text("a" * 10 + "b" * 10, encoding="utf-8")
+            self.assertEqual(proposer.file_context(str(f), 100), "a" * 10 + "b" * 10)
+            self.assertEqual(proposer.file_context(str(f), 10), "b" * 10)
+            self.assertEqual(proposer.file_context(str(f), 0), "")
+            self.assertEqual(proposer.file_context(str(Path(d) / "missing.lean"), 100), "")
+
     def test_the_last_lean_block_is_the_rewrite_and_none_declines(self) -> None:
         reply = "Here:\n```lean\ntheorem a : True := by\n  trivial\n```\nor better:\n```lean\ntheorem a : True := trivial\n```\n"
         self.assertEqual(proposer.lean_block(reply), "theorem a : True := trivial\n")

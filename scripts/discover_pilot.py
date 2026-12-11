@@ -36,7 +36,7 @@ from bedrock_proposer import ledger_spent  # noqa: E402
 from leanboost.session import _rpc, ensure_daemon  # noqa: E402
 
 CLK_TCK = os.sysconf("SC_CLK_TCK")
-MIN_CALL_USD = 0.35  # a little over one call's worst case at the default prices and --max-tokens
+MIN_CALL_USD = 0.75  # about one call's worst case with a 150 KB file ahead of the request, at the default prices
 
 
 def process_tree(root_pid: int) -> list[int]:
