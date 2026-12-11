@@ -695,6 +695,43 @@ class TestFileSession(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
 
+    def test_the_interface_after_proof_edits_reuses_later_commands_and_reports_current_axioms(self) -> None:
+        """After a proof edit the interface reuses the later commands, whose states still hold the old proof,
+        and still reports each theorem's current axioms, through the theorems that use the edited one. A second
+        edit further down, made on those reused states, keeps the axioms of both edits."""
+        f = self.tmp / "InterfaceSplice.lean"
+        base = (
+            "axiom myAx : True\n\n"
+            "theorem a1 : True := True.intro\n\n"
+            "theorem a2 : True := a1\n\n"
+            "theorem a3 (n : Nat) : 0 + n = n := Nat.zero_add n\n\n"
+            "theorem a4 : True := (fun _ _ => trivial) a2 (a3 0)\n\n"
+            "theorem a5 : True := trivial\n"
+        )
+
+        def axioms(iface: dict) -> dict[str, list[str]]:
+            self.assertTrue(iface.get("ok"), iface)
+            return {d["name"]: d["axioms"] for d in iface["declarations"] if d["name"].startswith("a")}
+
+        f.write_text(base, encoding="utf-8")
+        self.assertEqual(axioms(self.pool.interface(f)), {"a1": [], "a2": [], "a3": [], "a4": [], "a5": []})
+
+        first = base.replace("a1 : True := True.intro", "a1 : True := Classical.choice ⟨True.intro⟩")
+        f.write_text(first, encoding="utf-8")
+        self.assertGreaterEqual(self.pool.check(f).get("reused_cmds", 0), 1)
+        res = self.pool.interface(f)
+        self.assertEqual(res.get("added_cmds"), 0, res)  # every command's state is reused
+        choice = ["Classical.choice"]
+        self.assertEqual(axioms(res), {"a1": choice, "a2": choice, "a3": [], "a4": choice, "a5": []})
+
+        second = first.replace(":= Nat.zero_add n", ":= (fun _ => Nat.zero_add n) myAx")
+        f.write_text(second, encoding="utf-8")
+        self.assertGreaterEqual(self.pool.check(f).get("reused_cmds", 0), 1)
+        res = self.pool.interface(f)
+        self.assertEqual(res.get("added_cmds"), 0, res)
+        both = ["Classical.choice", "myAx"]
+        self.assertEqual(axioms(res), {"a1": choice, "a2": choice, "a3": ["myAx"], "a4": both, "a5": []})
+
     def _reused_after_proof_edit(self, name: str) -> tuple[Path, str, int]:
         """Check three theorems, then edit the first proof: the check reuses the later commands, whose
         states still hold the old proof. Returns the file, its text and the number of reused commands."""

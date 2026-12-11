@@ -934,16 +934,79 @@ through the statement-only stubs that a `module` file imports theorems as. -/
 def declAxioms (env : Environment) (n : Name) : Array String :=
   (Id.run ((collectAxioms n : StateM Environment (Array Name)).run' env)).map toString |>.qsort (· < ·)
 
-def extractInterface (baseEnv finalEnv : Environment) (attrsOf : Std.HashMap String (Array String)) :
-    Array Json := Id.run do
+/-- The state right after the command that declared `c`, given the state after each command of the file in
+order: the first of `envs` holding `c`. A command only adds constants, so bisection finds it. -/
+def declaringEnv? (envs : Array Environment) (c : Name) : Option Environment := Id.run do
+  if !(envs.back?.any (·.contains c)) then
+    return none
+  let mut lo := 0
+  let mut hi := envs.size - 1  -- `envs[hi]` holds `c`
+  while lo < hi do
+    let mid := (lo + hi) / 2
+    if envs[mid]?.any (·.contains c) then hi := mid else lo := mid + 1
+  return envs[hi]?
+
+/-- `c` as the command that declared it left it (`declaringEnv?`).
+
+After a proof-only edit, the states after the edited command are reused from before the edit
+(`spliceAfterProofEdit`), so the final state may hold the edited theorem's earlier proof. A command's own
+constants are current in the state it produced: a reused command is byte-identical and blind to proofs, so it
+declares what it declared before. -/
+def fileConstant? (envs : Array Environment) (c : Name) : Option ConstantInfo :=
+  (declaringEnv? envs c).bind (·.toKernelEnv.find? c)
+
+/-- The axioms `n` depends on, as `collectAxioms` finds them (every axiom reachable through types, values and
+an inductive's constructors), with each constant of the file read by `fileConstant?`. An imported constant's
+axioms are what its module recorded (`declAxioms`), kept in `imported` across calls. -/
+def fileDeclAxioms (baseEnv : Environment) (envs : Array Environment) (imported : Std.HashMap Name (Array String))
+    (n : Name) : Array String × Std.HashMap Name (Array String) := Id.run do
+  let mut imported := imported
+  let mut seen : Std.HashSet Name := {}
+  let mut out : Std.HashSet String := {}
+  let mut todo : Array Name := #[n]
+  while !todo.isEmpty do
+    let c := todo.back!
+    todo := todo.pop
+    if seen.contains c then
+      continue
+    seen := seen.insert c
+    if baseEnv.contains c then
+      let axs := match imported.get? c with
+        | some axs => axs
+        | none => declAxioms baseEnv c
+      imported := imported.insert c axs
+      for a in axs do
+        out := out.insert a
+      continue
+    match fileConstant? envs c with
+    | some (.axiomInfo v) =>
+      out := out.insert c.toString
+      todo := todo ++ v.type.getUsedConstants
+    | some (.defnInfo v) => todo := todo ++ v.type.getUsedConstants ++ v.value.getUsedConstants
+    | some (.thmInfo v) => todo := todo ++ v.type.getUsedConstants ++ v.value.getUsedConstants
+    | some (.opaqueInfo v) => todo := todo ++ v.type.getUsedConstants ++ v.value.getUsedConstants
+    | some (.quotInfo _) => pure ()
+    | some (.ctorInfo v) => todo := todo ++ v.type.getUsedConstants
+    | some (.recInfo v) => todo := todo ++ v.type.getUsedConstants
+    | some (.inductInfo v) => todo := todo ++ v.type.getUsedConstants ++ v.ctors.toArray
+    | none => pure ()
+  return (out.toArray.qsort (· < ·), imported)
+
+/-- The file's declarations: their statements, the values of those that are not theorems, attributes and
+axioms. `envs` holds the state after each command, in order, the last being the final one. -/
+def extractInterface (baseEnv : Environment) (envs : Array Environment)
+    (attrsOf : Std.HashMap String (Array String)) : Array Json := Id.run do
+  let some finalEnv := envs.back? | return #[]
   let kenv := finalEnv.toKernelEnv
   let mut items : Array (String × Json) := #[]
+  let mut imported : Std.HashMap Name (Array String) := {}
   for (n, ci) in kenv.constants.map₂.toList do
     if baseEnv.contains n || isReservedName finalEnv n then
       continue
     let visibility := NormScan.classifyDecl n
     if visibility == "aux" then
       continue
+    let ci := (fileConstant? envs n).getD ci
     let rawH := toString ((NormScan.hashDeclType ci.levelParams ci.type).run {}).1
     let alphaTy := (NormScan.alphaExprGo ci.type).run {} |>.1
     let alphaH := toString ((NormScan.hashDeclType ci.levelParams alphaTy).run {}).1
@@ -958,7 +1021,8 @@ def extractInterface (baseEnv finalEnv : Environment) (attrsOf : Std.HashMap Str
           let av := (NormScan.alphaExprGo vNorm).run {} |>.1
           Json.str (toString ((NormScan.hashExpr128 av).run {}).1)
         | none => Json.null
-    let axioms := declAxioms finalEnv n
+    let (axioms, imported') := fileDeclAxioms baseEnv envs imported n
+    imported := imported'
     let nameStr := ((privateToUserName? n).getD n).toString
     let obj := Json.mkObj [
       ("name", Json.str nameStr),
@@ -983,6 +1047,7 @@ def runInterfaceChild
     (cstate0 : Command.State)
     (baseEnv : Environment)
     (prefixAttrs : Array (Array String × Array String))
+    (prefixEnvs : Array Environment)
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
   leanboostResetTaskManager
@@ -991,6 +1056,7 @@ def runInterfaceChild
   let mut cstate := cstate0
   let mut allDiags := prefixDiags
   let mut cmdAttrs := prefixAttrs
+  let mut envs := prefixEnvs
   let mut steps := 0
   while true do
     let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
@@ -998,6 +1064,7 @@ def runInterfaceChild
     allDiags := allDiags ++ step.diags
     pstate := step.parserAfter
     cstate := cleanStateForCache step.stateAfter
+    envs := envs.push cstate.env
     steps := steps + 1
     if step.isTerm then
       break
@@ -1010,7 +1077,7 @@ def runInterfaceChild
     else
       for n in names do
         attrsOf := attrsOf.insert n (attrsOf.getD n #[] ++ attrs)
-  let decls := extractInterface baseEnv cstate.env attrsOf
+  let decls := extractInterface baseEnv envs attrsOf
   let t1 ← IO.monoNanosNow
   let hasErr := allDiags.any (fun d => d.severity == "error")
   writeResponse respPath <| Json.mkObj [
@@ -1922,13 +1989,10 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     | none => stMut0
   let maxFiles := stMut0.maxFiles
   let versions := cachedVersions stMut0.fileCaches cacheKey
-  -- `interface` collects transitive axioms from every proof, so it cannot run on `staleProofs` states.
-  let opVersions :=
-    if op == "interface" then
-      versions.map fun v => { v with cps := v.cps.extract 0 ((v.cps.findIdx? (·.staleProofs)).getD v.cps.size) }
-    else
-      versions
-  let opAllowSplice := sess.allowSplice && op != "interface"
+  -- `interface` runs on `staleProofs` states too: it reads each constant from the state of the command that
+  -- declared it (`fileConstant?`), which is current.
+  let opVersions := versions
+  let opAllowSplice := sess.allowSplice
   let targetLine? : Option Nat :=
     if op == "goals" || op == "try" || op == "try_many" then (reqJson.getObjValAs? Nat "line").toOption else none
   let tSync ← IO.monoNanosNow
@@ -2012,8 +2076,8 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
     let cpid ← leanboostFork
     if cpid == 0 then
-      runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs)) prefDiags
-        respPath
+      runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs))
+        (cps.map (·.stateAfter.env)) prefDiags respPath
     if cpid == 0xffffffff then
       return forkFailedAck
     return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
