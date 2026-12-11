@@ -145,8 +145,10 @@ def makeHeaderSpec (hdr : HeaderSyntax) : HeaderSpec :=
   { isModule := hdr.isModule, imports := hdr.imports }
 
 def sliceBytes (s : String) (b0 b1 : Nat) : String :=
-  if b0 <= b1 && b1 <= s.utf8ByteSize then
-    String.fromUTF8! (s.toUTF8.extract b0 b1)
+  let start : String.Pos.Raw := ⟨b0⟩
+  let stop : String.Pos.Raw := ⟨b1⟩
+  if b0 < b1 && String.Pos.Raw.isValid s start && String.Pos.Raw.isValid s stop then
+    String.Pos.Raw.extract s start stop
   else
     ""
 
@@ -205,6 +207,24 @@ structure StepResult where
   elabMs      : Float
   heartbeats  : Nat
 
+/-- A command parsed ahead of its elaboration, with what parsing it cost: `stepOneCommand` adds that cost
+to the command's time and heartbeats, so a command reports the same totals however it was parsed. -/
+structure ParsedCommand where
+  stx         : Syntax
+  parserAfter : Parser.ModuleParserState
+  msgs        : MessageLog
+  nanos       : Nat
+  heartbeats  : Nat
+
+def parseNextCommand (ictx : Parser.InputContext) (pstate : Parser.ModuleParserState)
+    (cmdState : Command.State) : IO ParsedCommand := do
+  let t0 ← IO.monoNanosNow
+  let hb0 ← IO.getNumHeartbeats
+  let (stx, parserAfter, msgs) := peekNextCommand ictx pstate cmdState
+  let hb1 ← IO.getNumHeartbeats
+  let t1 ← IO.monoNanosNow
+  return { stx, parserAfter, msgs, nanos := t1 - t0, heartbeats := hb1 - hb0 }
+
 /-- Elaborate exactly one command starting from `(pstate, cmdState)`. Linters such as
 `unusedVariables` read the command's info trees, so a check that should match `lean` enables them;
 the trees are dropped with the command state's `infoState` afterwards.
@@ -215,10 +235,14 @@ def stepOneCommand
     (ictx : Parser.InputContext)
     (pstate : Parser.ModuleParserState)
     (cmdState : Command.State)
-    (enableInfo : Bool := false) : IO StepResult := do
+    (enableInfo : Bool := false)
+    (parsed? : Option ParsedCommand := none) : IO StepResult := do
+  let parsed ← match parsed? with
+    | some parsed => pure parsed
+    | none => parseNextCommand ictx pstate cmdState
+  let { stx, parserAfter, msgs := parseMsgs, .. } := parsed
   let t0 ← IO.monoNanosNow
   let hb0 ← IO.getNumHeartbeats
-  let (stx, parserAfter, parseMsgs) := peekNextCommand ictx pstate cmdState
   let initState := { cmdState with
     messages := {}
     infoState := { enabled := enableInfo }
@@ -240,8 +264,8 @@ def stepOneCommand
   return {
     isTerm := Parser.isTerminalCommand stx, stx, parserAfter
     stateAfter := stAfter, diags, trees := stAfter.infoState.trees.toList
-    elabMs := (t1 - t0).toFloat / 1000000.0
-    heartbeats := hb1 - hb0 }
+    elabMs := (t1 - t0 + parsed.nanos).toFloat / 1000000.0
+    heartbeats := hb1 - hb0 + parsed.heartbeats }
 
 /-! ## Checkpoints: prefix reuse, proof-only edits, advancement -/
 
@@ -290,12 +314,18 @@ def proofHeaderOf (text : String) (stx : Syntax) : Option String := do
 (`foo._proof_1_1` from `grind`, `omega`, `decide +kernel`), matchers (`foo.match_1`) and equation
 lemmas are left out: they are named after their parent declaration or derived again on demand, and
 whether a proof makes them changes with every proof edit. -/
-def addedConstants (before after : Environment) : Array (Name × ConstantInfo) := Id.run do
-  let mut out := #[]
-  for (n, ci) in after.toKernelEnv.constants.map₂.toList do
+def addedConstants (before after : Environment) : Array (Name × ConstantInfo) :=
+  let push (out : Array (Name × ConstantInfo)) (n : Name) (ci : ConstantInfo) :=
     if !before.contains n && !((privateToUserName? n).getD n).isInternalDetail && !isReservedName after n then
-      out := out.push (n, ci)
-  return out
+      out.push (n, ci)
+    else out
+  let next := after.toKernelEnv.constants.map₂
+  -- Newer Lean versions skip unchanged branches of the persistent constant map.
+  let added : Array (Name × ConstantInfo) := by
+    first
+    | exact Lean.PersistentHashMap.foldlNewEntries push next before.toKernelEnv.constants.map₂ #[]
+    | exact next.foldl push #[]
+  added.reverse
 
 /-- Same names, kinds, universe parameters and types; the same values except for theorems, whose
 proofs later commands cannot observe through elaboration. -/
@@ -354,11 +384,12 @@ def matchPrefix (fullText : String) (hdrEndByte : Nat) (cps : Array CmdCheckpoin
 
 /-- After re-elaborating command `k` (`fresh`), the old checkpoints after it still hold when the edit
 stayed inside the body of one `theorem`/`lemma`/`example`: the rest of the file is byte-identical, the
-command's header is unchanged, it declares the same constants with the same statements, and no later
-command can observe a proof (`blindToProofs`; `#print axioms` can). They are returned shifted to the new
-positions and with `staleProofs`: their environments hold the proof as it was before the edit. -/
+command's header is unchanged, and it declares the same constants with the same statements. For a full
+check every later cached command must be blind to proofs. A goal or tactic query can reuse a prefix of
+that suffix if it already covers the target line. Reused checkpoints are shifted and marked as holding
+`staleProofs` so a later command that observes proofs can still get a fresh environment. -/
 def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before : Environment)
-    (fresh : CmdCheckpoint) : Option (Array CmdCheckpoint) := do
+    (fresh : CmdCheckpoint) (stopBeforeLine? : Option Nat) : Option (Array CmdCheckpoint) := do
   let oldCp ← old.cps[k]?
   guard (k + 1 < old.cps.size)
   let oldSize := old.text.utf8ByteSize
@@ -371,9 +402,15 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
   let newHdr ← fresh.proofHeader?
   guard (oldHdr == newHdr)
   guard (sameInterface (addedConstants before fresh.stateAfter.env) (addedConstants before oldCp.stateAfter.env))
-  guard ((old.cps.extract (k + 1) old.cps.size).all (·.blindToProofs))
   let dLine : Int := countNewlines fresh.cmdSlice - countNewlines oldCp.cmdSlice
-  return (old.cps.extract (k + 1) old.cps.size).map fun cp => { cp.shift dByte dLine with staleProofs := true }
+  let rest := old.cps.extract (k + 1) old.cps.size
+  let stop := (rest.findIdx? (!·.blindToProofs)).getD rest.size
+  let reusable := rest.extract 0 stop
+  if stop < rest.size then
+    let targetLine ← stopBeforeLine?
+    let last ← reusable.back?
+    guard ((last.endLine + dLine).toNat > targetLine)
+  return reusable.map fun cp => { cp.shift dByte dLine with staleProofs := true }
 
 /-- The command holding a `goals`/`try` target, elaborated in the parent with info trees. Requests
 at any line of the same unchanged command, from the same checkpoint, reuse it. -/
@@ -437,9 +474,10 @@ where
 /-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
 `staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
 def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Parser.ModuleParserState)
-    (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) : IO (CmdCheckpoint × List InfoTree) := do
+    (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat)
+    (parsed? : Option ParsedCommand := none) : IO (CmdCheckpoint × List InfoTree) := do
   let startB := pstate.pos.byteIdx
-  let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+  let step ← stepOneCommand ictx pstate cstate (enableInfo := true) (parsed? := parsed?)
   let endB := step.parserAfter.pos.byteIdx
   let slice := sliceBytes fullText startB endB
   let id ← nextId.modifyGet fun n => (n, n + 1)
@@ -498,7 +536,8 @@ def syncCheckpoints
     (stopBeforeLine? : Option Nat)
     (allowSplice : Bool)
     (nextId : IO.Ref Nat) : IO SyncResult := do
-  let matched := versions.map fun v => (v, matchPrefix fullText hdrParser.pos.byteIdx v.cps)
+  let matched := versions.map fun v => (v,
+    if fullText == v.text then v.cps.size else matchPrefix fullText hdrParser.pos.byteIdx v.cps)
   let k := matched.foldl (fun m (_, kv) => max m kv) 0
   let base := ((matched.find? (·.2 == k)).map (·.1)).getD { text := "", cps := #[] }
   let mut cps := base.cps.extract 0 k
@@ -517,7 +556,8 @@ def syncCheckpoints
       -- The target is one of `cps` already, so no later command runs.
       if cps.back?.any (·.endLine > targetL) then
         break
-    let (stx, pNext, parseMsgs) := peekNextCommand ictx pstate cstate
+    let parsed ← parseNextCommand ictx pstate cstate
+    let { stx, parserAfter := pNext, msgs := parseMsgs, .. } := parsed
     if Parser.isTerminalCommand stx then
       break
     let stale := cps.back?.any (·.staleProofs)
@@ -546,7 +586,7 @@ def syncCheckpoints
       if Parser.isTerminalCommand stx2 then
         break
     let prevId := (cps.back?.map (·.id)).getD 0
-    let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate stale nextId
+    let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate stale nextId (some parsed)
     let hasErr := cp.diags.any (·.severity == "error")
     if target?.isNone || (hasErr && !targetHasErr) then
       target? := some (TargetElab.ofCheckpoint ictx cacheKey prevId cstate.env cp trees)
@@ -556,7 +596,7 @@ def syncCheckpoints
     added := added + 1
     let mut last := cp
     if first && allowSplice then
-      if let some rest := spliceFrom.findSome? (spliceAfterProofEdit · k fullText cstate.env cp) then
+      if let some rest := spliceFrom.findSome? (spliceAfterProofEdit · k fullText cstate.env cp stopBeforeLine?) then
         cps := cps ++ rest
         reused := rest.size
         last := rest.back?.getD cp

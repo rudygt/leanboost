@@ -765,6 +765,29 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual(self._diags(res), self._lean(f))
         self.assertEqual((res["cached_cmds"], res["added_cmds"], res["reused_cmds"]), (1, 2, 0), res)
 
+    def test_goal_before_a_cached_proof_observer_reuses_the_safe_prefix(self) -> None:
+        f = self.tmp / "GoalBeforeObserver.lean"
+        base = (
+            "theorem r1 : True := True.intro\n\n"
+            "theorem r2 : True := trivial\n\n"
+            "theorem r3 : True := by\n  trivial\n\n"
+            "#print axioms r1\n\n"
+            "theorem r4 : True := trivial\n"
+        )
+        f.write_text(base, encoding="utf-8")
+        checked = self.pool.check(f)
+        self.assertTrue(checked["ok"], checked)
+        self.assertGreaterEqual(checked["added_cmds"], 4, checked)
+
+        f.write_text(base.replace("True.intro", "Classical.choice ⟨True.intro⟩", 1), encoding="utf-8")
+        goal = self.pool.goals(f, 6)
+        self.assertTrue(goal["ok"], goal)
+        self.assertEqual(goal.get("reused_cmds"), 2, goal)
+
+        checked = self.pool.check(f)
+        self.assertEqual(self._diags(checked), self._lean(f))
+        self.assertIn("'r1' depends on axioms: [Classical.choice]", [d["message"] for d in checked["diagnostics"]])
+
     def test_proof_edit_that_adds_or_drops_aux_lemmas_reuses_later_commands(self) -> None:
         f = self.tmp / "SpliceAux.lean"
         base = (
