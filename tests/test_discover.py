@@ -106,6 +106,31 @@ class TestDiscoverTimeouts(unittest.TestCase):
             for key in ("proposer_s", "check_s"):  # `interface_s` only once a candidate passes the objective
                 self.assertGreaterEqual(it[key], 0.0, key)
 
+    def test_cold_verify_without_a_project_runs_plain_lean(self) -> None:
+        if not _has_lean():
+            self.skipTest("no Lean toolchain")
+        res = cold_verify(None, "theorem a : True := trivial\n", "theorem a : True := by trivial\n", trials=1)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["lean_args"], [])
+
+    def test_cold_verify_passes_the_projects_lean_options(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root, bindir = Path(d) / "proj", Path(d) / "bin"
+            root.mkdir(), bindir.mkdir()
+            (root / "lakefile.toml").write_text(
+                'name = "proj"\nleanOptions = { autoImplicit = false }\n\n[[lean_lib]]\nname = "Foo"\n', encoding="utf-8")
+            src = root / "Foo.lean"
+            src.write_text("theorem a : True := trivial\n", encoding="utf-8")
+            calls = Path(d) / "calls"
+            lake = bindir / "lake"
+            lake.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\n', encoding="utf-8")
+            lake.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}):
+                res = cold_verify(root, src.read_text(), src.read_text(), trials=1, file_path=src)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["lean_args"], ["-DautoImplicit=false"])
+            self.assertTrue(all(line.startswith("env lean -DautoImplicit=false ") for line in calls.read_text().splitlines()))
+
     def test_cold_verify_reports_a_lean_run_that_times_out(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             lake = Path(d) / "lake"

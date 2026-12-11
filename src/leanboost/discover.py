@@ -446,7 +446,7 @@ def _summarize_totals(prof: dict[str, Any]) -> dict[str, Any]:
 
 
 def cold_verify(
-    root: Path,
+    root: Path | None,
     orig_text: str,
     best_text: str,
     *,
@@ -454,10 +454,34 @@ def cold_verify(
     trials: int = 3,
     lean_args: list[str] | None = None,
     timeout: float = 180.0,
+    file_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Run ground-truth cold `lake env lean` trials comparing original vs final best."""
+    """Run ground-truth cold Lean trials comparing original vs final best.
+
+    In a Lake project (`root`), each trial is `lake env lean` there, with the `leanOptions` the project gives
+    `file_path`'s module as `-D` flags, as leanboost's own checks apply them. Without a project, the `lean` of the
+    toolchain leanboost finds (`find_lean_sysroot`)."""
     extra = list(lean_args or [])
-    results: dict[str, Any] = {"trials": trials, "lean_args": extra}
+    results: dict[str, Any] = {"trials": trials}
+    if root is not None and file_path is not None:
+        from .session import LakefileError, extract_header_info, lean_options_for, read_lakefile
+
+        try:
+            module = extract_header_info(file_path, root)["module_name"]
+            options = lean_options_for(read_lakefile(root), module)
+        except (LakefileError, OSError) as exc:
+            return {**results, "ok": False, "error": f"cannot read the project's Lean options: {exc}"}
+        extra = [f"-D{k}={v}" for k, v in options.items()] + extra
+    results["lean_args"] = extra
+    if root is not None:
+        lean = ["lake", "env", "lean"]
+    else:
+        from .toolchain import find_lean_sysroot
+
+        try:  # the toolchain leanboost's own workers use without a project
+            lean = [str(find_lean_sysroot(None) / "bin" / "lean")]
+        except RuntimeError as exc:
+            return {**results, "ok": False, "error": str(exc)}
     with tempfile.TemporaryDirectory(prefix="leanboost-cold-") as td:
         tmp = Path(td)
         for label, text in (("baseline", orig_text), ("final", best_text)):
@@ -468,8 +492,8 @@ def cold_verify(
                 t0 = time.perf_counter()
                 try:
                     proc = subprocess.run(
-                        ["lake", "env", "lean", *extra, str(p)],
-                        cwd=str(root),
+                        [*lean, *extra, str(p)],
+                        cwd=str(root) if root is not None else td,
                         capture_output=True,
                         text=True,
                         timeout=timeout,
@@ -945,7 +969,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cold_verify > 0 and report.get("ok") and report.get("accepted", 0) > 0:
         final_text = Path(report["file"]).read_text(encoding="utf-8")
         report["cold_verify"] = cold_verify(
-            root, orig_text, final_text, stem=f.stem, trials=args.cold_verify, timeout=args.timeout
+            root, orig_text, final_text, stem=f.stem, trials=args.cold_verify, timeout=args.timeout, file_path=f
         )
 
     if args.json:
