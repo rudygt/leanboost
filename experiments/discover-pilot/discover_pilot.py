@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -130,6 +131,27 @@ def main() -> int:
     results: list[dict[str, Any]] = json.loads(summary_path.read_text())["files"] if summary_path.exists() else []
     done_files = {r["file"] for r in results}
 
+    # Each file is restored from git after its loop, so edits of your own in it would be lost.
+    dirty = subprocess.run(["git", "status", "--porcelain", "--", *args.files], cwd=project,
+                           capture_output=True, text=True, check=True).stdout.strip()
+    if dirty:
+        print(f"uncommitted changes in the files to run, commit or stash them first:\n{dirty}", file=sys.stderr)
+        return 2
+    # Stopping the run (systemctl stop, kill) restores the file being worked on, as the end of a loop does.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+    def run_loop(rel: str, name: str) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            [sys.executable, "-m", "leanboost.discover", rel, "--root", str(project), "--session-dir", str(sdir),
+             "--mode", args.mode, "--max-iters", str(args.max_iters),
+             "--max-attempts-per-target", str(args.max_attempts_per_target), "--timeout", str(args.timeout),
+             "--proposer-cmd", proposer, "--proposer-timeout", str(args.proposer_timeout),
+             "--log", str(run / f"{name}.jsonl"), "--json"],
+            cwd=project, env=env, capture_output=True, text=True)
+        proc.cpu_s = tree_cpu_s(daemon_pid) - cpu0  # read before the daemon stops
+        proc.wall_s = time.perf_counter() - wall0
+        return proc
+
     for rel in args.files:
         if rel in done_files:
             print(f"{rel}: already done in this run, skipping", flush=True)
@@ -147,26 +169,21 @@ def main() -> int:
         memory = PeakMemory(daemon_pid)
         memory.start()
         print(f"[{name}] loop starts (spent so far ${spent:.2f})", flush=True)
-        done = subprocess.run(
-            [sys.executable, "-m", "leanboost.discover", rel, "--root", str(project), "--session-dir", str(sdir),
-             "--mode", args.mode, "--max-iters", str(args.max_iters),
-             "--max-attempts-per-target", str(args.max_attempts_per_target), "--timeout", str(args.timeout),
-             "--proposer-cmd", proposer, "--proposer-timeout", str(args.proposer_timeout),
-             "--log", str(run / f"{name}.jsonl"), "--json"],
-            cwd=project, env=env, capture_output=True, text=True)
-        wall = time.perf_counter() - wall0
-        cpu = tree_cpu_s(daemon_pid) - cpu0
-        peak = memory.stop()
+        try:
+            done = run_loop(rel, name)
+        finally:
+            peak = memory.stop()
+            diff = subprocess.run(["git", "diff", "--", rel], cwd=project, capture_output=True, text=True).stdout
+            (run / f"{name}.diff").write_text(diff, encoding="utf-8")
+            subprocess.run(["git", "checkout", "--", rel], cwd=project, check=True)
+            subprocess.run([*session, "stop", "--root", str(project), "--session-dir", str(sdir)], env=env,
+                           capture_output=True)
+        wall, cpu = done.wall_s, done.cpu_s
         (run / f"{name}.stderr").write_text(done.stderr, encoding="utf-8")
         try:
             report = json.loads(done.stdout)
         except json.JSONDecodeError:
             report = {"ok": False, "error": f"discover exited {done.returncode}", "stdout": done.stdout[-2000:]}
-        diff = subprocess.run(["git", "diff", "--", rel], cwd=project, capture_output=True, text=True).stdout
-        (run / f"{name}.diff").write_text(diff, encoding="utf-8")
-        subprocess.run(["git", "checkout", "--", rel], cwd=project, check=True)
-        subprocess.run([*session, "stop", "--root", str(project), "--session-dir", str(sdir)], env=env,
-                       capture_output=True)
         row = {"file": rel, "ok": report.get("ok"), "error": report.get("error"), "accepted": report.get("accepted"),
                "iterations": report.get("iterations"), "diff": report.get("diff"), "wall_s": round(wall, 1),
                "leanboost_cpu_s": round(cpu, 1), "leanboost_peak_pss_mib": peak,

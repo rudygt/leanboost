@@ -141,3 +141,25 @@ class TestScriptsRunFromTheirFolder(unittest.TestCase):
                         f"runpy.run_path(sys.argv[0], run_name='__main__')")
                 proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], cwd=d, env=env, capture_output=True, text=True)
                 self.assertNotIn("ModuleNotFoundError", proc.stderr, proc.stderr)
+
+
+class TestPilotDriver(unittest.TestCase):
+    def test_it_refuses_files_with_uncommitted_changes(self) -> None:
+        """Each file is restored from git after its loop, which would throw away edits of your own."""
+        from unittest.mock import patch
+
+        pilot = load("discover_pilot")
+        with tempfile.TemporaryDirectory() as d:
+            project, run = Path(d) / "proj", Path(d) / "run"
+            project.mkdir()
+            f = project / "Foo.lean"
+            f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+            git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+            for cmd in (["init", "-q"], ["add", "Foo.lean"], ["commit", "-qm", "x"]):
+                subprocess.run([*git, *cmd], cwd=project, check=True)
+            f.write_text("theorem t : True := by trivial\n", encoding="utf-8")
+            argv = ["discover_pilot.py", "--project", str(project), "--run", str(run), "--budget-usd", "1", "Foo.lean"]
+            with patch.object(sys, "argv", argv), patch.object(pilot, "ensure_daemon") as daemon:
+                self.assertEqual(pilot.main(), 2)
+            daemon.assert_not_called()
+            self.assertEqual(f.read_text(), "theorem t : True := by trivial\n")

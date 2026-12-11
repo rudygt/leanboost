@@ -143,6 +143,13 @@ class TestDiscoverTimeouts(unittest.TestCase):
 
 
 class TestDiscoverHelpers(unittest.TestCase):
+    def test_lines_are_counted_as_lean_counts_them(self) -> None:
+        # Lean breaks lines only at \n. A form feed or U+2028 in a comment must not shift the target.
+        text = "-- a\x0cb \u2028 c\ntheorem t : True := by\n  trivial\ntheorem u : True := trivial\n"
+        self.assertEqual(extract_lines(text, 2, 3), "theorem t : True := by\n  trivial\n")
+        out = splice_command_lines(text, 2, 3, "theorem t : True := trivial")
+        self.assertEqual(out, "-- a\x0cb \u2028 c\ntheorem t : True := trivial\ntheorem u : True := trivial\n")
+
     def test_choose_mode_auto_concentrated_vs_flat(self) -> None:
         concentrated = {
             "total_heartbeats": 100_000_000,

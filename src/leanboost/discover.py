@@ -26,6 +26,7 @@ import argparse
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -238,9 +239,24 @@ def evaluate_objective(
     )
 
 
+def _lean_lines(text: str) -> list[str]:
+    """`text`'s lines, ends kept, split only at `\\n` as Lean counts them (`str.splitlines` also splits at
+    `\\f`, `\\x85`, U+2028 and others, which would shift every later line number)."""
+    lines = text.split("\n")
+    out = [line + "\n" for line in lines[:-1]]
+    return out + [lines[-1]] if lines[-1] else out
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace `path`'s contents in one step, so a run stopped mid-write never leaves it truncated."""
+    tmp = path.with_name(f".{path.name}.leanboost-tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def extract_lines(text: str, start_line: int, end_line: int) -> str:
     """Return 1-indexed inclusive lines `start_line..end_line` from `text`."""
-    lines = text.splitlines(keepends=True)
+    lines = _lean_lines(text)
     lo = max(0, start_line - 1)
     hi = min(len(lines), end_line)
     return "".join(lines[lo:hi])
@@ -248,7 +264,7 @@ def extract_lines(text: str, start_line: int, end_line: int) -> str:
 
 def splice_command_lines(text: str, start_line: int, end_line: int, replacement: str) -> str:
     """Replace 1-indexed inclusive lines `start_line..end_line` of `text` with `replacement`."""
-    lines = text.splitlines(keepends=True)
+    lines = _lean_lines(text)
     lo = max(0, start_line - 1)
     hi = min(len(lines), end_line)
     if replacement and not replacement.endswith("\n"):
@@ -541,7 +557,7 @@ def run_discover(
     orig_text = src_path.read_text(encoding="utf-8")
     if work_path != src_path:
         work_path.parent.mkdir(parents=True, exist_ok=True)
-        work_path.write_text(orig_text, encoding="utf-8")
+        _write_atomic(work_path, orig_text)
 
     best_text = orig_text
     t_start = time.perf_counter()
@@ -713,7 +729,7 @@ def run_discover(
 
             # Write candidate and run Gate 1 (warm profile).
             extra["candidate"] = save_candidate(cand_text)
-            work_path.write_text(cand_text, encoding="utf-8")
+            _write_atomic(work_path, cand_text)
             t_check = time.perf_counter()
             cand_prof = backend.profile(work_path, fresh=False, timeout=timeout)
             extra["check_s"] = round(time.perf_counter() - t_check, 3)
@@ -724,7 +740,7 @@ def run_discover(
                 resolved_mode, best_prof, cand_prof, min_hb_gain=min_hb_gain
             )
             if not obj_ok:
-                work_path.write_text(best_text, encoding="utf-8")
+                _write_atomic(work_path, best_text)
                 err_diags = [
                     {"line": d.get("line"), "severity": d.get("severity"), "message": d.get("message")}
                     for d in (cand_prof.get("diagnostics") or [])
@@ -762,7 +778,7 @@ def run_discover(
                 forbid_added_public=forbid_added_public,
             )
             if not fid["ok"]:
-                work_path.write_text(best_text, encoding="utf-8")
+                _write_atomic(work_path, best_text)
                 rec = {
                     "event": "iteration",
                     "iteration": it,
@@ -808,7 +824,7 @@ def run_discover(
             emit(rec)
     finally:
         # Always leave `work_path` at the last verified `best_text`.
-        work_path.write_text(best_text, encoding="utf-8")
+        _write_atomic(work_path, best_text)
 
     # The best text, profiled as the baseline was; it was checked when it was accepted, so this reuses that.
     final_prof = backend.profile(work_path, fresh=False, timeout=timeout) if accepted_count > 0 else base_prof
