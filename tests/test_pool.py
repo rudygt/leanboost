@@ -352,6 +352,27 @@ class TestWorkerPool(unittest.TestCase):
             self.assertTrue(lease.cold)
         self.assertEqual(start.calls, 3)
 
+    def test_a_request_whose_start_failed_fails_when_the_start_it_waits_for_fails_too(self) -> None:
+        pool = self.new_pool(replicas=2)
+        gates, calls = [threading.Event(), threading.Event()], []
+
+        def start() -> FakeWorker:
+            n = len(calls)
+            calls.append(n)
+            if n < len(gates):
+                gates[n].wait(5)
+            raise RuntimeError("unknown package 'Mathlib'")
+
+        a, b = self.hold(pool, "k", "A", start), self.hold(pool, "k", "B", start)
+        self.assertTrue(wait_until(lambda: len(calls) == 2))
+        gates[0].set()  # one start fails while the other still runs: its request waits for that one
+        self.assertFalse(a.taken.wait(0.2) and b.taken.wait(0.2))
+        gates[1].set()  # and that start fails too
+        self.assertTrue(a.taken.wait(5) and b.taken.wait(5))
+        for h in (a, b):
+            self.assertIn("unknown package 'Mathlib'", str(h.error))
+        self.assertEqual(len(calls), 2)  # neither request starts a third worker
+
     def test_a_request_that_waited_out_a_failed_start_starts_a_worker_once_the_others_are_gone(self) -> None:
         pool, start = self.new_pool(replicas=2), Starts()
         a = self.hold(pool, "k", "A", start)

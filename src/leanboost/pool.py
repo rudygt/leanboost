@@ -62,6 +62,7 @@ class _Request:
     failures: int  # failed starts of its key that are not its to report: those before it came
     hungry: bool = False  # it takes any free worker of its key, or a new one (counted in `_hungry`)
     settled: bool = False  # a start failed while it waited and its key had other workers: it waits for those
+    settled_failures: int = 0  # the failed starts of its key when it last settled
 
 
 @dataclass(eq=False)
@@ -230,12 +231,14 @@ class WorkerPool:
         count, error = self._failures.get(key, (0, None))
         if count > req.failures:  # a start failed after the request came
             if self._of(key):
-                req.settled = True
+                req.settled, req.settled_failures = True, count
                 return None, None  # wait for the workers there are
-            if not req.settled:
+            if not req.settled or count > req.settled_failures:
+                # No start of its key worked, or the one it waited for failed as well: it reports the failure.
                 raise RuntimeError(str(error)) from error
-            # The workers it waited for are gone as well. The failure is an old one by now, and not of a start
-            # it still depends on: it starts a worker, as a request that came now would.
+            # The workers it waited for are gone as well, but none of them failed to start. The failure is an
+            # old one by now, and not of a start it still depends on: it starts a worker, as a request that came
+            # now would.
             req.failures, req.settled = count, False
         return None, self._new_replica(key, closing)
 
