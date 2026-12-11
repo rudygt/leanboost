@@ -75,6 +75,13 @@ class TestMeasurement(unittest.TestCase):
             child.kill()
             child.wait()
 
+    def test_the_memory_sampler_stops_and_reports_a_peak(self) -> None:
+        sampler = pilot.PeakMemory(os.getpid())
+        sampler.start()
+        self.assertTrue(pilot_wait(lambda: sampler.peak_mib > 0, timeout=5))
+        self.assertGreater(sampler.stop(), 0.0)
+        self.assertFalse(sampler.is_alive())
+
     def test_a_replayed_check_reports_exit_cpu_and_memory(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             fake = Path(d) / "lean"

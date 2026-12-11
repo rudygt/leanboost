@@ -88,14 +88,15 @@ def tree_pss_mib(root_pid: int) -> float:
 class PeakMemory(threading.Thread):
     def __init__(self, root_pid: int) -> None:
         super().__init__(daemon=True)
-        self.root_pid, self.peak_mib, self._stop = root_pid, 0.0, threading.Event()
+        # Not `_stop`: `threading.Thread` has a method of that name, which `join` calls.
+        self.root_pid, self.peak_mib, self._done = root_pid, 0.0, threading.Event()
 
     def run(self) -> None:
-        while not self._stop.wait(1.0):
+        while not self._done.wait(1.0):
             self.peak_mib = max(self.peak_mib, tree_pss_mib(self.root_pid))
 
     def stop(self) -> float:
-        self._stop.set()
+        self._done.set()
         self.join(5)
         return round(self.peak_mib, 1)
 
@@ -123,9 +124,15 @@ def main() -> int:
                 f"--ledger {shlex.quote(str(ledger))} --budget-usd {args.budget_usd} {args.proposer_args}")
     env = {**os.environ, "PYTHONPATH": str(HERE.parent / "src")}
     session = [sys.executable, "-m", "leanboost.session"]
-    results: list[dict[str, Any]] = []
+    # A rerun into the same run directory keeps the files already done and skips them.
+    summary_path = run / "pilot.json"
+    results: list[dict[str, Any]] = json.loads(summary_path.read_text())["files"] if summary_path.exists() else []
+    done_files = {r["file"] for r in results}
 
     for rel in args.files:
+        if rel in done_files:
+            print(f"{rel}: already done in this run, skipping", flush=True)
+            continue
         spent = ledger_spent(ledger)
         if spent + MIN_CALL_USD > args.budget_usd:
             print(f"budget: ${spent:.2f} of ${args.budget_usd:.2f} spent, stopping before {rel}", flush=True)
@@ -167,7 +174,7 @@ def main() -> int:
         print(f"[{name}] accepted {row['accepted']}/{row['iterations']}, {row['wall_s']} s wall, "
               f"leanboost cpu {row['leanboost_cpu_s']} s, peak {peak} MiB, spent ${row['spent_usd_after']:.2f}",
               flush=True)
-        (run / "pilot.json").write_text(json.dumps({"files": results}, indent=1), encoding="utf-8")
+        summary_path.write_text(json.dumps({"files": results}, indent=1), encoding="utf-8")
     return 0
 
 
