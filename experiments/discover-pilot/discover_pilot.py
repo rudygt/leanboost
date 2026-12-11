@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "src"))
+SRC = HERE.parent.parent / "src"  # the leanboost checkout this folder is part of
+sys.path.insert(0, str(SRC))
 sys.path.insert(0, str(HERE))
 
 from bedrock_proposer import ledger_spent  # noqa: E402
@@ -122,7 +123,7 @@ def main() -> int:
     sdir = run / "session"
     proposer = (f"uv run --quiet --with 'anthropic[bedrock]' {shlex.quote(str(HERE / 'bedrock_proposer.py'))} "
                 f"--ledger {shlex.quote(str(ledger))} --budget-usd {args.budget_usd} {args.proposer_args}")
-    env = {**os.environ, "PYTHONPATH": str(HERE.parent / "src")}
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
     session = [sys.executable, "-m", "leanboost.session"]
     # A rerun into the same run directory keeps the files already done and skips them.
     summary_path = run / "pilot.json"

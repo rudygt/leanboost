@@ -129,3 +129,15 @@ def pilot_wait(cond, timeout: float = 5.0) -> bool:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScriptsRunFromTheirFolder(unittest.TestCase):
+    def test_each_script_finds_leanboost_without_pythonpath(self) -> None:
+        # -I and -S: neither PYTHONPATH nor an installed leanboost, only the path the script sets itself
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        for name in ("discover_pilot", "replay_leanboost", "replay_plain_lean", "evidence"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                code = (f"import runpy, sys; sys.argv = [{str(SCRIPTS / (name + '.py'))!r}, '--help']; "
+                        f"runpy.run_path(sys.argv[0], run_name='__main__')")
+                proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], cwd=d, env=env, capture_output=True, text=True)
+                self.assertNotIn("ModuleNotFoundError", proc.stderr, proc.stderr)

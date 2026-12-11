@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "src"))
+SRC = HERE.parent.parent / "src"  # the leanboost checkout this folder is part of
+sys.path.insert(0, str(SRC))
 sys.path.insert(0, str(HERE))
 
 from discover_pilot import PeakMemory, tree_cpu_s, tree_pss_mib  # noqa: E402
