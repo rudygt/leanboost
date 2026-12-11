@@ -87,18 +87,23 @@ def worst_case(prompt_chars: int, max_tokens: int, prices: dict[str, float]) -> 
 TARGET_MARK = "-- (the command to rewrite stands here; the request below shows it)"
 
 
-def file_context(path: str | None, max_chars: int, start_line: int | None = None, end_line: int | None = None) -> str:
+def file_context(path: str | None, max_chars: int, start_line: int | None = None, end_line: int | None = None,
+                 text: str | None = None) -> str:
     """The current file, for its local definitions and lemmas, with the target's lines (1-indexed, inclusive)
-    replaced by `TARGET_MARK`; when longer than `max_chars`, its last `max_chars` characters.
+    replaced by `TARGET_MARK`; when longer than `max_chars`, its last `max_chars` characters. The current file is
+    `text`, which discover sends as `current_text` (the file on disk keeps the original during a run), else `path`.
 
     It goes before the request and is cached. The target is cut out because the edits change only the target:
     later attempts on the same target, after an edit was accepted too, reread the same text at the cache price."""
-    if not path or max_chars <= 0:
+    if max_chars <= 0:
         return ""
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        return ""
+    if not text:
+        if not path:
+            return ""
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError:
+            return ""
     if start_line and end_line and 1 <= start_line <= end_line:
         lines = text.splitlines(keepends=True)
         text = "".join(lines[: start_line - 1]) + TARGET_MARK + "\n" + "".join(lines[end_line:])
@@ -138,7 +143,8 @@ def main() -> int:
 
     ctx = json.load(sys.stdin)
     prompt = ctx["prompt"]
-    context = file_context(ctx.get("file_path"), args.context_chars, ctx.get("start_line"), ctx.get("end_line"))
+    context = file_context(ctx.get("file_path"), args.context_chars, ctx.get("start_line"), ctx.get("end_line"),
+                           text=ctx.get("current_text"))
     spent = ledger_spent(args.ledger)
     worst = worst_case(len(SYSTEM) + len(context) + len(prompt), args.max_tokens, prices)
     if spent + worst > args.budget_usd:

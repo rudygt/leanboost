@@ -94,15 +94,23 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
     total heartbeats (with `≥ 10M` total heartbeats), and `simplify` on flat-runtime files.
 - **Proposer contract (`--proposer-cmd`):** receives a `TargetContext` JSON object on stdin
   (`mode`, `target_decl`, `start_line`, `end_line`, `target_source`, `file_header`,
-  `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, and a
-  ready-to-use `prompt`). Stdout may be raw/fenced replacement Lean code for the target
-  command, or JSON `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`).
-- **Editing in place:** without `--output`, `leanboost-discover` edits FILE itself. Each
-  accepted edit stays in the file, and a rejected one is reverted at once, so in a git checkout
-  `git diff` shows what the run kept. Use `--output COPY` to leave FILE untouched.
-- **Safety:** edits are reverted immediately on compile error, objective failure, or fidelity
-  violation against the immutable baseline interface. Use `--cold-verify N` to confirm real
-  wall-clock speedups with `N` cold Lean trials (with the project's `leanOptions`).
+  `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, a
+  ready-to-use `prompt`, and `current_text`, the whole file with every accepted rewrite so far).
+  Stdout may be raw/fenced replacement Lean code for the target command, or JSON
+  `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`).
+- **Editing in place:** without `--output`, `leanboost-discover` edits FILE itself, once, at the
+  end of the run: candidates are checked without writing them, so FILE keeps its original text
+  while the run lasts. It is written only if some rewrite was accepted and FILE still holds what
+  the run started from. If FILE changed meanwhile, your edit stays: the result goes to
+  `FILE.discover` and the run fails, naming it. In a git checkout, `git diff` shows what the run
+  kept. Use `--output COPY` to write the result to COPY instead, always.
+- **Safety:** a candidate is rejected on a compile error, an objective failure, or a fidelity
+  violation against the immutable baseline interface. Discover changes proofs only, so it
+  also rejects a candidate that removes a private declaration or changes its kind, universe
+  parameters or statement (`private_decl_removed`, `private_statement_changed`), which
+  `fidelity` alone allows for private theorems. Use `--cold-verify N` to confirm real wall-clock
+  speedups with `N` cold Lean trials (with the project's `leanOptions`); if they fail, the run
+  fails, with `--json` too.
 
 From Python:
 

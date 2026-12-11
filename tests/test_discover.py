@@ -21,6 +21,8 @@ from leanboost.discover import (
     cold_verify,
     evaluate_objective,
     extract_lines,
+    main as discover_main,
+    private_violations,
     run_discover,
     select_targets,
     splice_command_lines,
@@ -40,11 +42,11 @@ def _has_lean() -> bool:
 class OneProofBackend:
     """Profiles every file as one proof command and every interface as empty, so the loop runs without Lean."""
 
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0, text: str | None = None) -> dict:
         cmd = {"decls": ["t"], "start_line": 1, "end_line": 2, "elab_ms": 1.0, "heartbeats": 10, "tactics": 2, "tokens": 9}
         return {"ok": True, "total_heartbeats": 10, "total_tactics": 2, "total_tokens": 9, "commands": [cmd]}
 
-    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict:
+    def interface(self, file_path: Path, *, timeout: float = 120.0, text: str | None = None) -> dict:
         return {"ok": True, "declarations": []}
 
 
@@ -55,10 +57,10 @@ class RecordingBackend(OneProofBackend):
     def __init__(self) -> None:
         self.fresh: list[bool] = []
 
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0, text: str | None = None) -> dict:
         self.fresh.append(fresh)
         prof = super().profile(file_path, fresh=fresh, timeout=timeout)
-        if " by" not in file_path.read_text(encoding="utf-8"):
+        if " by" not in (text if text is not None else file_path.read_text(encoding="utf-8")):
             prof["commands"][0].update(tactics=1, tokens=5)
             prof.update(total_tactics=1, total_tokens=5)
         return prof
@@ -75,6 +77,100 @@ class TestDiscoverBaseline(unittest.TestCase):
             self.assertEqual(report["accepted"], 1, report)
             self.assertGreaterEqual(len(backend.fresh), 3)  # the baseline, the candidate, the final text
             self.assertNotIn(True, backend.fresh)
+
+
+class TestDiscoverLeavesOtherEditsAlone(unittest.TestCase):
+    SRC = "theorem t : True := by\n  trivial\n"
+    SIMPLER = "theorem t : True := trivial\n"
+    THEIRS = "theorem t : True := by\n  trivial\n-- edited while discover ran\n"
+
+    def test_candidates_are_checked_without_writing_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text(self.SRC, encoding="utf-8")
+            seen: list[tuple[str, str]] = []
+
+            def proposer(ctx: TargetContext) -> str:
+                seen.append((f.read_text(encoding="utf-8"), ctx.current_text))
+                return self.SIMPLER if ctx.iteration == 1 else "theorem t : True := (trivial)\n"
+
+            report = run_discover(f, RecordingBackend(), proposer, mode="simplify", max_iters=2)
+            self.assertEqual(report["accepted"], 1, report)
+            # During the run the file keeps the original; the proposer gets the accepted text from the context.
+            self.assertEqual(seen, [(self.SRC, self.SRC), (self.SRC, self.SIMPLER)])
+            self.assertEqual(f.read_text(encoding="utf-8"), self.SIMPLER)
+            self.assertEqual(report["saved"], str(f.resolve()))
+
+    def test_an_edit_made_during_a_run_that_accepts_nothing_stays(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text(self.SRC, encoding="utf-8")
+
+            def proposer(ctx: TargetContext) -> None:
+                f.write_text(self.THEIRS, encoding="utf-8")
+                return None
+
+            report = run_discover(f, RecordingBackend(), proposer, mode="simplify", max_iters=1)
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(f.read_text(encoding="utf-8"), self.THEIRS)
+            self.assertIsNone(report["saved"])
+
+    def test_an_edit_made_during_a_run_that_accepts_a_rewrite_stays_and_the_result_goes_beside_it(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text(self.SRC, encoding="utf-8")
+
+            def proposer(ctx: TargetContext) -> str:
+                f.write_text(self.THEIRS, encoding="utf-8")
+                return self.SIMPLER
+
+            report = run_discover(f, RecordingBackend(), proposer, mode="simplify", max_iters=1)
+            self.assertEqual(report["accepted"], 1, report)
+            self.assertFalse(report["ok"])
+            self.assertIn("changed during the run", report["error"])
+            self.assertEqual(f.read_text(encoding="utf-8"), self.THEIRS)
+            aside = Path(d) / "T.lean.discover"
+            self.assertEqual(report["saved"], str(aside.resolve()))
+            self.assertEqual(aside.read_text(encoding="utf-8"), self.SIMPLER)
+
+
+class TestDiscoverPrivateDeclarations(unittest.TestCase):
+    @staticmethod
+    def snap(*decls: dict) -> dict:
+        return {"ok": True, "declarations": list(decls)}
+
+    def test_private_declarations_keep_their_statements_and_stay(self) -> None:
+        lemma = {"name": "h", "visibility": "priv", "kind": "theorem", "level_params": [], "alpha_type_hash": "1"}
+        helper = {"name": "f", "visibility": "priv", "kind": "def", "level_params": [], "alpha_type_hash": "2"}
+        base = self.snap(lemma, helper)
+        self.assertEqual(private_violations(base, base), [])
+        self.assertEqual(
+            [(v["kind"], v["decl"]) for v in private_violations(base, self.snap({**lemma, "alpha_type_hash": "9"}, helper))],
+            [("private_statement_changed", "h")],
+        )
+        self.assertEqual(
+            [(v["kind"], v["decl"]) for v in private_violations(base, self.snap(lemma))],
+            [("private_decl_removed", "f")],
+        )
+        # A new private helper is fine: it is how a proof gets shorter.
+        new = {**helper, "name": "g"}
+        self.assertEqual(private_violations(base, self.snap(lemma, helper, new)), [])
+
+
+class TestDiscoverCli(unittest.TestCase):
+    def test_with_json_a_failed_cold_check_fails_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("theorem t : True := trivial\n", encoding="utf-8")
+            report = {"ok": True, "accepted": 1, "saved": str(f), "file": str(f)}
+            for cold, code in (({"ok": False, "error": "cold final failed"}, 1), ({"ok": True}, 0)):
+                with self.subTest(cold=cold), \
+                        patch("leanboost.session.ensure_daemon", return_value=Path(d) / "sock"), \
+                        patch("leanboost.discover.run_discover", return_value=dict(report)), \
+                        patch("leanboost.discover.cold_verify", return_value=cold), \
+                        patch("sys.stdout"):
+                    rc = discover_main([str(f), "--root", d, "--proposer", "builtin", "--cold-verify", "1", "--json"])
+                    self.assertEqual(rc, code)
 
 
 class TestDiscoverTimeouts(unittest.TestCase):
@@ -351,6 +447,32 @@ class TestDiscoverWithLean(unittest.TestCase):
             f.read_text(encoding="utf-8").strip(),
             "theorem add_swap (a b : Nat) : a + b = b + a := Nat.add_comm a b",
         )
+
+    def test_a_private_theorem_keeps_its_statement_even_when_nothing_uses_it(self) -> None:
+        src = (
+            "private theorem helper (n : Nat) : n + 0 = n := by\n"
+            "  simp\n\n"
+            "theorem main_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+        )
+        f = self.tmp / "PrivateStatement.lean"
+        f.write_text(src, encoding="utf-8")
+        valid = "private theorem helper (n : Nat) : n + 0 = n := Nat.add_zero n\n"
+
+        def proposer(ctx: TargetContext) -> Proposal:
+            if ctx.attempt == 1:
+                return Proposal(replacement="private theorem helper : True := trivial\n", note="statement to True")
+            if ctx.attempt == 2:
+                return Proposal(full_text="theorem main_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n", note="remove it")
+            return Proposal(replacement=valid, note="term proof")
+
+        report = run_discover(f, PoolBackend(self.pool), proposer, mode="simplify", max_iters=3,
+                              max_attempts_per_target=3, target_filter="helper",
+                              strict_binder_names=True, forbid_added_public=True)
+        reasons = [h["reason"] for h in report["history"]]
+        self.assertIn("private_statement_changed", reasons[0])
+        self.assertIn("private_decl_removed", reasons[1])
+        self.assertTrue(report["history"][2]["accepted"], reasons)
+        self.assertEqual(f.read_text(encoding="utf-8"), src.replace("private theorem helper (n : Nat) : n + 0 = n := by\n  simp\n", valid))
 
     def test_command_proposer_end_to_end(self) -> None:
         src = (

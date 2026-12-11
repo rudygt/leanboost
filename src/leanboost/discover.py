@@ -56,6 +56,9 @@ class TargetContext:
     best_totals: dict[str, Any]
     recent_attempts: list[dict[str, Any]]
     prompt: str
+    # The file as the loop has it now, with every accepted rewrite. The file on disk keeps the original until
+    # the run ends, so a proposer that wants the whole file reads it here.
+    current_text: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -74,8 +77,12 @@ ProposerFn = Callable[[TargetContext], Proposal | str | None]
 
 
 class SessionBackend(Protocol):
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict[str, Any]: ...
-    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict[str, Any]: ...
+    """Checks `file_path` as if it held `text` (when given), without writing it."""
+
+    def profile(
+        self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0, text: str | None = None
+    ) -> dict[str, Any]: ...
+    def interface(self, file_path: Path, *, timeout: float = 120.0, text: str | None = None) -> dict[str, Any]: ...
 
 
 class PoolBackend:
@@ -84,11 +91,13 @@ class PoolBackend:
     def __init__(self, pool: Any) -> None:
         self._pool = pool
 
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict[str, Any]:
-        return self._pool.profile(file_path, fresh=fresh, timeout=timeout)
+    def profile(
+        self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0, text: str | None = None
+    ) -> dict[str, Any]:
+        return self._pool.profile(file_path, fresh=fresh, timeout=timeout, text=text)
 
-    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict[str, Any]:
-        return self._pool.interface(file_path, timeout=timeout)
+    def interface(self, file_path: Path, *, timeout: float = 120.0, text: str | None = None) -> dict[str, Any]:
+        return self._pool.interface(file_path, timeout=timeout, text=text)
 
 
 class DaemonBackend:
@@ -97,23 +106,23 @@ class DaemonBackend:
     def __init__(self, sock: Path) -> None:
         self._sock = sock
 
-    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict[str, Any]:
+    def profile(
+        self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0, text: str | None = None
+    ) -> dict[str, Any]:
         from .session import _rpc
 
-        return _rpc(
-            self._sock,
-            {"op": "profile", "file_path": str(file_path), "fresh": fresh, "timeout": timeout},
-            timeout=timeout + 30.0,
-        )
+        req: dict[str, Any] = {"op": "profile", "file_path": str(file_path), "fresh": fresh, "timeout": timeout}
+        if text is not None:
+            req["text"] = text
+        return _rpc(self._sock, req, timeout=timeout + 30.0)
 
-    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict[str, Any]:
+    def interface(self, file_path: Path, *, timeout: float = 120.0, text: str | None = None) -> dict[str, Any]:
         from .session import _rpc
 
-        return _rpc(
-            self._sock,
-            {"op": "interface", "file_path": str(file_path), "timeout": timeout},
-            timeout=timeout + 30.0,
-        )
+        req: dict[str, Any] = {"op": "interface", "file_path": str(file_path), "timeout": timeout}
+        if text is not None:
+            req["text"] = text
+        return _rpc(self._sock, req, timeout=timeout + 30.0)
 
 
 def choose_mode(profile: dict[str, Any], requested: str = "auto") -> str:
@@ -237,6 +246,52 @@ def evaluate_objective(
         f"delta_tok={diff['delta_tokens']:+d}",
         diff,
     )
+
+
+def private_violations(baseline: dict[str, Any], candidate: dict[str, Any]) -> list[dict[str, Any]]:
+    """What a candidate changed in the file's private declarations, which `compare_interface` leaves to the
+    proofs' discretion for theorems: discover changes proofs only, so every private declaration stays, with
+    its kind, universe parameters and statement. (Private definitions' values are `compare_interface`'s.)"""
+    cand = {d["name"]: d for d in candidate.get("declarations") or [] if d.get("visibility") == "priv"}
+    out: list[dict[str, Any]] = []
+    for b in baseline.get("declarations") or []:
+        if b.get("visibility") != "priv":
+            continue
+        name = b["name"]
+        c = cand.get(name)
+        if c is None:
+            out.append({"kind": "private_decl_removed", "decl": name, "detail": f"private {b.get('kind')} removed"})
+            continue
+        changed = [key for key in ("kind", "level_params", "alpha_type_hash") if c.get(key) != b.get(key)]
+        if changed:
+            out.append({
+                "kind": "private_statement_changed",
+                "decl": name,
+                "detail": f"private {b.get('kind')} changed: {', '.join(changed)}",
+            })
+    return out
+
+
+def _save_result(src_path: Path, work_path: Path, orig_text: str, best_text: str, accepted: int) -> dict[str, Any]:
+    """Write the result. To a separate output file, always. In place, only when a rewrite was accepted and the
+    file still holds what the run started from: someone may have edited it meanwhile, and then their edit
+    stays and the result goes next to it, in `<file>.discover`."""
+    if work_path != src_path:
+        work_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_atomic(work_path, best_text)
+        return {"saved": str(work_path)}
+    if accepted == 0:
+        return {"saved": None}
+    try:
+        on_disk = work_path.read_text(encoding="utf-8")
+    except OSError:
+        on_disk = None
+    if on_disk == orig_text:
+        _write_atomic(work_path, best_text)
+        return {"saved": str(work_path)}
+    aside = work_path.with_name(work_path.name + ".discover")
+    _write_atomic(aside, best_text)
+    return {"saved": str(aside), "conflict": f"{work_path} changed during the run; it was left as it is"}
 
 
 def _lean_lines(text: str) -> list[str]:
@@ -555,9 +610,8 @@ def run_discover(
     src_path = file_path.resolve()
     work_path = output_path.resolve() if output_path else src_path
     orig_text = src_path.read_text(encoding="utf-8")
-    if work_path != src_path:
-        work_path.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(work_path, orig_text)
+    # Every check below goes through the backend with the text (an overlay): the file on disk is not written
+    # until the end, and then only as `_save_result` allows.
 
     best_text = orig_text
     t_start = time.perf_counter()
@@ -586,7 +640,7 @@ def run_discover(
     # 1. Immutable baseline profile + semantic interface. Profiled like the candidates (not `fresh`, which
     # keeps nothing), so the interface check and the first candidate reuse what this elaboration leaves.
     t_base = time.perf_counter()
-    base_prof = backend.profile(work_path, fresh=False, timeout=timeout)
+    base_prof = backend.profile(work_path, fresh=False, timeout=timeout, text=orig_text)
     baseline_s = time.perf_counter() - t_base
     if not base_prof.get("ok"):
         return {
@@ -594,7 +648,7 @@ def run_discover(
             "error": "baseline file failed to elaborate",
             "baseline_profile": base_prof,
         }
-    base_iface = backend.interface(work_path, timeout=timeout)
+    base_iface = backend.interface(work_path, timeout=timeout, text=orig_text)
     if not base_iface.get("ok"):
         return {
             "ok": False,
@@ -674,6 +728,7 @@ def run_discover(
                 best_totals=_summarize_totals(best_prof),
                 recent_attempts=list(prior),
                 prompt=prompt,
+                current_text=best_text,
             )
 
             # Per-attempt record fields for replays: the candidate's text (by hash) and what each step took.
@@ -727,11 +782,10 @@ def run_discover(
                 emit(rec)
                 continue
 
-            # Write candidate and run Gate 1 (warm profile).
+            # Gate 1 (warm profile), on the candidate's text.
             extra["candidate"] = save_candidate(cand_text)
-            _write_atomic(work_path, cand_text)
             t_check = time.perf_counter()
-            cand_prof = backend.profile(work_path, fresh=False, timeout=timeout)
+            cand_prof = backend.profile(work_path, fresh=False, timeout=timeout, text=cand_text)
             extra["check_s"] = round(time.perf_counter() - t_check, 3)
             extra["compiled"] = bool(cand_prof.get("ok")) and not any(
                 d.get("severity") == "error" for d in cand_prof.get("diagnostics") or []
@@ -740,7 +794,6 @@ def run_discover(
                 resolved_mode, best_prof, cand_prof, min_hb_gain=min_hb_gain
             )
             if not obj_ok:
-                _write_atomic(work_path, best_text)
                 err_diags = [
                     {"line": d.get("line"), "severity": d.get("severity"), "message": d.get("message")}
                     for d in (cand_prof.get("diagnostics") or [])
@@ -769,7 +822,7 @@ def run_discover(
 
             # Gate 2: exact semantic fidelity against the immutable baseline interface.
             t_iface = time.perf_counter()
-            cand_iface = backend.interface(work_path, timeout=timeout)
+            cand_iface = backend.interface(work_path, timeout=timeout, text=cand_text)
             extra["interface_s"] = round(time.perf_counter() - t_iface, 3)
             fid = compare_interface(
                 base_iface,
@@ -777,8 +830,11 @@ def run_discover(
                 strict_binder_names=strict_binder_names,
                 forbid_added_public=forbid_added_public,
             )
+            if cand_iface.get("ok"):
+                priv = private_violations(base_iface, cand_iface)
+                if priv:
+                    fid = {**fid, "ok": False, "violations": [*fid["violations"], *priv]}
             if not fid["ok"]:
-                _write_atomic(work_path, best_text)
                 rec = {
                     "event": "iteration",
                     "iteration": it,
@@ -823,14 +879,18 @@ def run_discover(
             history.append(rec)
             emit(rec)
     finally:
-        # Always leave `work_path` at the last verified `best_text`.
-        _write_atomic(work_path, best_text)
+        # Also when the loop stops on an error: what was accepted is kept.
+        saved = _save_result(src_path, work_path, orig_text, best_text, accepted_count)
 
     # The best text, profiled as the baseline was; it was checked when it was accepted, so this reuses that.
-    final_prof = backend.profile(work_path, fresh=False, timeout=timeout) if accepted_count > 0 else base_prof
+    final_prof = (
+        backend.profile(work_path, fresh=False, timeout=timeout, text=best_text) if accepted_count > 0 else base_prof
+    )
     overall_diff = compare_profile(base_prof, final_prof)
     report = {
-        "ok": True,
+        "ok": "conflict" not in saved,
+        **({"error": saved["conflict"]} if "conflict" in saved else {}),
+        "saved": saved["saved"],
         "file": str(work_path),
         "requested_mode": mode,
         "resolved_mode": resolved_mode,
@@ -983,17 +1043,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.cold_verify > 0 and report.get("ok") and report.get("accepted", 0) > 0:
-        final_text = Path(report["file"]).read_text(encoding="utf-8")
+        final_text = Path(report["saved"]).read_text(encoding="utf-8")
         report["cold_verify"] = cold_verify(
             root, orig_text, final_text, stem=f.stem, trials=args.cold_verify, timeout=args.timeout, file_path=f
         )
 
+    cold_failed = "cold_verify" in report and not report["cold_verify"].get("ok")
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
-        return 0 if report.get("ok") else 1
+        return 0 if report.get("ok") and not cold_failed else 1
 
     if not report.get("ok"):
-        print(f"leanboost-discover: {report.get('error', 'failed')}", file=sys.stderr)
+        aside = f"; the result is in {report['saved']}" if report.get("saved") else ""
+        print(f"leanboost-discover: {report.get('error', 'failed')}{aside}", file=sys.stderr)
         return 1
 
     d = report["diff"]
