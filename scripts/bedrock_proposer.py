@@ -44,8 +44,26 @@ The whole file comes first, for its definitions, lemmas and notation, with the c
 out and marked; the request after it shows that command.
 
 Reply with exactly one ```lean code block holding the complete replacement for the whole command, \
-statement included, and nothing after it. If you see no rewrite that meets the objective, reply with the \
-single word NONE."""
+statement included, and nothing after it."""
+
+# After the request, outside the cached prefix: whether this attempt may decline.
+PROPOSE = ("Propose your best rewrite, even if the gain is small or you are unsure it compiles: a rewrite that "
+           "fails costs little, and the checker's errors come back to you on the next attempt.")
+MAY_DECLINE = ("This target has had {n} attempts. If you still see no rewrite that meets the objective, reply "
+               "with the single word NONE instead of a code block.")
+
+
+def earlier_attempts(ledger: Path, file_path: str | None, target: str | None) -> int:
+    """How many answered calls the ledger records for this target of this file (API errors do not count)."""
+    if not ledger.exists() or not target:
+        return 0
+    rows = (json.loads(line) for line in ledger.read_text().splitlines() if line.strip())
+    return sum(1 for r in rows if r.get("file") == file_path and r.get("target") == target and not r.get("error"))
+
+
+def decline_rule(attempts: int, decline_after: int) -> str:
+    """Declining (NONE) is a last resort: allowed only once the target has had `decline_after` attempts."""
+    return MAY_DECLINE.format(n=attempts) if attempts >= decline_after else PROPOSE
 
 
 def ledger_spent(ledger: Path) -> float:
@@ -106,6 +124,8 @@ def main() -> int:
     ap.add_argument("--client", default="mantle", choices=("mantle", "runtime"),
                     help="Bedrock's Messages endpoint (mantle, `anthropic.` model IDs) or its InvokeModel API "
                          "(runtime, inference profile IDs such as `us.anthropic.claude-sonnet-5-5`)")
+    ap.add_argument("--decline-after", type=int, default=2,
+                    help="attempts on a target before the model may reply NONE instead of a rewrite")
     ap.add_argument("--context-chars", type=int, default=150_000,
                     help="how much of the file to send ahead of the request (0: none)")
     ap.add_argument("--price-in", type=float, default=4.0)
@@ -141,7 +161,9 @@ def main() -> int:
     if context:
         content.append({"type": "text", "text": f"The file:\n```lean\n{context}\n```",
                         "cache_control": {"type": "ephemeral"}})
-    content.append({"type": "text", "text": prompt})
+    attempts = earlier_attempts(args.ledger, ctx.get("file_path"), ctx.get("target_decl"))
+    content.append({"type": "text", "text": f"{prompt}\n\n{decline_rule(attempts, args.decline_after)}"})
+    record["earlier_attempts"] = attempts
     try:
         # Streamed: the SDK refuses a plain request whose `max_tokens` could take over 10 minutes.
         with client.messages.stream(

@@ -55,6 +55,19 @@ class TestBedrockProposer(unittest.TestCase):
             f.write_text("import Mathlib\n\ntheorem t : True := trivial\n\ntheorem u : True := t\n", encoding="utf-8")
             self.assertEqual(proposer.file_context(str(f), 1000, 3, 3), before)
 
+    def test_declining_is_allowed_only_after_the_target_has_had_its_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Path(d) / "ledger.jsonl"
+            rows = [{"file": "/A.lean", "target": "t"}, {"file": "/A.lean", "target": "t", "error": "404"},
+                    {"file": "/A.lean", "target": "u"}, {"file": "/B.lean", "target": "t"}, {"file": "/A.lean", "target": "t"}]
+            ledger.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(proposer.earlier_attempts(ledger, "/A.lean", "t"), 2)
+            self.assertEqual(proposer.earlier_attempts(ledger, "/A.lean", "v"), 0)
+        self.assertEqual(proposer.decline_rule(0, 2), proposer.PROPOSE)
+        self.assertEqual(proposer.decline_rule(1, 2), proposer.PROPOSE)
+        self.assertIn("NONE", proposer.decline_rule(2, 2))
+        self.assertNotIn("NONE", proposer.SYSTEM)
+
     def test_the_last_lean_block_is_the_rewrite_and_none_declines(self) -> None:
         reply = "Here:\n```lean\ntheorem a : True := by\n  trivial\n```\nor better:\n```lean\ntheorem a : True := trivial\n```\n"
         self.assertEqual(proposer.lean_block(reply), "theorem a : True := trivial\n")
