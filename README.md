@@ -21,20 +21,22 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 ## Measured
 
 A copy of `PFR/Endgame.lean` (487 lines, imports Mathlib) in the
-[PFR project](https://github.com/teorth/pfr), on one Linux machine (16 cores). The last
-column has Mathlib's tactics built as native code (`leanboost-session native`).
+[PFR project](https://github.com/teorth/pfr), with Lean 4.37.0-rc1 on one Linux machine
+(14 cores). Each check starts as soon as the previous one ends; times are medians of three
+runs (`scripts/bench_pfr.py`). The last column has Mathlib's tactics built as native code
+(`leanboost-session native`).
 
 | What | Time | With native Mathlib |
 |---|---|---|
-| `lake env lean` on the file (every check without leanboost) | 6.1 s | |
-| First `leanboost-session check` (loads imports, checks the whole file) | 6.1 s | 5.0 s |
-| of which starting the worker (imports and warm-up) | 3.5 s | 0.75 s |
-| Check again, nothing changed | 0.5 s | 0.36 s |
-| Add a theorem at the end, check | 0.4 s | 0.36 s |
-| Change a proof in the middle of the file, check | 1.4 s | 1.4 s |
+| `lake env lean` on the file (every check without leanboost) | 5.4 s | |
+| First `leanboost-session check` (loads imports, checks the whole file) | 6.2 s | 5.2 s |
+| of which starting the worker (imports and warm-up) | 0.85 s | 0.78 s |
+| Check again, nothing changed | 0.49 s | 0.37 s |
+| Add a theorem at the end, check | 0.36 s | 0.36 s |
+| Change a proof in the middle of the file, check | 1.7 s | 1.5 s |
 
 Native code speeds up Mathlib's own tactics, not Lean's elaborator: tactic-heavy proofs have
-elaborated 2.4 times faster in our tests, and every new worker starts faster.
+elaborated 2.4 times faster in our tests, and a file's first check is about a second faster.
 
 In an agent loop: leanboost checks files for an agent worker on
 [Tau Ceti](https://github.com/TauCetiProject/TauCeti), a Lean library downstream of Mathlib that
