@@ -103,6 +103,9 @@ def main() -> int:
     ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"))
     ap.add_argument("--max-tokens", type=int, default=32000)
     ap.add_argument("--region", default=None)
+    ap.add_argument("--client", default="mantle", choices=("mantle", "runtime"),
+                    help="Bedrock's Messages endpoint (mantle, `anthropic.` model IDs) or its InvokeModel API "
+                         "(runtime, inference profile IDs such as `us.anthropic.claude-sonnet-5-5`)")
     ap.add_argument("--context-chars", type=int, default=150_000,
                     help="how much of the file to send ahead of the request (0: none)")
     ap.add_argument("--price-in", type=float, default=4.0)
@@ -124,9 +127,10 @@ def main() -> int:
         return BUDGET_EXHAUSTED
 
     import anthropic
-    from anthropic import AnthropicBedrockMantle
+    from anthropic import AnthropicBedrock, AnthropicBedrockMantle
 
-    client = AnthropicBedrockMantle(aws_region=args.region) if args.region else AnthropicBedrockMantle()
+    client_class = AnthropicBedrockMantle if args.client == "mantle" else AnthropicBedrock
+    client = client_class(aws_region=args.region) if args.region else client_class()
     t0 = time.perf_counter()
     record: dict[str, Any] = {
         "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -139,13 +143,15 @@ def main() -> int:
                         "cache_control": {"type": "ephemeral"}})
     content.append({"type": "text", "text": prompt})
     try:
-        resp = client.messages.create(
+        # Streamed: the SDK refuses a plain request whose `max_tokens` could take over 10 minutes.
+        with client.messages.stream(
             model=args.model,
             max_tokens=args.max_tokens,
             system=SYSTEM,
             output_config={"effort": args.effort},
             messages=[{"role": "user", "content": content}],
-        )
+        ) as stream:
+            resp = stream.get_final_message()
     except anthropic.APIStatusError as exc:
         record.update(error=f"{exc.status_code}: {exc.message}", seconds=round(time.perf_counter() - t0, 1), cost_usd=0)
         _append(args.ledger, record)
