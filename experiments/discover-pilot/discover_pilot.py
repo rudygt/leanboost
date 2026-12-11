@@ -103,6 +103,13 @@ class PeakMemory(threading.Thread):
         return round(self.peak_mib, 1)
 
 
+def proposer_command(ledger: Path, budget_usd: float, extra: str) -> str:
+    """The `--proposer-cmd` for `leanboost-discover`. `--no-project`: the proposer needs only `anthropic`, and
+    without it `uv` would build the leanboost checkout this script sits in for every call."""
+    return (f"uv run --quiet --no-project --with 'anthropic[bedrock]' {shlex.quote(str(HERE / 'bedrock_proposer.py'))} "
+            f"--ledger {shlex.quote(str(ledger))} --budget-usd {budget_usd} {extra}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("files", nargs="+", help="files to run the loop on, relative to --project")
@@ -122,8 +129,7 @@ def main() -> int:
     run.mkdir(parents=True, exist_ok=True)
     ledger = (args.ledger or run / "ledger.jsonl").resolve()
     sdir = run / "session"
-    proposer = (f"uv run --quiet --with 'anthropic[bedrock]' {shlex.quote(str(HERE / 'bedrock_proposer.py'))} "
-                f"--ledger {shlex.quote(str(ledger))} --budget-usd {args.budget_usd} {args.proposer_args}")
+    proposer = proposer_command(ledger, args.budget_usd, args.proposer_args)
     env = {**os.environ, "PYTHONPATH": str(SRC)}
     session = [sys.executable, "-m", "leanboost.session"]
     # A rerun into the same run directory keeps the files already done and skips them.

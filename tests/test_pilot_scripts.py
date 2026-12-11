@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -163,3 +164,10 @@ class TestPilotDriver(unittest.TestCase):
                 self.assertEqual(pilot.main(), 2)
             daemon.assert_not_called()
             self.assertEqual(f.read_text(), "theorem t : True := by trivial\n")
+
+    def test_the_proposer_runs_without_building_the_leanboost_checkout(self) -> None:
+        pilot = load("discover_pilot")
+        cmd = shlex.split(pilot.proposer_command(Path("/run/ledger.jsonl"), 5.0, "--effort medium"))
+        self.assertEqual(cmd[:3], ["uv", "run", "--quiet"])
+        self.assertIn("--no-project", cmd[: cmd.index("--with")])
+        self.assertEqual(cmd[-2:], ["--effort", "medium"])
