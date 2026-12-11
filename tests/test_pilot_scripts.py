@@ -1,0 +1,93 @@
+"""The pilot scripts in `scripts/`: budget gate, cost arithmetic, reply parsing and process measurement."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def load(name: str):
+    sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+proposer = load("bedrock_proposer")
+pilot = load("discover_pilot")
+replay = load("replay_plain_lean")
+PRICES = {"in": 4.0, "out": 20.0, "cache_write": 5.0, "cache_read": 0.2}
+
+
+class TestBedrockProposer(unittest.TestCase):
+    def test_cost_counts_every_kind_of_token_at_its_rate(self) -> None:
+        usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000, "cache_creation_input_tokens": 1_000_000,
+                 "cache_read_input_tokens": 1_000_000}
+        self.assertAlmostEqual(proposer.cost(usage, PRICES), 4.0 + 20.0 + 5.0 + 0.2)
+
+    def test_the_worst_case_covers_a_full_length_reply(self) -> None:
+        self.assertGreaterEqual(proposer.worst_case(4000, 16000, PRICES), 16000 * 20.0 / 1e6)
+
+    def test_the_last_lean_block_is_the_rewrite_and_none_declines(self) -> None:
+        reply = "Here:\n```lean\ntheorem a : True := by\n  trivial\n```\nor better:\n```lean\ntheorem a : True := trivial\n```\n"
+        self.assertEqual(proposer.lean_block(reply), "theorem a : True := trivial\n")
+        self.assertIsNone(proposer.lean_block("NONE"))
+        self.assertIsNone(proposer.lean_block("no code here"))
+
+    def test_a_call_that_could_overrun_the_budget_is_not_made(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Path(d) / "ledger.jsonl"
+            ledger.write_text(json.dumps({"cost_usd": 9.9}) + "\n" + json.dumps({"cost_usd": 0.05}) + "\n")
+            self.assertAlmostEqual(proposer.ledger_spent(ledger), 9.95)
+            done = subprocess.run([sys.executable, str(SCRIPTS / "bedrock_proposer.py"), "--ledger", str(ledger),
+                                   "--budget-usd", "10"], input=json.dumps({"prompt": "x" * 100}), text=True,
+                                  capture_output=True, env={**os.environ, "PYTHONPATH": ""})
+            self.assertEqual(done.returncode, proposer.BUDGET_EXHAUSTED, done.stderr)
+            self.assertIn("budget", done.stderr)
+            self.assertEqual(len(ledger.read_text().splitlines()), 2)  # no call, so nothing new in the ledger
+
+
+class TestMeasurement(unittest.TestCase):
+    def test_the_tree_of_a_process_includes_its_children_and_their_cpu(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "import time\nt=time.time()\nwhile time.time()-t<0.3: pass\ntime.sleep(5)"])
+        try:
+            self.assertTrue(pilot_wait(lambda: pilot.tree_cpu_s(os.getpid()) > 0.2))
+            self.assertIn(child.pid, pilot.process_tree(os.getpid()))
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_a_replayed_check_reports_exit_cpu_and_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "lean"
+            fake.write_text("#!/bin/sh\necho \"checking $1\"\nexit 1\n")
+            fake.chmod(0o755)
+            res = replay.run_lean(str(fake), [], Path(d) / "A.lean", dict(os.environ), Path(d), timeout=30)
+            self.assertEqual(res["exit"], 1)
+            self.assertIn("checking", res["output_tail"])
+            self.assertGreaterEqual(res["cpu_s"], 0.0)
+            self.assertGreater(res["max_rss_mib"], 0.0)
+
+
+def pilot_wait(cond, timeout: float = 5.0) -> bool:
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+if __name__ == "__main__":
+    unittest.main()

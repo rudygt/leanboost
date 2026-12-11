@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""A `leanboost-discover --proposer-cmd` that asks Claude on Amazon Bedrock for a rewrite, within a budget.
+
+Reads the loop's `TargetContext` JSON on stdin and prints the replacement Lean command as JSON
+(`{"replacement": ..., "note": ...}`); prints nothing when the model gives no usable code.
+
+Every call is appended to `--ledger` (JSONL) with its token counts and cost. Before a call, the cost of
+the ledger so far plus this call's worst case (its whole prompt plus `--max-tokens` of output) must stay
+within `--budget-usd`; otherwise the script exits 3 without calling, and the loop moves on. Run one
+loop at a time per ledger.
+
+Costs use the `--price-*` rates, in USD per million tokens. The defaults are Anthropic's list prices for
+Claude Opus 5.5; Bedrock sets its own, so pass Bedrock's rates for an exact ledger.
+
+Credentials come from the usual AWS sources (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/
+`AWS_SESSION_TOKEN`, or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`), the region from `--region`,
+`AWS_REGION` or `AWS_DEFAULT_REGION`. Needs `anthropic[bedrock]`.
+
+    leanboost-discover F.lean --proposer-cmd \\
+      "uv run --with 'anthropic[bedrock]' scripts/bedrock_proposer.py --ledger run/ledger.jsonl --budget-usd 25"
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+BUDGET_EXHAUSTED = 3
+
+SYSTEM = """You rewrite one Lean 4 command (a theorem, lemma or definition) from a file that builds on \
+Mathlib, as the request describes. A checker compiles your rewrite in place of the original and rejects \
+it if it fails to compile, adds warnings, changes the statement (name, binders, type), changes the value \
+of a non-theorem definition, or uses new axioms, `sorry` or `native_decide`.
+
+Reply with exactly one ```lean code block holding the complete replacement for the whole command, \
+statement included, and nothing after it. If you see no rewrite that meets the objective, reply with the \
+single word NONE."""
+
+
+def ledger_spent(ledger: Path) -> float:
+    if not ledger.exists():
+        return 0.0
+    return sum(float(json.loads(line).get("cost_usd") or 0) for line in ledger.read_text().splitlines() if line.strip())
+
+
+def cost(usage: dict[str, int], prices: dict[str, float]) -> float:
+    return (usage.get("input_tokens", 0) * prices["in"] + usage.get("cache_creation_input_tokens", 0) * prices["cache_write"]
+            + usage.get("cache_read_input_tokens", 0) * prices["cache_read"]
+            + usage.get("output_tokens", 0) * prices["out"]) / 1_000_000
+
+
+def worst_case(prompt_chars: int, max_tokens: int, prices: dict[str, float]) -> float:
+    """A call's highest possible cost: about 2 characters per token for Lean code is generous, every input
+    token billed as a cache write (the dearest input rate), and every allowed output token used."""
+    return (prompt_chars / 2 * max(prices["in"], prices["cache_write"]) + max_tokens * prices["out"]) / 1_000_000
+
+
+def lean_block(text: str) -> str | None:
+    """The last fenced code block of `text`, or None when the reply has none or declines."""
+    blocks = re.findall(r"```(?:lean4?|)\s*\n(.*?)```", text, flags=re.S)
+    if not blocks or text.strip() == "NONE":
+        return None
+    return blocks[-1].rstrip("\n") + "\n"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--ledger", required=True, type=Path)
+    ap.add_argument("--budget-usd", required=True, type=float)
+    ap.add_argument("--model", default="anthropic.claude-opus-5-5")
+    ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"))
+    ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--region", default=None)
+    ap.add_argument("--price-in", type=float, default=4.0)
+    ap.add_argument("--price-out", type=float, default=20.0)
+    ap.add_argument("--price-cache-write", type=float, default=5.0)
+    ap.add_argument("--price-cache-read", type=float, default=0.20)
+    args = ap.parse_args()
+    prices = {"in": args.price_in, "out": args.price_out, "cache_write": args.price_cache_write,
+              "cache_read": args.price_cache_read}
+
+    ctx = json.load(sys.stdin)
+    prompt = ctx["prompt"]
+    spent = ledger_spent(args.ledger)
+    worst = worst_case(len(SYSTEM) + len(prompt), args.max_tokens, prices)
+    if spent + worst > args.budget_usd:
+        print(f"budget: ${spent:.2f} of ${args.budget_usd:.2f} spent; this call could cost up to ${worst:.2f}",
+              file=sys.stderr)
+        return BUDGET_EXHAUSTED
+
+    import anthropic
+    from anthropic import AnthropicBedrockMantle
+
+    client = AnthropicBedrockMantle(aws_region=args.region) if args.region else AnthropicBedrockMantle()
+    t0 = time.perf_counter()
+    record: dict[str, Any] = {
+        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "file": ctx.get("file_path"), "target": ctx.get("target_decl"), "attempt": ctx.get("attempt"),
+        "model": args.model, "effort": args.effort,
+    }
+    try:
+        resp = client.messages.create(
+            model=args.model,
+            max_tokens=args.max_tokens,
+            system=SYSTEM,
+            output_config={"effort": args.effort},
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except anthropic.APIStatusError as exc:
+        record.update(error=f"{exc.status_code}: {exc.message}", seconds=round(time.perf_counter() - t0, 1), cost_usd=0)
+        _append(args.ledger, record)
+        print(f"Bedrock error {exc.status_code}: {exc.message}", file=sys.stderr)
+        return 1
+    except anthropic.APIConnectionError as exc:
+        print(f"Bedrock connection error: {exc}", file=sys.stderr)
+        return 1
+
+    usage = {k: int(getattr(resp.usage, k, 0) or 0) for k in
+             ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")}
+    text = "".join(b.text for b in resp.content if b.type == "text")
+    record.update(usage=usage, cost_usd=round(cost(usage, prices), 5), stop_reason=resp.stop_reason,
+                  seconds=round(time.perf_counter() - t0, 1), request_id=getattr(resp, "_request_id", None))
+    _append(args.ledger, record)
+
+    if resp.stop_reason != "end_turn":  # `refusal` or `max_tokens`: no usable rewrite this time
+        return 0
+    code = lean_block(text)
+    if code is None:
+        return 0
+    print(json.dumps({"replacement": code, "note": f"{args.model} {args.effort}, ${record['cost_usd']:.3f}"}))
+    return 0
+
+
+def _append(ledger: Path, record: dict[str, Any]) -> None:
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

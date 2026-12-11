@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import re
 import statistics
@@ -521,6 +522,19 @@ def run_discover(
     best_text = orig_text
     t_start = time.perf_counter()
 
+    candidates_dir = log_path.with_name(log_path.stem + ".candidates") if log_path is not None else None
+
+    def save_candidate(text: str) -> str | None:
+        """With a log: keep `text` as `<log stem>.candidates/<sha256>.lean`, for replaying the run later."""
+        if candidates_dir is None:
+            return None
+        sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        candidates_dir.mkdir(parents=True, exist_ok=True)
+        out = candidates_dir / f"{sha}.lean"
+        if not out.exists():
+            out.write_text(text, encoding="utf-8")
+        return sha
+
     def emit(ev: dict[str, Any]) -> None:
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -530,7 +544,9 @@ def run_discover(
             on_event(ev)
 
     # 1. Immutable baseline profile + semantic interface.
+    t_base = time.perf_counter()
     base_prof = backend.profile(work_path, fresh=True, timeout=timeout)
+    baseline_s = time.perf_counter() - t_base
     if not base_prof.get("ok"):
         return {
             "ok": False,
@@ -554,6 +570,9 @@ def run_discover(
 
     emit({
         "event": "start",
+        "work_file": str(work_path),
+        "baseline_candidate": save_candidate(orig_text),
+        "baseline_s": round(baseline_s, 3),
         "file": str(work_path),
         "requested_mode": mode,
         "resolved_mode": resolved_mode,
@@ -616,7 +635,11 @@ def run_discover(
                 prompt=prompt,
             )
 
+            # Per-attempt record fields for replays: the candidate's text (by hash) and what each step took.
+            extra: dict[str, Any] = {}
+            t_prop = time.perf_counter()
             raw_prop = proposer(ctx)
+            extra["proposer_s"] = round(time.perf_counter() - t_prop, 3)
             if raw_prop is None:
                 prop = Proposal()
             elif isinstance(raw_prop, str):
@@ -632,6 +655,7 @@ def run_discover(
                 rec = {
                     "event": "iteration",
                     "iteration": it,
+                    **extra,
                     "attempt": attempt_no,
                     "target": tkey,
                     "accepted": False,
@@ -648,6 +672,7 @@ def run_discover(
                 rec = {
                     "event": "iteration",
                     "iteration": it,
+                    **extra,
                     "attempt": attempt_no,
                     "target": tkey,
                     "accepted": False,
@@ -662,8 +687,14 @@ def run_discover(
                 continue
 
             # Write candidate and run Gate 1 (warm profile).
+            extra["candidate"] = save_candidate(cand_text)
             work_path.write_text(cand_text, encoding="utf-8")
+            t_check = time.perf_counter()
             cand_prof = backend.profile(work_path, fresh=False, timeout=timeout)
+            extra["check_s"] = round(time.perf_counter() - t_check, 3)
+            extra["compiled"] = bool(cand_prof.get("ok")) and not any(
+                d.get("severity") == "error" for d in cand_prof.get("diagnostics") or []
+            )
             obj_ok, obj_reason, diff = evaluate_objective(
                 resolved_mode, best_prof, cand_prof, min_hb_gain=min_hb_gain
             )
@@ -677,6 +708,7 @@ def run_discover(
                 rec = {
                     "event": "iteration",
                     "iteration": it,
+                    **extra,
                     "attempt": attempt_no,
                     "target": tkey,
                     "accepted": False,
@@ -695,7 +727,9 @@ def run_discover(
                 continue
 
             # Gate 2: exact semantic fidelity against the immutable baseline interface.
+            t_iface = time.perf_counter()
             cand_iface = backend.interface(work_path, timeout=timeout)
+            extra["interface_s"] = round(time.perf_counter() - t_iface, 3)
             fid = compare_interface(
                 base_iface,
                 cand_iface,
@@ -707,6 +741,7 @@ def run_discover(
                 rec = {
                     "event": "iteration",
                     "iteration": it,
+                    **extra,
                     "attempt": attempt_no,
                     "target": tkey,
                     "accepted": False,
@@ -732,6 +767,7 @@ def run_discover(
             rec = {
                 "event": "iteration",
                 "iteration": it,
+                **extra,
                 "attempt": attempt_no,
                 "target": tkey,
                 "accepted": True,

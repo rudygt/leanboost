@@ -59,6 +59,24 @@ class TestDiscoverTimeouts(unittest.TestCase):
             self.assertIn("timed out", report["history"][0]["reason"])
             self.assertEqual(f.read_text(encoding="utf-8"), src)
 
+    def test_the_log_keeps_each_candidate_and_what_its_steps_took(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f, log = Path(d) / "T.lean", Path(d) / "run.jsonl"
+            src = "theorem t : True := by\n  trivial\n"
+            f.write_text(src, encoding="utf-8")
+            report = run_discover(f, OneProofBackend(), lambda ctx: "theorem t : True := trivial\n", mode="simplify",
+                                  max_iters=1, log_path=log)
+            self.assertTrue(report["ok"], report)
+            events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            start = next(e for e in events if e["event"] == "start")
+            it = next(e for e in events if e["event"] == "iteration")
+            cands = log.with_name("run.candidates")
+            self.assertEqual((cands / f"{start['baseline_candidate']}.lean").read_text(encoding="utf-8"), src)
+            self.assertEqual((cands / f"{it['candidate']}.lean").read_text(encoding="utf-8"), "theorem t : True := trivial\n")
+            self.assertTrue(it["compiled"])
+            for key in ("proposer_s", "check_s"):  # `interface_s` only once a candidate passes the objective
+                self.assertGreaterEqual(it[key], 0.0, key)
+
     def test_cold_verify_reports_a_lean_run_that_times_out(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             lake = Path(d) / "lake"
