@@ -46,6 +46,15 @@ class TestBedrockProposer(unittest.TestCase):
             self.assertEqual(proposer.file_context(str(f), 0), "")
             self.assertEqual(proposer.file_context(str(Path(d) / "missing.lean"), 100), "")
 
+    def test_the_file_context_cuts_out_the_target_so_edits_to_it_keep_the_cached_text(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "A.lean"
+            f.write_text("import Mathlib\n\ntheorem t : True := by\n  trivial\n\ntheorem u : True := t\n", encoding="utf-8")
+            before = proposer.file_context(str(f), 1000, 3, 4)
+            self.assertEqual(before, f"import Mathlib\n\n{proposer.TARGET_MARK}\n\ntheorem u : True := t\n")
+            f.write_text("import Mathlib\n\ntheorem t : True := trivial\n\ntheorem u : True := t\n", encoding="utf-8")
+            self.assertEqual(proposer.file_context(str(f), 1000, 3, 3), before)
+
     def test_the_last_lean_block_is_the_rewrite_and_none_declines(self) -> None:
         reply = "Here:\n```lean\ntheorem a : True := by\n  trivial\n```\nor better:\n```lean\ntheorem a : True := trivial\n```\n"
         self.assertEqual(proposer.lean_block(reply), "theorem a : True := trivial\n")

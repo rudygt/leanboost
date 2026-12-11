@@ -40,8 +40,8 @@ of a non-theorem definition, or uses new axioms, `sorry` or `native_decide`. Pro
 warnings as errors and run Mathlib's style linters: keep every line at most 100 characters, and leave \
 no unused variables, unused `have`s or unreachable tactics.
 
-The whole file comes first, for its definitions, lemmas and notation; the request after it names the \
-command to rewrite.
+The whole file comes first, for its definitions, lemmas and notation, with the command to rewrite cut \
+out and marked; the request after it shows that command.
 
 Reply with exactly one ```lean code block holding the complete replacement for the whole command, \
 statement included, and nothing after it. If you see no rewrite that meets the objective, reply with the \
@@ -66,16 +66,24 @@ def worst_case(prompt_chars: int, max_tokens: int, prices: dict[str, float]) -> 
     return (prompt_chars / 2 * max(prices["in"], prices["cache_write"]) + max_tokens * prices["out"]) / 1_000_000
 
 
-def file_context(path: str | None, max_chars: int) -> str:
-    """The current file, for its local definitions and lemmas; when longer than `max_chars`, its last
-    `max_chars` characters. Placed before the request and cached, so later attempts on the same file
-    version reread it at the cache price."""
+TARGET_MARK = "-- (the command to rewrite stands here; the request below shows it)"
+
+
+def file_context(path: str | None, max_chars: int, start_line: int | None = None, end_line: int | None = None) -> str:
+    """The current file, for its local definitions and lemmas, with the target's lines (1-indexed, inclusive)
+    replaced by `TARGET_MARK`; when longer than `max_chars`, its last `max_chars` characters.
+
+    It goes before the request and is cached. The target is cut out because the edits change only the target:
+    later attempts on the same target, after an edit was accepted too, reread the same text at the cache price."""
     if not path or max_chars <= 0:
         return ""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except OSError:
         return ""
+    if start_line and end_line and 1 <= start_line <= end_line:
+        lines = text.splitlines(keepends=True)
+        text = "".join(lines[: start_line - 1]) + TARGET_MARK + "\n" + "".join(lines[end_line:])
     return text[-max_chars:]
 
 
@@ -93,7 +101,7 @@ def main() -> int:
     ap.add_argument("--budget-usd", required=True, type=float)
     ap.add_argument("--model", default="anthropic.claude-opus-5-5")
     ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh", "max"))
-    ap.add_argument("--max-tokens", type=int, default=16000)
+    ap.add_argument("--max-tokens", type=int, default=32000)
     ap.add_argument("--region", default=None)
     ap.add_argument("--context-chars", type=int, default=150_000,
                     help="how much of the file to send ahead of the request (0: none)")
@@ -107,7 +115,7 @@ def main() -> int:
 
     ctx = json.load(sys.stdin)
     prompt = ctx["prompt"]
-    context = file_context(ctx.get("file_path"), args.context_chars)
+    context = file_context(ctx.get("file_path"), args.context_chars, ctx.get("start_line"), ctx.get("end_line"))
     spent = ledger_spent(args.ledger)
     worst = worst_case(len(SYSTEM) + len(context) + len(prompt), args.max_tokens, prices)
     if spent + worst > args.budget_usd:
