@@ -29,7 +29,9 @@
   hash for a statement you type.
 - **Profiling and fidelity.** `profile` records wall time, `IO.getNumHeartbeats`, unique
   substantive `InfoTree` tactic spans, and syntax-tree token counts per command inside the
-  same forked worker. `fidelity` walks the file's kernel environment (skipping spliced
-  `staleProofs` checkpoints so axiom checks never read stale proofs) to hash alpha-normalized
-  types and non-theorem bodies, and records each declaration's attributes and its axioms from
-  Lean's `collectAxioms`.
+  same forked worker. `fidelity` walks the file's kernel environment to hash alpha-normalized
+  types and non-theorem bodies, and records each declaration's attributes and its axioms. After
+  a proof edit it reuses the later commands' checkpoints like any check does: those still hold
+  the old proof, so each constant is read from the state of the command that declared it, and
+  axioms are collected through that current version (imported constants use Lean's
+  `collectAxioms`).

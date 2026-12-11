@@ -128,6 +128,11 @@ structure CmdCheckpoint where
   /-- `stateAfter.env` may hold an outdated proof of an earlier theorem: the checkpoint was spliced after
   a proof edit, or elaborated on such a state. Only commands with `blindToProofs` may run on it. -/
   staleProofs : Bool
+  /-- Spliced after a proof edit that changed the internal constants its command declares (an `omega`
+  `_proof_1`, an auxiliary lemma, a `native_decide` axiom). A later proof elaborated afresh can pick those up
+  through the auxiliary-lemma cache, so `stateAfter.env` may differ from a fresh elaboration by more than
+  outdated proofs. Checks may still run on it; `interface` does not, since the axioms it reads could be wrong. -/
+  staleAxioms : Bool := false
 
 /-- The text a file had when its checkpoints were taken, and the checkpoints. -/
 structure FileCache where
@@ -311,15 +316,10 @@ def proofHeaderOf (text : String) (stx : Syntax) : Option String := do
   let bodyStart ← body.getPos?
   return sliceBytes text start.byteIdx bodyStart.byteIdx
 
-/-- The constants `after` adds over `before` that a later command can refer to. Aux lemmas
-(`foo._proof_1_1` from `grind`, `omega`, `decide +kernel`), matchers (`foo.match_1`) and equation
-lemmas are left out: they are named after their parent declaration or derived again on demand, and
-whether a proof makes them changes with every proof edit. -/
-def addedConstants (before after : Environment) : Array (Name × ConstantInfo) :=
+/-- The constants `after` adds to `before` whose names satisfy `keep`. -/
+def newConstants (before after : Environment) (keep : Name → Bool) : Array (Name × ConstantInfo) :=
   let push (out : Array (Name × ConstantInfo)) (n : Name) (ci : ConstantInfo) :=
-    if !before.contains n && !((privateToUserName? n).getD n).isInternalDetail && !isReservedName after n then
-      out.push (n, ci)
-    else out
+    if !before.contains n && keep n then out.push (n, ci) else out
   let next := after.toKernelEnv.constants.map₂
   -- Newer Lean versions skip unchanged branches of the persistent constant map.
   let added : Array (Name × ConstantInfo) := by
@@ -327,6 +327,13 @@ def addedConstants (before after : Environment) : Array (Name × ConstantInfo) :
     | exact Lean.PersistentHashMap.foldlNewEntries push next before.toKernelEnv.constants.map₂ #[]
     | exact next.foldl push #[]
   added.reverse
+
+/-- The constants `after` adds over `before` that a later command can refer to. Aux lemmas
+(`foo._proof_1_1` from `grind`, `omega`, `decide +kernel`), matchers (`foo.match_1`) and equation
+lemmas are left out: they are named after their parent declaration or derived again on demand, and
+whether a proof makes them changes with every proof edit. -/
+def addedConstants (before after : Environment) : Array (Name × ConstantInfo) :=
+  newConstants before after fun n => !((privateToUserName? n).getD n).isInternalDetail && !isReservedName after n
 
 /-- Same names, kinds, universe parameters and types; the same values except for theorems, whose
 proofs later commands cannot observe through elaboration. -/
@@ -388,9 +395,12 @@ stayed inside the body of one `theorem`/`lemma`/`example`: the rest of the file 
 command's header is unchanged, and it declares the same constants with the same statements. For a full
 check every later cached command must be blind to proofs. A goal or tactic query can reuse a prefix of
 that suffix if it already covers the target line. Reused checkpoints are shifted and marked as holding
-`staleProofs` so a later command that observes proofs can still get a fresh environment. -/
+`staleProofs` so a later command that observes proofs can still get a fresh environment, and as
+`staleAxioms` when the edit changed the command's internal constants. With `sameInternals` that case does
+not splice. -/
 def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before : Environment)
-    (fresh : CmdCheckpoint) (stopBeforeLine? : Option Nat) : Option (Array CmdCheckpoint) := do
+    (fresh : CmdCheckpoint) (stopBeforeLine? : Option Nat) (sameInternals : Bool := false) :
+    Option (Array CmdCheckpoint) := do
   let oldCp ← old.cps[k]?
   guard (k + 1 < old.cps.size)
   let oldSize := old.text.utf8ByteSize
@@ -403,6 +413,10 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
   let newHdr ← fresh.proofHeader?
   guard (oldHdr == newHdr)
   guard (sameInterface (addedConstants before fresh.stateAfter.env) (addedConstants before oldCp.stateAfter.env))
+  let internalsKept :=
+    sameInterface (newConstants before fresh.stateAfter.env fun _ => true)
+      (newConstants before oldCp.stateAfter.env fun _ => true)
+  guard (internalsKept || !sameInternals)
   let dLine : Int := countNewlines fresh.cmdSlice - countNewlines oldCp.cmdSlice
   let rest := old.cps.extract (k + 1) old.cps.size
   let stop := (rest.findIdx? (!·.blindToProofs)).getD rest.size
@@ -411,7 +425,8 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
     let targetLine ← stopBeforeLine?
     let last ← reusable.back?
     guard ((last.endLine + dLine).toNat > targetLine)
-  return reusable.map fun cp => { cp.shift dByte dLine with staleProofs := true }
+  return reusable.map fun cp =>
+    { cp.shift dByte dLine with staleProofs := true, staleAxioms := cp.staleAxioms || !internalsKept }
 
 /-- The command holding a `goals`/`try` target, elaborated in the parent with info trees. Requests
 at any line of the same unchanged command, from the same checkpoint, reuse it. -/
@@ -536,7 +551,7 @@ def syncCheckpoints
     (versions : Array FileCache)
     (stopBeforeLine? : Option Nat)
     (allowSplice : Bool)
-    (nextId : IO.Ref Nat) : IO SyncResult := do
+    (nextId : IO.Ref Nat) (sameInternals : Bool := false) : IO SyncResult := do
   let matched := versions.map fun v => (v,
     if fullText == v.text then v.cps.size else matchPrefix fullText hdrParser.pos.byteIdx v.cps)
   let k := matched.foldl (fun m (_, kv) => max m kv) 0
@@ -597,7 +612,7 @@ def syncCheckpoints
     added := added + 1
     let mut last := cp
     if first && allowSplice then
-      if let some rest := spliceFrom.findSome? (spliceAfterProofEdit · k fullText cstate.env cp stopBeforeLine?) then
+      if let some rest := spliceFrom.findSome? (spliceAfterProofEdit · k fullText cstate.env cp stopBeforeLine? sameInternals) then
         cps := cps ++ rest
         reused := rest.size
         last := rest.back?.getD cp
@@ -1990,13 +2005,19 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let maxFiles := stMut0.maxFiles
   let versions := cachedVersions stMut0.fileCaches cacheKey
   -- `interface` runs on `staleProofs` states too: it reads each constant from the state of the command that
-  -- declared it (`fileConstant?`), which is current.
-  let opVersions := versions
+  -- declared it (`fileConstant?`), which is current. Not on `staleAxioms` ones, where a later proof elaborated
+  -- afresh could use an auxiliary lemma the edit added, and it splices only when an edit kept those.
+  let opVersions :=
+    if op == "interface" then
+      versions.map fun v => { v with cps := v.cps.extract 0 ((v.cps.findIdx? (·.staleAxioms)).getD v.cps.size) }
+    else
+      versions
   let opAllowSplice := sess.allowSplice
   let targetLine? : Option Nat :=
     if op == "goals" || op == "try" || op == "try_many" then (reqJson.getObjValAs? Nat "line").toOption else none
   let tSync ← IO.monoNanosNow
   let res ← syncCheckpoints ictx fullText cacheKey hdrParser fileBase opVersions targetLine? opAllowSplice nextId
+    (sameInternals := op == "interface")
   let tSynced ← IO.monoNanosNow
   -- A goals/try sync stops at its target. Stored as a version after an edit above the target, it
   -- would push out a version whose suffix the next check can still splice.

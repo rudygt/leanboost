@@ -695,6 +695,47 @@ class TestFileSession(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
 
+    def test_the_interface_after_an_edit_that_adds_internal_constants_matches_a_fresh_elaboration(self) -> None:
+        """A proof edit can add internal constants: `omega`'s `_proof_1`, a `native_decide` axiom, an
+        auxiliary lemma that a later, unchanged theorem then shares through the auxiliary-lemma cache. The
+        reused later states do not have them, so the interface must report what a fresh elaboration does."""
+        cases = {
+            "omega": (
+                "theorem a1 (x : Nat) (h : x > 3) : x ≠ 2 := fun e => absurd h (e ▸ by decide)\n\n"
+                "theorem a2 : True := trivial\n\ntheorem a3 : True := trivial\n",
+                ":= fun e => absurd h (e ▸ by decide)", ":= by omega", {"a1"}),
+            "native_decide": (
+                "theorem a1 : 2 + 2 = 4 := rfl\n\ntheorem a2 : 2 + 2 = 4 := a1\n\ntheorem a3 : True := trivial\n",
+                "a1 : 2 + 2 = 4 := rfl", "a1 : 2 + 2 = 4 := by native_decide", {"a1", "a2"}),
+            "shared auxiliary lemma": (
+                "theorem a1 : ∀ x : Nat, x = x := by\n  exact fun x => rfl\n\n"
+                "theorem a2 : True := trivial\n\n"
+                "theorem a3 : ∀ x : Nat, x = x := by\n  as_aux_lemma =>\n    intro x; rfl\n\n"
+                "theorem a4 : True := trivial\n",
+                "exact fun x => rfl",
+                "as_aux_lemma =>\n    intro x; exact Classical.byContradiction fun h => h rfl", {"a1", "a3"}),
+        }
+
+        def axioms(iface: dict) -> dict[str, list[str]]:
+            self.assertTrue(iface.get("ok"), iface)
+            return {d["name"]: d["axioms"] for d in iface["declarations"] if d["name"].startswith("a")}
+
+        for label, (base, old, new, gained) in cases.items():
+            with self.subTest(label):
+                f = self.tmp / f"Internals{len(label)}.lean"
+                f.write_text(base, encoding="utf-8")
+                before = axioms(self.pool.interface(f))
+                f.write_text(base.replace(old, new), encoding="utf-8")
+                self.assertTrue(self.pool.check(f).get("ok"))
+                warm = axioms(self.pool.interface(f))
+                fresh_pool = FileSessionPool(root=self.tmp, max_open=1, lean_options={})
+                try:
+                    fresh = axioms(fresh_pool.interface(f))
+                finally:
+                    fresh_pool.close()
+                self.assertEqual(warm, fresh)
+                self.assertEqual({n for n in fresh if fresh[n] != before[n]}, gained, fresh)
+
     def test_the_interface_after_proof_edits_reuses_later_commands_and_reports_current_axioms(self) -> None:
         """After a proof edit the interface reuses the later commands, whose states still hold the old proof,
         and still reports each theorem's current axioms, through the theorems that use the edited one. A second
