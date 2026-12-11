@@ -10,7 +10,7 @@ peak memory, and whether plain Lean's verdict (compiles or not) agrees with the 
 flags, as leanboost applies them. Skipping `lake env` on each check keeps the baseline as cheap as plain
 Lean can be.
 
-    scripts/replay_plain_lean.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1
+    experiments/discover-pilot/replay_plain_lean.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1
 """
 
 from __future__ import annotations

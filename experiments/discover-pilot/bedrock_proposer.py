@@ -17,7 +17,7 @@ Credentials come from the usual AWS sources (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACC
 `AWS_REGION` or `AWS_DEFAULT_REGION`. Needs `anthropic[bedrock]`.
 
     leanboost-discover F.lean --proposer-cmd \\
-      "uv run --with 'anthropic[bedrock]' scripts/bedrock_proposer.py --ledger run/ledger.jsonl --budget-usd 25"
+      "uv run --with 'anthropic[bedrock]' experiments/discover-pilot/bedrock_proposer.py --ledger run/ledger.jsonl --budget-usd 25"
 """
 
 from __future__ import annotations

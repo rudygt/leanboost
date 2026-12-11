@@ -7,7 +7,7 @@ No interface (fidelity) checks run, so these are the compile checks alone. Each 
 CPU time of the daemon and every process under it, and the summed proportional memory (PSS) of that tree after
 the check; a sampler also records the tree's peak while the file's checks run. The file is restored afterwards.
 
-    scripts/replay_leanboost.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1
+    experiments/discover-pilot/replay_leanboost.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1
 """
 
 from __future__ import annotations

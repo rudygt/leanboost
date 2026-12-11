@@ -2,15 +2,15 @@
 """Run `leanboost-discover` over several files of one project within one LLM budget, and measure leanboost.
 
 For each file, in order: start a fresh leanboost daemon, run the loop on the file in place with the
-Bedrock proposer (`scripts/bedrock_proposer.py`), then save what it changed as `<run>/<name>.diff` and
+Bedrock proposer (`experiments/discover-pilot/bedrock_proposer.py`), then save what it changed as `<run>/<name>.diff` and
 restore the file, so the checkout ends as it started. Files run one at a time; the run stops starting new
 ones when the ledger cannot cover another call.
 
 Besides the loop's own logs, it records the CPU time (user + system) of the daemon and every process
 under it, workers included, and the peak of their summed proportional memory (PSS), sampled each second.
-`scripts/replay_plain_lean.py` then checks the same candidates with plain Lean for the comparison.
+`experiments/discover-pilot/replay_plain_lean.py` then checks the same candidates with plain Lean for the comparison.
 
-    scripts/discover_pilot.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1 \\
+    experiments/discover-pilot/discover_pilot.py --project ~/papers/formal-papers --run ~/papers/runs/pilot-1 \\
       --budget-usd 25 PaperLib/A.lean PaperLib/B.lean
 """
 

@@ -1,4 +1,4 @@
-"""The pilot scripts in `scripts/`: budget gate, cost arithmetic, reply parsing and process measurement."""
+"""The pilot scripts in `experiments/discover-pilot/`: budget gate, cost arithmetic, reply parsing and process measurement."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPTS = Path(__file__).resolve().parent.parent / "experiments" / "discover-pilot"
 
 
 def load(name: str):
