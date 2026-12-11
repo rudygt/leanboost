@@ -1,0 +1,98 @@
+diff --git a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+index c1866450c..f9513ae35 100644
+--- a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
++++ b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+@@ -397,8 +397,8 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+   have hm4 : 4 ≤ m := Nat.le_floor hfour_le_inv
+   have hm1 : 1 ≤ m := by omega
+   have hm_ne : m ≠ 0 := by omega
+-  have hm_pos : (0 : ℝ) < m := by exact_mod_cast (show 0 < m by omega)
+   have hm4_real : (4 : ℝ) ≤ m := by exact_mod_cast hm4
++  have hm_pos : (0 : ℝ) < m := by linarith
+   have hm_le_inv : (m : ℝ) ≤ s⁻¹ := Nat.floor_le (inv_pos.mpr hs_pos).le
+   have hinv_lt : s⁻¹ ≤ 2 * (m : ℝ) := by linarith [(Nat.lt_floor_add_one s⁻¹).le]
+   have hinv_m_le : 1 / (m : ℝ) ≤ 2 * s := by
+@@ -415,7 +415,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+   have h2eta_le : 2 * η ≤ 1 / (2 * (m : ℝ)) := by
+     rw [le_div_iff₀ (by positivity)]; linarith only [hm_eta, hs2_le_sixteenth]
+   have heta_le_inv_m : η ≤ 1 / (m : ℝ) := by
+-    linarith [h2eta_le, one_div_le_one_div_of_le hm_pos (by linarith : (m : ℝ) ≤ 2 * (m : ℝ)), hη0]
++    linarith [one_div_le_one_div_of_le hm_pos (by linarith : (m : ℝ) ≤ 2 * (m : ℝ))]
+   have hexp_pow : (Real.exp (-1 / (m : ℝ))) ^ m = Real.exp (-1) := by
+     rw [← Real.exp_nat_mul]; congr 1; field_simp [hm_pos.ne']
+   have hstep_low : Real.exp (-1 / (m : ℝ)) - η ≤ g (1 / (m : ℝ) - η) := by
+@@ -455,7 +455,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+       rw [show Real.exp (-1 / (m : ℝ)) + 2 * η =
+         Real.exp (-1 / (m : ℝ)) * (1 + 2 * η * Real.exp (1 / (m : ℝ))) by
+           rw [mul_add, mul_one, mul_left_comm, ← Real.exp_add]; simp [neg_div], Real.exp_add]
+-      exact mul_le_mul_of_nonneg_left (by linarith [Real.add_one_le_exp (4 * η), h2eta_exp])
++      exact mul_le_mul_of_nonneg_left (by linarith [Real.add_one_le_exp (4 * η)])
+         (Real.exp_nonneg _)
+     have hg_exp : g t ≤ Real.exp (-(n : ℝ) / (m : ℝ) + 4 * (n : ℝ) * η) :=
+       hg_n.trans ((pow_le_pow_left₀ (by positivity) hbase_exp n).trans
+@@ -466,7 +466,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+     have hexp_le : -(n : ℝ) / (m : ℝ) + 4 * (n : ℝ) * η ≤ -t + Δ := by
+       have hexpand : ((n : ℝ) + 1) * u_step =
+           (n : ℝ) / (m : ℝ) + 2 * (n : ℝ) * η + 1 / (m : ℝ) + 2 * η := by dsimp [u_step]; ring
+-      linarith [ht_lt, hexpand, show -(n : ℝ) / (m : ℝ) = -((n : ℝ) / (m : ℝ)) by ring,
++      linarith [show -(n : ℝ) / (m : ℝ) = -((n : ℝ) / (m : ℝ)) by ring,
+         show Δ = 6 * (n : ℝ) * η + 1 / (m : ℝ) + 2 * η from rfl]
+     have hneta : (n : ℝ) * η ≤ t * s :=
+       ((mul_le_mul_of_nonneg_right hn_bound hη0.le).trans_eq (mul_assoc _ _ _)).trans
+@@ -476,16 +476,14 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+     have hexp_diff : Real.exp (-t + Δ) - Real.exp (-t) ≤ 2 * Δ := by
+       rw [show Real.exp (-t + Δ) - Real.exp (-t) = Real.exp (-t) * (Real.exp Δ - 1) by
+         rw [Real.exp_add, mul_sub, mul_one]]
+-      have hexp_t : Real.exp (-t) ≤ 1 := by
+-        rw [← Real.exp_zero]; exact Real.exp_le_exp.mpr (by linarith)
+-      exact (mul_le_mul hexp_t (exp_sub_one_le_two_mul hΔ_nn (hΔ_bound.trans hsmall))
++      exact (mul_le_mul (Real.exp_le_one_iff.mpr (by linarith))
++        (exp_sub_one_le_two_mul hΔ_nn (hΔ_bound.trans hsmall))
+         (by linarith [Real.add_one_le_exp Δ]) zero_le_one).trans_eq (one_mul _)
+-    linarith [hg_exp.trans (Real.exp_le_exp.mpr hexp_le), hexp_diff, hΔ_bound,
+-      mul_nonneg ht0 hs_pos.le, hs_pos]
++    linarith [hg_exp.trans (Real.exp_le_exp.mpr hexp_le), mul_nonneg ht0 hs_pos.le]
+   have hlower_diff : Real.exp (-t) - g t ≤ (20 * t + 12) * s := by
+     let l_step : ℝ := 1 / (m : ℝ) - 2 * η
+     have hl_ge : 1 / (2 * (m : ℝ)) ≤ l_step := by
+-      dsimp [l_step]; linarith [h2eta_le, show 1 / (m : ℝ) - 1 / (2 * (m : ℝ)) =
++      dsimp [l_step]; linarith [show 1 / (m : ℝ) - 1 / (2 * (m : ℝ)) =
+         1 / (2 * (m : ℝ)) by ring]
+     have hl_pos : 0 < l_step := lt_of_lt_of_le (by positivity) hl_ge
+     let n : ℕ := ⌊t / l_step⌋₊ + 1
+@@ -504,7 +502,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+     have hbase_pos : 0 ≤ Real.exp (-1 / (m : ℝ)) - 2 * η := by
+       have h := Real.add_one_le_exp (-(1 / (m : ℝ)))
+       rw [show Real.exp (-(1 / (m : ℝ))) = Real.exp (-1 / (m : ℝ)) by ring_nf] at h
+-      linarith [h, one_div_le_one_div_of_le (by norm_num : (0 : ℝ) < 4) hm4_real, hη64]
++      linarith [one_div_le_one_div_of_le (by norm_num : (0 : ℝ) < 4) hm4_real]
+     have hg_n : (Real.exp (-1 / (m : ℝ)) - 2 * η) ^ n ≤ g t := by
+       have hiter := rescaled_iter_lower hg_bounds hg_anti hg_lower hη0.le hl_pos.le
+         (show 1 ≤ n by omega)
+@@ -514,7 +512,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+     have hbase_exp : Real.exp (-1 / (m : ℝ) - 8 * η) ≤ Real.exp (-1 / (m : ℝ)) - 2 * η := by
+       have hprod : 1 ≤ (1 - 4 * η) * Real.exp (8 * η) := by
+         have hsq : η * η ≤ (1 / 64) * η := mul_le_mul_of_nonneg_right hη64 hη0.le
+-        have hquad : 1 ≤ (1 - 4 * η) * (1 + 8 * η) := by linarith [hsq, show
++        have hquad : 1 ≤ (1 - 4 * η) * (1 + 8 * η) := by linarith [show
+           (1 - 4 * η) * (1 + 8 * η) = 1 + 4 * η - 32 * (η * η) by ring]
+         exact hquad.trans (mul_le_mul_of_nonneg_left (by linarith [Real.add_one_le_exp (8 * η)])
+           (by linarith))
+@@ -539,7 +537,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+       have hexpand : (n : ℝ) * l_step = (n : ℝ) / (m : ℝ) - 2 * (n : ℝ) * η := by
+         dsimp [l_step]; ring
+       have hl_le : l_step ≤ 1 / (m : ℝ) := by dsimp [l_step]; linarith only [hη0]
+-      linarith [hn_upper, hexpand, hl_le, show -(n : ℝ) / (m : ℝ) = -((n : ℝ) / (m : ℝ)) by ring,
++      linarith [show -(n : ℝ) / (m : ℝ) = -((n : ℝ) / (m : ℝ)) by ring,
+         show Δ' = 10 * (n : ℝ) * η + 1 / (m : ℝ) from rfl]
+     have hneta : (n : ℝ) * η ≤ 2 * t * s + s := by
+       have h1 := (mul_le_mul_of_nonneg_right hn_bound hη0.le).trans_eq
+@@ -552,7 +550,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+       rw [show -(t + Δ') = -t - Δ' by ring, show t - (t + Δ') = -Δ' by ring, abs_neg,
+         abs_of_nonneg hΔ'_nn] at hab
+       exact (le_abs_self _).trans hab
+-    linarith [(Real.exp_le_exp.mpr hexp_ge).trans hg_exp, hexp_diff, hΔ'_bound]
++    linarith [(Real.exp_le_exp.mpr hexp_ge).trans hg_exp]
+   exact abs_sub_le_iff.mpr ⟨hupper_diff, hlower_diff⟩
+ 
+ /-- Quantitative uniform exponential approximation for a calibrated almost-multiplicative survival

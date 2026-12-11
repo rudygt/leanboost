@@ -1,0 +1,58 @@
+PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean: already done in this run, skipping
+[PaperLib.Probability.MarkovProcess.ExponentialExit] loop starts (spent so far $1.67)
+[PaperLib.Probability.MarkovProcess.ExponentialExit] accepted 3/5, 484.7 s wall, leanboost cpu 150.1 s, peak 1652.0 MiB, spent $3.59
+[PaperLib.Combinatorics.SimpleGraph.Crosscut] loop starts (spent so far $3.59)
+[PaperLib.Combinatorics.SimpleGraph.Crosscut] accepted 4/5, 544.5 s wall, leanboost cpu 98.2 s, peak 1300.5 MiB, spent $5.80
+[PaperLib.NumberTheory.EulerBrick.PrimitiveCounting] loop starts (spent so far $5.80)
+[PaperLib.NumberTheory.EulerBrick.PrimitiveCounting] accepted 5/5, 362.8 s wall, leanboost cpu 112.0 s, peak 1789.8 MiB, spent $7.44
+[PaperLib.Probability.Martingale.NegativeDriftMoments] loop starts (spent so far $7.44)
+[PaperLib.Probability.Martingale.NegativeDriftMoments] accepted 5/5, 498.4 s wall, leanboost cpu 83.5 s, peak 1760.8 MiB, spent $9.94
+[PaperLib.Topology.Connected.CrookedWalk] loop starts (spent so far $9.94)
+[PaperLib.Topology.Connected.CrookedWalk] accepted 3/5, 556.6 s wall, leanboost cpu 90.5 s, peak 1544.7 MiB, spent $12.29
+== replay with plain lean
+PaperLib.Combinatorics.SimpleGraph.Crosscut baseline 3011c3a611: plain 9.445 s cpu 16.748 s, compiled True, agrees True
+PaperLib.Combinatorics.SimpleGraph.Crosscut candidate 97ce5e78ec: plain 9.368 s cpu 16.31 s, compiled True, agrees True
+PaperLib.Combinatorics.SimpleGraph.Crosscut candidate 682fa08070: plain 9.279 s cpu 15.883 s, compiled False, agrees True
+PaperLib.Combinatorics.SimpleGraph.Crosscut candidate 59b88fd7bd: plain 9.339 s cpu 16.173 s, compiled True, agrees True
+PaperLib.Combinatorics.SimpleGraph.Crosscut candidate f70f36d4a3: plain 9.27 s cpu 16.066 s, compiled True, agrees True
+PaperLib.Combinatorics.SimpleGraph.Crosscut candidate 2ce0ca6cb7: plain 9.378 s cpu 16.354 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift baseline f8c80a8503: plain 12.84 s cpu 32.248 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate ddef8e2b6a: plain 12.878 s cpu 31.69 s, compiled False, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate 96a69228e0: plain 12.68 s cpu 32.038 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate fc738fa474: plain 12.601 s cpu 31.446 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate a0416e8e27: plain 12.611 s cpu 31.512 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate 35517476b8: plain 12.93 s cpu 32.464 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting baseline 0e8328072c: plain 7.987 s cpu 21.077 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting candidate facf5904ec: plain 7.869 s cpu 21.067 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting candidate 3a85778507: plain 7.68 s cpu 20.345 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting candidate 2945dcee31: plain 7.013 s cpu 19.933 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting candidate fd870cdf84: plain 6.507 s cpu 18.861 s, compiled True, agrees True
+PaperLib.NumberTheory.EulerBrick.PrimitiveCounting candidate 79adb7e2b0: plain 6.329 s cpu 18.674 s, compiled True, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit baseline 3c5bc604b0: plain 11.535 s cpu 28.768 s, compiled True, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit candidate 4c5f7bf6b6: plain 11.628 s cpu 29.214 s, compiled True, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit candidate e64f27388e: plain 11.506 s cpu 28.075 s, compiled False, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit candidate 40cbc475cb: plain 11.664 s cpu 28.648 s, compiled False, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit candidate 47f35390d2: plain 11.609 s cpu 28.462 s, compiled True, agrees True
+PaperLib.Probability.MarkovProcess.ExponentialExit candidate bbd6dc21ff: plain 11.496 s cpu 28.38 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments baseline e9a46315aa: plain 5.894 s cpu 16.35 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments candidate 756bc675a4: plain 6.031 s cpu 17.114 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments candidate a34abcd5c9: plain 5.785 s cpu 16.172 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments candidate 6bfb7b5f61: plain 5.902 s cpu 16.744 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments candidate 73c3cf070d: plain 5.797 s cpu 16.417 s, compiled True, agrees True
+PaperLib.Probability.Martingale.NegativeDriftMoments candidate e6be1f202a: plain 5.952 s cpu 16.833 s, compiled True, agrees True
+PaperLib.Topology.Connected.CrookedWalk baseline 0fe94c3da7: plain 5.418 s cpu 17.957 s, compiled True, agrees True
+PaperLib.Topology.Connected.CrookedWalk candidate f7c5dc4919: plain 5.497 s cpu 18.054 s, compiled True, agrees True
+PaperLib.Topology.Connected.CrookedWalk candidate 9ebdd7dea5: plain 5.68 s cpu 18.085 s, compiled False, agrees True
+PaperLib.Topology.Connected.CrookedWalk candidate f64603e427: plain 5.507 s cpu 18.1 s, compiled True, agrees True
+PaperLib.Topology.Connected.CrookedWalk candidate a24d9d5d66: plain 5.421 s cpu 17.948 s, compiled True, agrees True
+{
+ "checks": 35,
+ "timeouts": 0,
+ "plain_wall_s": 308.3,
+ "plain_cpu_s": 770.2,
+ "plain_median_wall_s": 9.27,
+ "plain_peak_rss_mib": 2058.4,
+ "leanboost_check_s": 228.6
+}
+verdict disagreements: 0; details in runs/pilot-1/replay.json
+PILOT-DONE

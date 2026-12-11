@@ -53,6 +53,8 @@ def main() -> int:
         if start is None or not start.get("work_file"):
             continue
         work = Path(start["work_file"])
+        if not work.is_absolute():  # logs in this repository give paths relative to the project
+            work = project / work
         cands = log.with_name(log.stem + ".candidates")
         # The first check is an ordinary one on a new daemon: cold, and kept warm for the next, as an agent's
         # first check is. (A `fresh` profile, which the loop's baseline uses, keeps nothing.)

@@ -1,0 +1,135 @@
+diff --git a/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean b/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
+index 36fdd636f..29604c486 100644
+--- a/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
++++ b/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
+@@ -820,11 +820,12 @@ theorem IsTree.exists_pendant_criticalEdge_leaf_mem
+       exact (Finset.mem_filter.mp hvW).2 (Finset.mem_filter.mp hvU).2
+     rw [← Finset.card_union_of_disjoint hdisj]
+     congr 1; ext v; simp only [U, W, Finset.mem_union, Finset.mem_filter]; grind
+-  have hU_le : U.card ≤ (I' \ I).card := by
+-    rw [← Finset.card_image_of_injective U hf_inj]
+-    refine Finset.card_le_card fun y hy ↦ ?_
++  have hUY_sub : U.image f ⊆ I' \ I := fun y hy ↦ by
+     obtain ⟨v, hvU, rfl⟩ := Finset.mem_image.mp hy
+     exact Finset.mem_sdiff.mpr ⟨(Finset.mem_filter.mp hvU).2, hf_not_I v⟩
++  have hU_le : U.card ≤ (I' \ I).card := by
++    rw [← Finset.card_image_of_injective U hf_inj]
++    exact Finset.card_le_card hUY_sub
+   have hI'_card_eq : (I' \ I).card + (I ∩ I').card = I'.card := by
+     rw [Finset.inter_comm I I']; exact Finset.card_sdiff_add_card_inter I' I
+   let m : {v // v ∈ I} → Sym2 V := fun v ↦ s(v.1, f v)
+@@ -834,20 +835,19 @@ theorem IsTree.exists_pendant_criticalEdge_leaf_mem
+     rcases h_eq with ⟨h1, _⟩ | ⟨h1, _⟩
+     · exact Subtype.ext h1
+     · exact absurd (h1 ▸ v₁.2) (hf_not_I v₂)
+-  have hW_sub : W.image m ⊆ insert e₀ R' := by
+-    intro e he
+-    obtain ⟨w, hwW, rfl⟩ := Finset.mem_image.mp he
+-    have hwD := (Finset.mem_filter.mp hwW).1
+-    have hwI' : w.1 ∉ I' := (Finset.mem_filter.mp hwD).2
+-    have hfwI' : f w ∉ I' := (Finset.mem_filter.mp hwW).2
+-    by_cases he_eq : m w = e₀
++  have hins : ∀ a b : V, T.Adj a b → a ∉ I' → b ∉ I' → s(a, b) ∈ insert e₀ R' := by
++    intro a b hab ha hb
++    by_cases he_eq : s(a, b) = e₀
+     · exact Finset.mem_insert.mpr (Or.inl he_eq)
+     · refine Finset.mem_insert.mpr (Or.inr (Finset.mem_filter.mpr ⟨?_, ?_⟩))
+-      · dsimp only [m]
+-        rw [mem_edgeFinset, mem_edgeSet, deleteEdges_adj]
+-        exact ⟨(mem_neighborFinset T w.1 (f w)).mp (hf_mem w),
+-          fun hadj_s ↦ he_eq (Set.mem_singleton_iff.mp hadj_s)⟩
++      · rw [mem_edgeFinset, mem_edgeSet, deleteEdges_adj]
++        exact ⟨hab, fun hadj_s ↦ he_eq (Set.mem_singleton_iff.mp hadj_s)⟩
+       · intro z hz; rw [Sym2.mem_iff] at hz; rcases hz with rfl | rfl <;> assumption
++  have hW_sub : W.image m ⊆ insert e₀ R' := by
++    intro e he
++    obtain ⟨w, hwW, rfl⟩ := Finset.mem_image.mp he
++    exact hins w.1 (f w) ((mem_neighborFinset T w.1 (f w)).mp (hf_mem w))
++      (Finset.mem_filter.mp (Finset.mem_filter.mp hwW).1).2 (Finset.mem_filter.mp hwW).2
+   have hW_le : W.card ≤ R'.card + 1 := by
+     rw [← Finset.card_image_of_injective W hm_inj]
+     exact (Finset.card_le_card hW_sub).trans (Finset.card_insert_le _ _)
+@@ -861,11 +861,9 @@ theorem IsTree.exists_pendant_criticalEdge_leaf_mem
+       rw [← Finset.card_image_of_injective W hm_inj]; exact Finset.card_le_card hW_sub'
+     omega
+   obtain ⟨w₀, hw₀W, hw₀_eq⟩ := Finset.mem_image.mp he₀_in_W
+-  have hY_eq : U.image f = I' \ I := Finset.eq_of_subset_of_card_le
+-    (fun y hy ↦ by
+-      obtain ⟨v, hvU, rfl⟩ := Finset.mem_image.mp hy
+-      exact Finset.mem_sdiff.mpr ⟨(Finset.mem_filter.mp hvU).2, hf_not_I v⟩)
+-    (by rw [Finset.card_image_of_injective U hf_inj]; omega)
++  have hY_eq : U.image f = I' \ I :=
++    Finset.eq_of_subset_of_card_le hUY_sub
++      (by rw [Finset.card_image_of_injective U hf_inj]; omega)
+   have hR'_eq : W.image m = insert e₀ R' := by
+     refine Finset.eq_of_subset_of_card_le hW_sub ?_
+     rw [Finset.card_image_of_injective W hm_inj]
+@@ -903,14 +901,8 @@ theorem IsTree.exists_pendant_criticalEdge_leaf_mem
+       apply hbY
+       have : b ∈ I' \ I := Finset.mem_sdiff.mpr ⟨hbI', hbI⟩
+       simpa [Y, hY_eq] using this
+-    have he_mem : s(v.1, b) ∈ insert e₀ R' := by
+-      by_cases he_eq : s(v.1, b) = e₀
+-      · exact Finset.mem_insert.mpr (Or.inl he_eq)
+-      · refine Finset.mem_insert.mpr (Or.inr (Finset.mem_filter.mpr ⟨?_, ?_⟩))
+-        · rw [mem_edgeFinset, mem_edgeSet, deleteEdges_adj]
+-          exact ⟨(mem_neighborFinset T v.1 b).mp hbN,
+-            fun hadj_s ↦ he_eq (Set.mem_singleton_iff.mp hadj_s)⟩
+-        · intro z hz; rw [Sym2.mem_iff] at hz; rcases hz with rfl | rfl <;> assumption
++    have he_mem : s(v.1, b) ∈ insert e₀ R' :=
++      hins v.1 b ((mem_neighborFinset T v.1 b).mp hbN) hvI' hbI'
+     rw [← hR'_eq] at he_mem
+     obtain ⟨w, hwW, hw_eq⟩ := Finset.mem_image.mp he_mem
+     rw [Sym2.eq_iff] at hw_eq
+@@ -1015,9 +1007,7 @@ theorem crosscutNumber_cycleGraph {k : ℕ} (hk : 3 ≤ k) :
+         · exact hstep b a h1 hb.1 hb.2 ha.1
+         · exact hstep a b h2 ha.1 ha.2 hb.1
+       intro x y hyx hx_even hx_lt hy_even
+-      have hy_eq : y = x + 1 := by
+-        rw [sub_eq_iff_eq_add] at hyx
+-        exact hyx.trans (add_comm 1 x)
++      have hy_eq : y = x + 1 := (sub_eq_iff_eq_add.mp hyx).trans (add_comm 1 x)
+       subst hy_eq
+       have hval : (x + 1).val = x.val + 1 := by
+         rw [Fin.val_add, Fin.val_one', Nat.mod_eq_of_lt (by omega : 1 < m + 3),
+@@ -1063,9 +1053,7 @@ theorem crosscutNumber_cycleGraph {k : ℕ} (hk : 3 ≤ k) :
+             (y.val % 2 = 0 → ¬ y.val + 1 < m + 3) →
+             s(x, y) ∈ if m % 2 = 0 then ({e_last} : Finset (Sym2 (Fin (m + 3)))) else ∅ := by
+           intro x y hyx hx hy
+-          have hy_eq : y = x + 1 := by
+-            rw [sub_eq_iff_eq_add] at hyx
+-            exact hyx.trans (add_comm 1 x)
++          have hy_eq : y = x + 1 := (sub_eq_iff_eq_add.mp hyx).trans (add_comm 1 x)
+           subst hy_eq
+           have hx_isLt := x.isLt
+           have hval : (x + 1).val = (x.val + 1) % (m + 3) := by
+@@ -1084,15 +1072,13 @@ theorem crosscutNumber_cycleGraph {k : ℕ} (hk : 3 ≤ k) :
+         rcases hadj with h1 | h2
+         · rw [Sym2.eq_swap]; exact hstep b a h1 hbI haI
+         · exact hstep a b h2 haI hbI
+-    have hR_card : R.card ≤ if m % 2 = 0 then 1 else 0 := by
+-      refine (Finset.card_le_card hR_sub).trans ?_; split_ifs <;> simp
++    have hR_card : R.card ≤ if m % 2 = 0 then 1 else 0 :=
++      (Finset.card_le_card hR_sub).trans (by split_ifs <;> simp)
+     have hle := crosscutNumber_le (G := cycleGraph (m + 3)) hI_ind
+     have hR_eq : ∀ (inst : DecidablePred fun e : Sym2 (Fin (m + 3)) ↦ ∀ v ∈ e, v ∉ I),
+         @Finset.filter _ _ inst (cycleGraph (m + 3)).edgeFinset = R := fun _ ↦ by ext e; simp [R]
+     rw [hR_eq] at hle
+-    by_cases hm : m % 2 = 0
+-    · simp only [hm, ↓reduceIte] at hR_card; omega
+-    · simp only [hm, ↓reduceIte] at hR_card; omega
++    split_ifs at hR_card <;> omega
+   · refine le_crosscutNumber_iff.mpr fun I _ ↦ ?_
+     let R := (cycleGraph (m + 3)).edgeFinset.filter (fun e ↦ ∀ v ∈ e, v ∉ I)
+     let covered : Finset (Fin (m + 3)) := Finset.univ.filter fun i ↦ s(i, i + 1) ∉ R
+@@ -1131,8 +1117,8 @@ theorem crosscutNumber_cycleGraph {k : ℕ} (hk : 3 ≤ k) :
+       intro i hi
+       simp only [covered, R, Finset.mem_filter, Finset.mem_univ, true_and, mem_edgeFinset,
+         not_and, not_forall, not_not] at hi
+-      have hadj : (cycleGraph (m + 3)).Adj i (i + 1) := by
+-        rw [cycleGraph_adj]; exact Or.inr (add_sub_cancel_left i 1)
++      have hadj : (cycleGraph (m + 3)).Adj i (i + 1) :=
++        cycleGraph_adj.mpr (Or.inr (add_sub_cancel_left i 1))
+       obtain ⟨w, hw_mem, hwI⟩ := hi hadj
+       rw [Sym2.mem_iff] at hw_mem
+       rcases hw_mem with rfl | rfl

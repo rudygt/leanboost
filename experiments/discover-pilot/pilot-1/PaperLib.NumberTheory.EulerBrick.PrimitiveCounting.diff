@@ -1,0 +1,81 @@
+diff --git a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+index be866c107..7eb187c27 100644
+--- a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
++++ b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+@@ -324,22 +324,13 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+       constructor
+       · rintro ⟨_, hbR⟩
+         push_cast at hbR
+-        have hS_pos : 0 < S := by nlinarith [(show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]
+-        have hbsq : ((k : ℝ) * (b : ℝ) + 1) ^ 2 < (Real.sqrt S) ^ 2 := by
+-          rw [Real.sq_sqrt hS_pos.le]; linarith
+-        have hblt : (k : ℝ) * (b : ℝ) + 1 < Real.sqrt S := by
+-          nlinarith [Real.sqrt_nonneg S, (show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]
++        have hblt : (k : ℝ) * (b : ℝ) + 1 < Real.sqrt S :=
++          (Real.lt_sqrt (by positivity)).mpr (by linarith)
+         dsimp [v]; rw [lt_div_iff₀ hk_pos]; linarith
+       · intro hbv
+         have hblt : (k : ℝ) * (b : ℝ) + 1 < Real.sqrt S := by
+           dsimp [v] at hbv; rw [lt_div_iff₀ hk_pos] at hbv; linarith
+-        have h1lt : 1 < Real.sqrt S := by
+-          linarith [(show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]
+-        have hS_nn : 0 ≤ S := by
+-          by_contra hneg; rw [Real.sqrt_eq_zero_of_nonpos (by linarith)] at h1lt; linarith
+-        have hbsq : ((k : ℝ) * (b : ℝ) + 1) ^ 2 < S := by
+-          have := sq_lt_sq' (by linarith [(show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]) hblt
+-          rwa [Real.sq_sqrt hS_nn] at this
++        have hbsq : ((k : ℝ) * (b : ℝ) + 1) ^ 2 < S := (Real.lt_sqrt (by positivity)).mp hblt
+         have huR : Real.sqrt S ≤ Real.sqrt R :=
+           Real.sqrt_le_sqrt (by nlinarith [sq_nonneg ((k : ℝ) * a + 1)])
+         have hbN : b < N := by
+@@ -354,9 +345,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+     · rw [Nat.ceil_eq_zero.mpr hv, Nat.cast_zero]
+       have hh0 : 0 ≤ h a := div_nonneg (Real.sqrt_nonneg _) hk_pos.le
+       constructor <;> linarith
+-    · have hle := Nat.le_ceil v
+-      have hlt := (Nat.ceil_lt_add_one hv.le).le
+-      constructor <;> linarith
++    · constructor <;> linarith [Nat.le_ceil v, (Nat.ceil_lt_add_one hv.le).le]
+   have hh_anti : AntitoneOn h (Icc (0 : ℝ) ((0 : ℝ) + N)) := fun a ha b _ hab ↦ by
+     have h1 : 0 ≤ (k : ℝ) * a + 1 := by nlinarith [ha.1, hk_pos]
+     have h2 : (k : ℝ) * a + 1 ≤ (k : ℝ) * b + 1 := by nlinarith [hab, hk_pos]
+@@ -368,14 +357,14 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+   have hhN : h N = 0 := by
+     dsimp [h]
+     have hgt : Real.sqrt R < (k : ℝ) * (N : ℝ) + 1 := by
+-      nlinarith [(show (0 : ℝ) ≤ N by positivity), hkR, hN_gt]
++      nlinarith [Nat.cast_nonneg (α := ℝ) N, hkR, hN_gt]
+     have hsq := sq_lt_sq' (by linarith [Real.sqrt_nonneg R]) hgt
+     rw [Real.sq_sqrt hR] at hsq
+     rw [Real.sqrt_eq_zero_of_nonpos (by linarith), zero_div]
+   have hsum_eq : ∑ i ∈ Finset.range N, h i = h 0 + ∑ i ∈ Finset.range N, h (i + 1 : ℕ) := by
+     have h1 := Finset.sum_range_succ' (fun i : ℕ ↦ h i) m
+     have h2 := Finset.sum_range_succ (fun i : ℕ ↦ h (i + 1 : ℕ)) m
+-    simp only [Nat.cast_zero] at h1; linarith [hhN]
++    simp only [Nat.cast_zero] at h1; linarith
+   have hh0_le : h 0 ≤ Real.sqrt R :=
+     (div_le_self (Real.sqrt_nonneg _) hkR).trans (Real.sqrt_le_sqrt (by linarith))
+   have hint_val :
+@@ -399,7 +388,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+       (intervalIntegral.integral_mono_on (g := fun _ ↦ Real.sqrt R) zero_le_one
+         (cont_intervalIntegrable hcont 0 1) intervalIntegrable_const fun u _ ↦
+           Real.sqrt_le_sqrt (by nlinarith [sq_nonneg u])).trans_eq (by simp)
+-    have hinv_le : (1 / (k : ℝ) ^ 2) ≤ 1 := div_le_one_of_le₀ (by nlinarith [hkR]) (by positivity)
++    have hinv_le : (1 / (k : ℝ) ^ 2) ≤ 1 := div_le_one_of_le₀ (one_le_pow₀ hkR) (by positivity)
+     have hprod_le :
+         (1 / (k : ℝ) ^ 2) * (∫ u in (0 : ℝ)..1, Real.sqrt (R - u ^ 2)) ≤ Real.sqrt R :=
+       (mul_le_of_le_one_left h01_nn hinv_le).trans h01_le
+@@ -412,11 +401,8 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+     rw [hf_eq, ← Finset.sum_sub_distrib]
+     exact (Finset.abs_sum_le_sum_abs _ _).trans
+       ((Finset.sum_le_sum hfib).trans (by simp [N]; linarith [Nat.floor_le (Real.sqrt_nonneg R)]))
+-  have hdiff2 :
+-      |∑ a ∈ Finset.range N, h a - (Real.pi / (4 * (k : ℝ) ^ 2)) * R| ≤ 2 * Real.sqrt R := by
+-    rw [abs_le] at hint_val ⊢
+-    constructor <;> linarith [Real.sqrt_nonneg R, hsum_eq, hh0_le, hsum_le, hint_le]
+-  exact (abs_sub_le _ _ _).trans ((add_le_add hdiff1 hdiff2).trans_eq (by ring))
++  rw [abs_le] at hint_val hdiff1 ⊢
++  constructor <;> linarith [Real.sqrt_nonneg R]
+ 
+ private def stepCoprimeBelow (k K : ℕ) : Finset (ℕ × ℕ) :=
+   (Finset.Ico 1 K ×ˢ Finset.Ico 1 K).filter fun p : ℕ × ℕ ↦

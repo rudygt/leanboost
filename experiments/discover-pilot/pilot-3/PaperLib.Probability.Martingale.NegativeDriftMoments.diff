@@ -1,0 +1,100 @@
+diff --git a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+index beb892635..384e0f929 100644
+--- a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
++++ b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+@@ -803,12 +803,13 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+   have hsp : s < p := by dsimp only [s]; linarith
+   have hrs : r < s := by dsimp only [s]; linarith
+   have hsr1 : 1 < s - r := by dsimp only [s]; linarith
++  have hs0 : 0 ≤ s := by linarith
+   obtain ⟨C₁, hC₁, C₂, hC₂, hTaylor⟩ := rpow_add_sub_le_linear_add_sq_add_abs_rpow hs1 hsp
+   let γ : ℝ := α / 2
+   have hγ : 0 < γ := by positivity
+   let θ_tilde : ℝ := (2 : ℝ) ^ p * (θ + γ ^ p)
+   let B : ℝ := max (β + 1) (1 + 2 * (C₁ * (1 + θ_tilde) + C₂ * θ_tilde) / (s * α))
+-  have hB_β : β < B := lt_of_lt_of_le (by linarith) (le_max_left _ _)
++  have hB_β : β < B := lt_of_lt_of_le (lt_add_one β) (le_max_left _ _)
+   have hB1 : 1 ≤ B := le_trans (by linarith) (le_max_left _ _)
+   have hB_pos : 0 < B := by linarith
+   have hB_large : 2 * (C₁ * (1 + θ_tilde) + C₂ * θ_tilde) / (s * α) ≤ B :=
+@@ -848,7 +849,7 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+     intro k
+     have hInit_k : MeasurableSet {ω | X k ω ≤ B} :=
+       (ℱ.le k) _ (measurableSet_Iic.preimage ((hX_adapt k).measurable))
+-    have hXs_int := integrable_rpow_of_integrable_rpow_zero_and_inc (by linarith : 0 ≤ s) hsp.le
++    have hXs_int := integrable_rpow_of_integrable_rpow_zero_and_inc hs0 hsp.le
+       hX_adapt hX_nonneg hX0_int hInc_int (k + 1)
+     have hdom_int : Integrable (fun ω ↦
+         (2 : ℝ) ^ s * (B ^ s + 1 + |X (k + 1) ω - X k ω| ^ p)) P :=
+@@ -860,11 +861,11 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       have hle : X (k + 1) ω ≤ B + |X (k + 1) ω - X k ω| := by
+         have hkB : X k ω ≤ B := hω
+         linarith [le_abs_self (X (k + 1) ω - X k ω)]
+-      have hr1 := (Real.rpow_le_rpow (hX_nonneg (k + 1) ω) hle (by linarith : 0 ≤ s)).trans
+-        (add_rpow_le_two_rpow_mul_add hB_pos.le (abs_nonneg _) (by linarith))
+-      have hr2 := rpow_le_one_add_rpow_of_le (abs_nonneg (X (k + 1) ω - X k ω))
+-        (by linarith : 0 ≤ s) hsp.le
+-      nlinarith [Real.rpow_nonneg (by norm_num : (0 : ℝ) ≤ 2) s]
++      have hr1 := (Real.rpow_le_rpow (hX_nonneg (k + 1) ω) hle hs0).trans
++        (add_rpow_le_two_rpow_mul_add hB_pos.le (abs_nonneg _) hs0)
++      have hr2 := rpow_le_one_add_rpow_of_le (abs_nonneg (X (k + 1) ω - X k ω)) hs0 hsp.le
++      exact hr1.trans (mul_le_mul_of_nonneg_left (by linarith)
++        (Real.rpow_nonneg (by norm_num) s))
+     have h2 : ∫ ω in {ω | X k ω ≤ B},
+           (2 : ℝ) ^ s * (B ^ s + 1 + |X (k + 1) ω - X k ω| ^ p) ∂P ≤
+         ∫ ω, (2 : ℝ) ^ s * (B ^ s + 1 + |X (k + 1) ω - X k ω| ^ p) ∂P :=
+@@ -879,8 +880,8 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       rw [integral_const_mul, integral_add (integrable_const _) (hInc_int k), integral_const]
+       simp only [probReal_univ, one_smul]
+       dsimp only [C_star]
+-      nlinarith [Real.rpow_nonneg (by norm_num : (0 : ℝ) ≤ 2) s]
+-    linarith
++      linarith [mul_le_mul_of_nonneg_left h3 (Real.rpow_nonneg (by norm_num : (0 : ℝ) ≤ 2) s)]
++    exact h1.trans (h2.trans h4)
+   let initSet : ℕ → Set Ω := fun k ↦ {ω | X k ω ≤ B}
+   let term : ℕ → Ω → ℝ := fun k ω ↦
+     ((initSet k).indicator
+@@ -891,7 +892,7 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       (fun ω' _ ↦ Real.rpow_nonneg (excursionProc_nonneg hX_nonneg B hγ.le _ _ ω') s) ω)
+       (Real.rpow_nonneg (by positivity) (s - r))
+   have hterm_int : ∀ k, Integrable (term k) P := fun k ↦
+-    ((integrable_rpow_excursionProc B (by linarith : 0 ≤ s) hsp.le hγ.le hX_adapt hX_nonneg
++    ((integrable_rpow_excursionProc B hs0 hsp.le hγ.le hX_adapt hX_nonneg
+       hX0_int hInc_int (k + 1) (n - (k + 1))).indicator
+       ((ℱ.le k) _ (measurableSet_Iic.preimage ((hX_adapt k).measurable)))).div_const _
+   have hptw_decomp : ∀ ω, (X n ω) ^ r ≤
+@@ -967,7 +968,7 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+           (Real.rpow_le_rpow (hX_nonneg n ω) hZ0_geX hr0.le).trans
+             (Real.rpow_le_rpow_of_exponent_le (hB1.trans (hXn_gt.le.trans hZ0_geX)) hrs.le)
+         linarith
+-  have hZ0_int := integrable_rpow_excursionProc B (by linarith : 0 ≤ s) hsp.le hγ.le hX_adapt
++  have hZ0_int := integrable_rpow_excursionProc B hs0 hsp.le hγ.le hX_adapt
+     hX_nonneg hX0_int hInc_int 0 n
+   have hsum_int := integrable_sum_range n fun k _ ↦ hterm_int k
+   have hint_le : ∫ ω, (X n ω) ^ r ∂P ≤
+@@ -988,13 +989,13 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+   have hZ0_bound : ∫ ω, (excursionProc B γ X 0 n ω) ^ s ∂P ≤ 1 + M₀ := by
+     have h1 : ∫ ω, (excursionProc B γ X 0 n ω) ^ s ∂P ≤ ∫ ω, (X 0 ω) ^ s ∂P := by
+       simpa using hexcur_le 0 n MeasurableSet.univ
+-    have hX0s_int := integrable_rpow_of_integrable_rpow_zero_and_inc (by linarith : 0 ≤ s) hsp.le
++    have hX0s_int := integrable_rpow_of_integrable_rpow_zero_and_inc hs0 hsp.le
+       hX_adapt hX_nonneg hX0_int hInc_int 0
+     have h2 : ∫ ω, (X 0 ω) ^ s ∂P ≤ 1 + ∫ ω, (X 0 ω) ^ p ∂P := by
+       calc
+         ∫ ω, (X 0 ω) ^ s ∂P ≤ ∫ ω, (1 + (X 0 ω) ^ p) ∂P :=
+           integral_mono hX0s_int ((integrable_const 1).add hX0_int) fun ω ↦
+-            rpow_le_one_add_rpow_of_le (hX_nonneg 0 ω) (by linarith) hsp.le
++            rpow_le_one_add_rpow_of_le (hX_nonneg 0 ω) hs0 hsp.le
+         _ = 1 + ∫ ω, (X 0 ω) ^ p ∂P := by
+           rw [integral_add (integrable_const 1) hX0_int, integral_const]; simp [probReal_univ]
+     linarith
+@@ -1026,7 +1027,8 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+           have hc1 : c ≤ 1 := min_le_left 1 γ
+           have hcγ : c ≤ γ := min_le_right 1 γ
+           have hd_nn : 0 ≤ (d : ℝ) := Nat.cast_nonneg d
+-          push_cast; nlinarith
++          push_cast
++          linarith [mul_le_mul_of_nonneg_right hcγ hd_nn]
+         have hpow_le :
+             c ^ (s - r) * ((d + 1 : ℕ) : ℝ) ^ (s - r) ≤ (1 + γ * (d : ℝ)) ^ (s - r) :=
+           Real.mul_rpow hc_pos.le (Nat.cast_nonneg (d + 1)) ▸

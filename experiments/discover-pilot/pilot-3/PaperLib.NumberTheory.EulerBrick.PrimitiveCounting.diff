@@ -1,0 +1,149 @@
+diff --git a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+index be866c107..5401dc194 100644
+--- a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
++++ b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+@@ -302,8 +302,9 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+   set m := ⌊Real.sqrt R⌋₊
+   set N := m + 1
+   have hkR : (1 : ℝ) ≤ (k : ℝ) := by exact_mod_cast hk
+-  have hk_pos : (0 : ℝ) < (k : ℝ) := by positivity
++  have hk_pos : (0 : ℝ) < (k : ℝ) := Nat.cast_pos.mpr hk
+   have hN_gt : Real.sqrt R < (N : ℝ) := by push_cast [N]; exact Nat.lt_floor_add_one _
++  have hkN : (N : ℝ) ≤ (k : ℝ) * (N : ℝ) := le_mul_of_one_le_left (Nat.cast_nonneg N) hkR
+   let h : ℝ → ℝ := fun t ↦ Real.sqrt (R - ((k : ℝ) * t + 1) ^ 2) / (k : ℝ)
+   have hf_eq : (stepDiskCount k R : ℝ) = ∑ a ∈ Finset.range N,
+       (((Finset.range N).filter fun b : ℕ ↦
+@@ -335,11 +336,10 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+           dsimp [v] at hbv; rw [lt_div_iff₀ hk_pos] at hbv; linarith
+         have h1lt : 1 < Real.sqrt S := by
+           linarith [(show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]
+-        have hS_nn : 0 ≤ S := by
+-          by_contra hneg; rw [Real.sqrt_eq_zero_of_nonpos (by linarith)] at h1lt; linarith
++        have hS_pos : 0 < S := Real.sqrt_pos.mp (by linarith)
+         have hbsq : ((k : ℝ) * (b : ℝ) + 1) ^ 2 < S := by
+           have := sq_lt_sq' (by linarith [(show (0 : ℝ) ≤ (k : ℝ) * b by positivity)]) hblt
+-          rwa [Real.sq_sqrt hS_nn] at this
++          rwa [Real.sq_sqrt hS_pos.le] at this
+         have huR : Real.sqrt S ≤ Real.sqrt R :=
+           Real.sqrt_le_sqrt (by nlinarith [sq_nonneg ((k : ℝ) * a + 1)])
+         have hbN : b < N := by
+@@ -348,7 +348,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+           exact_mod_cast (this.trans hblt).trans (huR.trans_lt hN_gt)
+         exact ⟨hbN, by push_cast; linarith⟩
+     rw [hset, Finset.card_range, abs_le]
+-    have hinv_pos : 0 < 1 / (k : ℝ) := by positivity
++    have hinv_pos : 0 < 1 / (k : ℝ) := one_div_pos.mpr hk_pos
+     have hinv_le : 1 / (k : ℝ) ≤ 1 := div_le_one_of_le₀ hkR hk_pos.le
+     rcases le_or_gt v 0 with hv | hv
+     · rw [Nat.ceil_eq_zero.mpr hv, Nat.cast_zero]
+@@ -358,8 +358,9 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+       have hlt := (Nat.ceil_lt_add_one hv.le).le
+       constructor <;> linarith
+   have hh_anti : AntitoneOn h (Icc (0 : ℝ) ((0 : ℝ) + N)) := fun a ha b _ hab ↦ by
+-    have h1 : 0 ≤ (k : ℝ) * a + 1 := by nlinarith [ha.1, hk_pos]
+-    have h2 : (k : ℝ) * a + 1 ≤ (k : ℝ) * b + 1 := by nlinarith [hab, hk_pos]
++    have h1 : 0 ≤ (k : ℝ) * a + 1 := by linarith [mul_nonneg hk_pos.le ha.1]
++    have h2 : (k : ℝ) * a + 1 ≤ (k : ℝ) * b + 1 := by
++      linarith [mul_le_mul_of_nonneg_left hab hk_pos.le]
+     exact div_le_div_of_nonneg_right
+       (Real.sqrt_le_sqrt (by linarith [pow_le_pow_left₀ h1 h2 2])) hk_pos.le
+   have hsum_le := hh_anti.sum_le_integral
+@@ -367,8 +368,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+   simp only [zero_add] at hsum_le hint_le
+   have hhN : h N = 0 := by
+     dsimp [h]
+-    have hgt : Real.sqrt R < (k : ℝ) * (N : ℝ) + 1 := by
+-      nlinarith [(show (0 : ℝ) ≤ N by positivity), hkR, hN_gt]
++    have hgt : Real.sqrt R < (k : ℝ) * (N : ℝ) + 1 := by linarith
+     have hsq := sq_lt_sq' (by linarith [Real.sqrt_nonneg R]) hgt
+     rw [Real.sq_sqrt hR] at hsq
+     rw [Real.sqrt_eq_zero_of_nonpos (by linarith), zero_div]
+@@ -392,7 +392,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+       (cont_intervalIntegrable hcont 1 ((k : ℝ) * (N : ℝ) + 1))
+     have hfull : ∫ u in (0 : ℝ)..((k : ℝ) * (N : ℝ) + 1), Real.sqrt (R - u ^ 2) =
+         (Real.pi / 4) * R :=
+-      integral_sqrt_sub_sq hR (by nlinarith [(show (0 : ℝ) ≤ N by positivity), hkR, hN_gt])
++      integral_sqrt_sub_sq hR (by linarith)
+     have h01_nn : 0 ≤ ∫ u in (0 : ℝ)..1, Real.sqrt (R - u ^ 2) :=
+       intervalIntegral.integral_nonneg zero_le_one fun _ _ ↦ Real.sqrt_nonneg _
+     have h01_le : ∫ u in (0 : ℝ)..1, Real.sqrt (R - u ^ 2) ≤ Real.sqrt R :=
+@@ -454,6 +454,7 @@ private lemma card_stepCoprimeBelow_eq_moebius_sum {k : ℕ} (hk : k = 1 ∨ k =
+     ((stepCoprimeBelow k K).card : ℝ) =
+       ∑ d ∈ (Finset.Icc 1 K.sqrt).filter (fun d ↦ d % k = 1 % k),
+         (μ d : ℝ) * (stepDiskCount k ((K : ℝ) / (d : ℝ) ^ 2) : ℝ) := by
++  have hk_pos : 0 < k := by rcases hk with rfl | rfl <;> omega
+   let U := (Finset.Ico 1 K ×ˢ Finset.Ico 1 K).filter fun p : ℕ × ℕ ↦
+     p.1 % k = 1 % k ∧ p.2 % k = 1 % k ∧ p.1 ^ 2 + p.2 ^ 2 < K
+   let D := (Finset.Icc 1 K.sqrt).filter fun d ↦ d % k = 1 % k
+@@ -488,12 +489,27 @@ private lemma card_stepCoprimeBelow_eq_moebius_sum {k : ℕ} (hk : k = 1 ∨ k =
+   refine Finset.sum_congr rfl fun d hd ↦ ?_
+   simp only [Finset.mem_filter, Finset.mem_Icc] at hd
+   have hd_pos : 0 < d := hd.1.1
+-  have hk_pos : 0 < k := by rcases hk with rfl | rfl <;> omega
+   have hdR_pos : (0 : ℝ) < (d : ℝ) ^ 2 := by positivity
++  have hmod_mul : ∀ a : ℕ, (d * (k * a + 1)) % k = 1 % k := fun a ↦ by
++    rcases hk with rfl | rfl
++    · exact Nat.mod_one _
++    · rw [Nat.mul_mod, hd.2]; omega
++  have hmod_div : ∀ x : ℕ, (d * x) % k = 1 % k → 1 ≤ x → k * ((x - 1) / k) + 1 = x := by
++    intro x hx hx1
++    rcases hk with rfl | rfl
++    · omega
++    · rw [Nat.mul_mod, hd.2] at hx; omega
+   rw [Finset.sum_const, nsmul_eq_mul, mul_comm]; congr 1; apply Nat.cast_inj.mpr
+   set N := ⌊Real.sqrt ((K : ℝ) / (d : ℝ) ^ 2)⌋₊ + 1
+   have hN_gt : Real.sqrt ((K : ℝ) / (d : ℝ) ^ 2) < (N : ℝ) := by
+     push_cast [N]; exact Nat.lt_floor_add_one _
++  have hbnd : ∀ x y : ℕ,
++      (x : ℝ) ^ 2 + (y : ℝ) ^ 2 < (K : ℝ) / (d : ℝ) ^ 2 → (x - 1) / k < N := by
++    intro x y hxy
++    have hx_lt : (x : ℝ) < Real.sqrt ((K : ℝ) / (d : ℝ) ^ 2) :=
++      Real.lt_sqrt_of_sq_lt (by linarith [sq_nonneg (y : ℝ)])
++    exact_mod_cast (Nat.cast_le.mpr ((Nat.div_le_self _ _).trans (Nat.sub_le _ _))).trans_lt
++      (hx_lt.trans hN_gt)
+   let B := (Finset.range N ×ˢ Finset.range N).filter fun p : ℕ × ℕ ↦
+     ((k * p.1 + 1 : ℕ) : ℝ) ^ 2 + ((k * p.2 + 1 : ℕ) : ℝ) ^ 2 < (K : ℝ) / (d : ℝ) ^ 2
+   let φ : ℕ × ℕ → ℕ × ℕ := fun p ↦ (d * (k * p.1 + 1), d * (k * p.2 + 1))
+@@ -511,24 +527,15 @@ private lemma card_stepCoprimeBelow_eq_moebius_sum {k : ℕ} (hk : k = 1 ∨ k =
+     · rintro ⟨⟨⟨⟨hm1, _⟩, ⟨hn1, _⟩⟩, hmk, hnk, hsq⟩, ⟨u, rfl⟩, ⟨v, rfl⟩⟩
+       have hu1 : 1 ≤ u := Nat.pos_of_ne_zero fun h0 ↦ by simp [h0] at hm1
+       have hv1 : 1 ≤ v := Nat.pos_of_ne_zero fun h0 ↦ by simp [h0] at hn1
+-      have hu_eq : k * ((u - 1) / k) + 1 = u := by
+-        rcases hk with rfl | rfl <;> [omega; (rw [Nat.mul_mod, hd.2] at hmk; omega)]
+-      have hv_eq : k * ((v - 1) / k) + 1 = v := by
+-        rcases hk with rfl | rfl <;> [omega; (rw [Nat.mul_mod, hd.2] at hnk; omega)]
++      have hu_eq := hmod_div u hmk hu1
++      have hv_eq := hmod_div v hnk hv1
+       have hsqR : (u : ℝ) ^ 2 + (v : ℝ) ^ 2 < (K : ℝ) / (d : ℝ) ^ 2 := by
+         rw [lt_div_iff₀ hdR_pos]
+         have : ((d * u) ^ 2 + (d * v) ^ 2 : ℝ) < (K : ℝ) := by exact_mod_cast hsq
+         nlinarith
+-      have huN : (u - 1) / k < N := by
+-        have hu_lt := Real.lt_sqrt_of_sq_lt (x := (u : ℝ)) (by linarith [sq_nonneg (v : ℝ)])
+-        exact_mod_cast (Nat.cast_le.mpr ((Nat.div_le_self _ _).trans (Nat.sub_le _ _))).trans_lt
+-          (hu_lt.trans hN_gt)
+-      have hvN : (v - 1) / k < N := by
+-        have hv_lt := Real.lt_sqrt_of_sq_lt (x := (v : ℝ)) (by linarith [sq_nonneg (u : ℝ)])
+-        exact_mod_cast (Nat.cast_le.mpr ((Nat.div_le_self _ _).trans (Nat.sub_le _ _))).trans_lt
+-          (hv_lt.trans hN_gt)
+       refine ⟨((u - 1) / k, (v - 1) / k), ?_, Prod.ext (by rw [hu_eq]) (by rw [hv_eq])⟩
+-      rw [hu_eq, hv_eq]; exact ⟨⟨huN, hvN⟩, hsqR⟩
++      rw [hu_eq, hv_eq]
++      exact ⟨⟨hbnd u v hsqR, hbnd v u (by rw [add_comm]; exact hsqR)⟩, hsqR⟩
+     · rintro ⟨⟨a, b⟩, ⟨_, hsqR⟩, heq⟩
+       dsimp only at hsqR heq ⊢
+       rcases Prod.mk.inj heq with ⟨rfl, rfl⟩
+@@ -537,12 +544,8 @@ private lemma card_stepCoprimeBelow_eq_moebius_sum {k : ℕ} (hk : k = 1 ∨ k =
+         have : ((d * (k * a + 1) : ℕ) : ℝ) ^ 2 + ((d * (k * b + 1) : ℕ) : ℝ) ^ 2 < (K : ℝ) := by
+           push_cast at hsqR ⊢; nlinarith [hsqR]
+         exact_mod_cast this
+-      have hma : (d * (k * a + 1)) % k = 1 % k := by
+-        rcases hk with rfl | rfl <;> [exact Nat.mod_one _; (rw [Nat.mul_mod, hd.2]; omega)]
+-      have hmb : (d * (k * b + 1)) % k = 1 % k := by
+-        rcases hk with rfl | rfl <;> [exact Nat.mod_one _; (rw [Nat.mul_mod, hd.2]; omega)]
+       exact ⟨⟨⟨⟨Nat.mul_pos hd_pos (Nat.succ_pos _), by nlinarith⟩,
+-        ⟨Nat.mul_pos hd_pos (Nat.succ_pos _), by nlinarith⟩⟩, hma, hmb, hsq⟩,
++        ⟨Nat.mul_pos hd_pos (Nat.succ_pos _), by nlinarith⟩⟩, hmod_mul a, hmod_mul b, hsq⟩,
+         dvd_mul_right d _, dvd_mul_right d _⟩
+   rw [himg, Finset.card_image_of_injective _ hφ_inj, stepDiskCount]
+ 

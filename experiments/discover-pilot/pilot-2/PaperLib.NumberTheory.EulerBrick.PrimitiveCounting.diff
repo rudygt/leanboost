@@ -1,0 +1,16 @@
+diff --git a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+index be866c107..62beea500 100644
+--- a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
++++ b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+@@ -638,10 +638,7 @@ private lemma hasSum_oddMoebiusSqTerm : HasSum oddMoebiusSqTerm (8 / Real.pi ^ 2
+     rw [← tsum_even_add_odd (f := oddMoebiusSqTerm)
+       (hfOdd_sum.comp_injective (mul_right_injective₀ (two_ne_zero' ℕ)))
+       (hfOdd_sum.comp_injective fun _ _ h ↦ by omega)]
+-    have ho : ∀ k, oddMoebiusSqTerm (2 * k + 1) = moebiusSqTerm (2 * k + 1) :=
+-      fun k ↦ by simp [oddMoebiusSqTerm]
+-    rw [tsum_congr (fun k ↦ by simp [oddMoebiusSqTerm] : ∀ k, oddMoebiusSqTerm (2 * k) = 0),
+-      tsum_zero, zero_add, tsum_congr ho]
++    simp [oddMoebiusSqTerm]
+   have hpi2 : Real.pi ^ 2 ≠ 0 := pow_ne_zero 2 Real.pi_ne_zero
+   have hval : ∑' k, moebiusSqTerm (2 * k + 1) = 8 / Real.pi ^ 2 := by
+     have hlin : (3 / 4 : ℝ) * (∑' k, moebiusSqTerm (2 * k + 1)) = 6 / Real.pi ^ 2 := by

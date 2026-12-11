@@ -1,0 +1,182 @@
+# Empirical evidence: leanboost in a model's edit-and-check loop
+
+This addendum records a measurement made on 11 December 2026: three Claude models simplified
+proofs in six files of a real research library, and every rewrite they proposed was checked
+twice, once with plain Lean and once with leanboost. The data and scripts are in
+[`experiments/discover-pilot/`](../experiments/discover-pilot/). Every number below comes from
+[`evidence.py`](../experiments/discover-pilot/evidence.py) run on that data, except those in
+[The gate](#the-gate), which come from
+[`recheck_interface.py`](../experiments/discover-pilot/recheck_interface.py).
+
+## Summary
+
+Three models made 90 attempts at shorter proofs. 62 of them produced a rewrite to check; in the
+others the model declined or changed nothing. Checking those 62 one after another, as the models
+produced them:
+
+- **leanboost used one sixth of the CPU** of plain `lean`: 212 CPU-s against 1,336 CPU-s for the
+  62 rewrites, and 2.6× less wall time (210 s against 539 s).
+- **The first check of each file costs more with leanboost** in wall time (332 s against 159 s
+  for 18 first checks), and slightly less CPU. Counting it, leanboost still used 3.2× less CPU and
+  1.3× less wall time over the whole runs, and less memory at peak.
+- **Both agreed on every verdict:** on all 62 rewrites, plain `lean` and leanboost agreed on
+  whether the file compiled.
+- **The gate held:** each of the 47 accepted rewrites, checked again afterwards with code that
+  re-elaborates the whole file, keeps every statement, definition, attribute and axiom.
+
+## Setup
+
+- **Code:** [google-deepmind/formal-papers](https://github.com/google-deepmind/formal-papers)
+  at commit `7308d77` (Lean 4.36.0, Mathlib, built with Lake). Six `PaperLib` files of
+  1,057–1,453 lines each, from number theory, probability, combinatorics and topology:
+  `OddDyadicShift`, `ExponentialExit`, `Crosscut` (`SimpleGraph`), `PrimitiveCounting`,
+  `NegativeDriftMoments` and `CrookedWalk`.
+- **Task:** shorten proofs without changing any statement. For each file the loop picks the
+  proofs with the most tactics. A model gets the whole file with the target proof cut out plus
+  the target, and returns one replacement. The candidate is checked: it must compile with no new
+  warnings, be simpler (fewer tactics or syntax tokens, neither going up, heartbeats within
+  5%), and keep every statement, definition, attribute and axiom (`leanboost-session fidelity`).
+  The edit is kept if it passes and reverted otherwise, and the model sees the errors on its
+  next attempt. Five attempts per file, at most three on one proof, so 30 model calls per run.
+- **Models:** Claude Opus 5.5 at medium effort, Claude Sonnet 5.5 at medium effort, and Claude
+  Haiku 5.5 at xhigh effort, called through Amazon Bedrock.
+- **Machine:** one Linux worker, AMD Ryzen 7 PRO 8700GE (8 cores, 16 threads), 64 GB RAM, with
+  a 14 GB memory cap on the run.
+
+## How the checks were compared
+
+Each run saved every candidate file it checked, in order. Afterwards the same sequence was
+checked again in two ways on the same machine, with no other job running. The one exception is
+the last minute of the Haiku run's leanboost replay, which overlapped the start of the gate
+recheck below (three single-threaded jobs on the 16-thread machine).
+
+- **Plain Lean** (`replay_plain_lean.py`): each candidate is a cold `lake env lean` run with
+  the project's `leanOptions`, as an agent without leanboost would check it.
+- **leanboost** (`replay_leanboost.py`): one new leanboost daemon per file. The original file
+  is checked first, then each candidate in the order the model produced them.
+
+Both record wall time, the CPU time of the whole process tree, and peak memory. Plain Lean and
+leanboost agreed on whether every candidate compiled (0 disagreements).
+
+## Results
+
+### Checking a candidate
+
+62 rewrites over the three runs, each checked after the ones before it:
+
+| | Plain `lean` | leanboost | Ratio |
+|---|---|---|---|
+| Wall time, all 62 | 539 s | 210 s | 2.6× |
+| CPU time, all 62 | 1,336 CPU-s | 212 CPU-s | 6.3× |
+| Median wall time per rewrite, by run | 9.3 s, 9.5 s, 7.5 s | 4.6 s, 1.1 s, 2.8 s | |
+| Peak memory, by run | 2,058, 2,052, 2,047 MiB | 1,742, 1,871, 2,033 MiB | |
+
+Plain `lean` elaborates on several threads, so its CPU time is about 2.5× its wall time.
+leanboost checks on one thread and reuses every command the edit did not touch, so its CPU time
+and wall time are about equal, and small.
+
+### The first check of each file
+
+Before the first rewrite, each file is checked once as it is: 18 checks, one per file and run.
+
+| | Plain `lean` | leanboost |
+|---|---|---|
+| Wall time | 159 s | 332 s |
+| CPU time | 399 CPU-s | 334 CPU-s |
+
+leanboost's first check takes about twice as long in wall time: it elaborates on one thread and
+keeps a checkpoint after every command. Each later rewrite then saves about 5 s of wall time, so
+leanboost is ahead in wall time from the second or third rewrite of a file, and ahead in CPU time
+from the first check.
+
+### The three models
+
+Each run had 30 model calls, five attempts per file.
+
+| | Opus 5.5, medium | Sonnet 5.5, medium | Haiku 5.5, xhigh |
+|---|---|---|---|
+| Accepted rewrites | 24 | 10 | 13 |
+| Declined, or returned no rewrite | 1 | 18 | 6 |
+| Net tactics | −184 | −147 | −177 |
+| Net syntax tokens | −1,749 | −1,781 | −1,925 |
+| Net lines | −113 | −104 | −90 |
+| Net heartbeats | −38.8M | −98.3M | −176.3M |
+| Model spend | $12.29 | $3.10 | $0.94 |
+| Model time, 30 calls | 35 min | 3.6 min | 99 min |
+| Output tokens | 287K | 36K | 1.67M |
+
+The Haiku run was told it could decline only from the third attempt at a proof; the others could
+decline at any attempt. Model spend is computed from the tokens each call used, at Anthropic's
+list prices per million tokens (cache writes and reads at their own rates), which the proposer's
+`--price-*` options hold.
+
+## What the numbers mean
+
+- **The saving is in CPU.** An agent checks a rewrite, reads the result, and edits again. With
+  leanboost each of those checks took a sixth of the CPU of a cold `lean` run. On a machine that
+  runs several agents, or a large search, that is the resource they share.
+- **The model's time can dominate the wall clock.** Haiku at xhigh effort thought for 99 minutes
+  in total, against 70 s of leanboost checks. With Sonnet at medium effort the model took 3.6
+  minutes, and the checks are a large share of the loop. The faster the model, the more the
+  checks matter.
+- **The gate matters as much as the speed.** A rewrite that compiles is not enough: during these
+  runs the models proposed rewrites that compile but are not simpler, which the gate rejected,
+  and a rewrite can change a statement or add an axiom. Checking the interface after every edit
+  is what made it safe to keep the edits automatically.
+
+## The gate
+
+The runs kept an edit only if `leanboost-session fidelity` found no change to any statement,
+definition, attribute or axiom. Reviewing that gate afterwards found a bug in the version used
+for the Sonnet and Haiku runs: after a proof edit that adds internal constants (an `omega` or
+`grind` proof's `_proof_N` lemmas, a `native_decide` axiom), the reused later states lack them,
+and axioms reached through them went missing. It was fixed in leanboost 0.5.1, together with
+four changes the gate did not see (`abbrev` to `def`, `instance` to `def`, an instance's
+priority, a private definition's value).
+
+All 47 accepted rewrites were then checked again (`recheck_interface.py`): once with code that
+re-elaborates the whole file after every edit, and once with 0.5.1. No rewrite fails the gate, and
+the two interfaces are identical on all 47. With 0.5.1, the 29 rewrites that keep their internal
+constants took 0.5–1 s each instead of 5–13 s; the 18 that change them take as long as before.
+In total the interface checks took 159 s instead of 338 s. The recheck ran its three runs in
+parallel, each code version under the same load.
+
+## Limits
+
+- One machine and one trial per check. Each file's first check was repeated in all three runs:
+  plain `lean` took 52.9–53.3 s in total, leanboost 109.2–112.8 s, so run-to-run variation is
+  a few percent, far below the ratios above.
+- Every candidate edits one proof. That is leanboost's best case: it reuses every command
+  before the edit and every command after it whose statement did not change. An edit to a
+  statement, or to a definition other commands unfold, reuses less.
+- leanboost's first check of a file is slower than a plain `lean` run: it elaborates on one
+  thread and records a checkpoint after every command. It pays off from the second check on.
+- Plain `lean` was run cold each time, as an agent's shell command would run it. An editor
+  with a Lean server also keeps elaborated state, but it is not a tool an agent calls.
+- The models' results come from one run each, on six files. They show what the loop did on
+  this library, not a ranking of the models.
+
+## Reproducing
+
+The runs need a built formal-papers checkout and AWS credentials with Bedrock access; the
+replays need only the checkout and the saved candidates.
+
+```sh
+# a run (calls the model; the budget is in US dollars). --proposer-args picks the model, for
+# example "--client runtime --model us.anthropic.claude-sonnet-5-5 --effort medium" plus its prices
+python3 experiments/discover-pilot/discover_pilot.py --project ~/formal-papers \
+  --run runs/pilot-2 --budget-usd 10 --max-iters 5 --proposer-args "..." FILES...
+
+# the two replays of a finished run
+python3 experiments/discover-pilot/replay_plain_lean.py --project ~/formal-papers --run runs/pilot-2
+python3 experiments/discover-pilot/replay_leanboost.py --project ~/formal-papers --run runs/pilot-2
+
+# the numbers in this page
+python3 experiments/discover-pilot/evidence.py runs/pilot-1 runs/pilot-2 runs/pilot-3
+
+# the gate recheck of the accepted rewrites (see the script for the two code versions)
+python3 experiments/discover-pilot/recheck_interface.py compare runs/pilot-1 runs/pilot-2 runs/pilot-3
+```
+
+The candidate files in the run folders are copies of formal-papers files changed by the
+models; formal-papers is licensed under the Apache License 2.0.

@@ -1,0 +1,263 @@
+diff --git a/PaperLib/Topology/Connected/CrookedWalk.lean b/PaperLib/Topology/Connected/CrookedWalk.lean
+index 30e479ae3..8acc5cc29 100644
+--- a/PaperLib/Topology/Connected/CrookedWalk.lean
++++ b/PaperLib/Topology/Connected/CrookedWalk.lean
+@@ -459,29 +459,10 @@ private lemma isCrookedWalk3_map_add {w : List ℕ} (hw : IsCrookedWalk3 w) (c :
+     rwa [this]
+ 
+ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWalk n)
+-  | 0 => by
+-    intro i j hij h3
+-    have hi : i.1 = 0 := by have := i.isLt; simp at this; omega
+-    have hj : j.1 = 0 := by have := j.isLt; simp at this; omega
+-    simp only [Fin.getElem_fin, hi, hj, sub_self] at h3
+-    omega
+-  | 1 => by
+-    intro i j hij h3
+-    rcases i with ⟨i, hi⟩
+-    rcases j with ⟨j, hj⟩
+-    simp only [crookedWalk_one, List.length_cons, List.length_nil] at hi hj
+-    change 3 ≤ Int.natAbs (((crookedWalk 1)[i]'hi : ℤ) - ((crookedWalk 1)[j]'hj : ℤ)) at h3
+-    have h1i : (crookedWalk 1)[i]'hi ≤ 1 := crookedWalk_mem_le 1 _ (List.getElem_mem hi)
+-    have h1j : (crookedWalk 1)[j]'hj ≤ 1 := crookedWalk_mem_le 1 _ (List.getElem_mem hj)
+-    omega
+-  | 2 => by
+-    intro i j hij h3
+-    rcases i with ⟨i, hi⟩
+-    rcases j with ⟨j, hj⟩
+-    simp only [crookedWalk_two, List.length_cons, List.length_nil] at hi hj
+-    change 3 ≤ Int.natAbs (((crookedWalk 2)[i]'hi : ℤ) - ((crookedWalk 2)[j]'hj : ℤ)) at h3
+-    have h2i : (crookedWalk 2)[i]'hi ≤ 2 := crookedWalk_mem_le 2 _ (List.getElem_mem hi)
+-    have h2j : (crookedWalk 2)[j]'hj ≤ 2 := crookedWalk_mem_le 2 _ (List.getElem_mem hj)
++  | 0 | 1 | 2 => fun i j _ h3 => by
++    have h1 := crookedWalk_mem_le _ _ (List.getElem_mem i.isLt)
++    have h2 := crookedWalk_mem_le _ _ (List.getElem_mem j.isLt)
++    simp only [Fin.getElem_fin] at h3
+     omega
+   | n + 3 => by
+     intro i j hij h3
+@@ -496,8 +477,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+     have hBne : B ≠ [] := by simp [B, List.map_eq_nil_iff, crookedWalk_nonempty (n + 1)]
+     have hCne : C ≠ [] := by simp [C, List.map_eq_nil_iff, crookedWalk_nonempty (n + 2)]
+     have hAlen : 1 ≤ A.length := one_le_length_crookedWalk (n + 2)
+-    have hBlen : 1 ≤ B.length := Nat.succ_le_of_lt (List.length_pos_of_ne_nil hBne)
+-    have hClen : 1 ≤ C.length := Nat.succ_le_of_lt (List.length_pos_of_ne_nil hCne)
++    have hBlen := List.length_pos_of_ne_nil hBne
++    have hClen := List.length_pos_of_ne_nil hCne
+     have hAcrook : IsCrookedWalk3 A := crookedWalk_isCrooked_aux (n + 2)
+     have hBcrook : IsCrookedWalk3 B :=
+       isCrookedWalk3_map_add (isCrookedWalk3_reverse (crookedWalk_isCrooked_aux (n + 1))) 1
+@@ -540,10 +521,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+       fun hk => crookedWalk_mem_le (n + 2) _ (List.getElem_mem hk)
+     have hB_ge : ∀ {k} (hk : k < B.length), 1 ≤ B[k] := by
+       intro k hk
+-      have hmem := List.getElem_mem hk
+-      simp only [B, List.mem_map] at hmem
+-      rcases hmem with ⟨y, _, hy_eq⟩
+-      rw [← hy_eq]; omega
++      simp only [B, List.getElem_map]
++      omega
+     have hB_le : ∀ {k} (hk : k < B.length), B[k] ≤ n + 2 := by
+       intro k hk
+       have hmem := List.getElem_mem hk
+@@ -553,10 +532,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+       rw [← hy_eq]; omega
+     have hC_ge : ∀ {k} (hk : k < C.length), 1 ≤ C[k] := by
+       intro k hk
+-      have hmem := List.getElem_mem hk
+-      simp only [C, List.mem_map] at hmem
+-      rcases hmem with ⟨y, _, hy_eq⟩
+-      rw [← hy_eq]; omega
++      simp only [C, List.getElem_map]
++      omega
+     have hC_le : ∀ {k} (hk : k < C.length), C[k] ≤ n + 3 := by
+       intro k hk
+       have hmem := List.getElem_mem hk
+@@ -570,10 +547,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+       have h0 : w[A.length]'(by rw [hw_len]; omega) = B[0]'(by omega) := by
+         simpa only [add_zero] using h_inB_add (k := 0) (by omega)
+       rw [h0]
+-      simp only [B, List.getElem_map, List.getElem_reverse]
+-      have hidx : (crookedWalk (n + 1)).length - 1 - 0 = (crookedWalk (n + 1)).length - 1 := by
+-        omega
+-      simp only [hidx, crookedWalk_getElem_last (n + 1)]
++      simp only [B, List.getElem_map, List.getElem_reverse, Nat.sub_zero,
++        crookedWalk_getElem_last (n + 1)]
+     have hB_last : w[A.length + B.length - 1]'(by rw [hw_len]; omega) = 1 := by
+       rw [h_inB (by omega) (by omega)]
+       simp only [B, List.length_map, List.length_reverse, List.getElem_map, List.getElem_reverse]
+@@ -589,29 +564,25 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+     have hi_le_j : i.1 ≤ j.1 := hij
+     have hj_lt : j.1 < w.length := j.isLt
+     have hi_lt : i.1 < w.length := i.isLt
+-    have hi_sum : i.1 < A.length + B.length + C.length := Nat.lt_of_lt_of_eq hi_lt hw_len
+-    have hj_sum : j.1 < A.length + B.length + C.length := Nat.lt_of_lt_of_eq hj_lt hw_len
+     have liftFin : ∀ {r s : ℕ} (hr : r < w.length) (hs : s < w.length),
+         i.1 ≤ r → r ≤ s → s ≤ j.1 →
+         Int.natAbs ((w[r]'hr : ℤ) - (w[j.1]'hj_lt : ℤ)) ≤ 1 →
+         Int.natAbs ((w[s]'hs : ℤ) - (w[i.1]'hi_lt : ℤ)) ≤ 1 →
+         ∃ r' s' : Fin w.length, i ≤ r' ∧ r' ≤ s' ∧ s' ≤ j ∧
+           Int.natAbs ((w[r'] : ℤ) - (w[j] : ℤ)) ≤ 1 ∧
+-          Int.natAbs ((w[s'] : ℤ) - (w[i] : ℤ)) ≤ 1 := by
+-      intro r s hr hs hir hrs hsj hr_bd hs_bd
+-      exact ⟨⟨r, hr⟩, ⟨s, hs⟩, hir, hrs, hsj, hr_bd, hs_bd⟩
++          Int.natAbs ((w[s'] : ℤ) - (w[i] : ℤ)) ≤ 1 :=
++      fun hr hs hir hrs hsj h1 h2 => ⟨⟨_, hr⟩, ⟨_, hs⟩, hir, hrs, hsj, h1, h2⟩
+     by_cases hjA : j.1 < A.length
+     · -- Case (A, A)
+       have hiA : i.1 < A.length := by omega
+       rw [h_inA hiA, h_inA hjA] at h3
+-      let iA : Fin A.length := ⟨i.1, hiA⟩
+-      let jA : Fin A.length := ⟨j.1, hjA⟩
+-      obtain ⟨r, s, hir, hrs, hsj, hr, hs⟩ := hAcrook (i := iA) (j := jA) hi_le_j h3
++      obtain ⟨r, s, hir, hrs, hsj, hr, hs⟩ :=
++        hAcrook (i := ⟨i.1, hiA⟩) (j := ⟨j.1, hjA⟩) hi_le_j h3
+       have hrw : r.1 < w.length := by rw [hw_len]; omega
+       have hsw : s.1 < w.length := by rw [hw_len]; omega
+       refine liftFin hrw hsw hir hrs hsj ?_ ?_
+-      · rw [h_inA r.isLt, h_inA hjA]; exact hr
+-      · rw [h_inA s.isLt, h_inA hiA]; exact hs
++      · rwa [h_inA r.isLt, h_inA hjA]
++      · rwa [h_inA s.isLt, h_inA hiA]
+     · by_cases hiAB : A.length ≤ i.1
+       · by_cases hjB : j.1 < A.length + B.length
+         · -- Case (B, B)
+@@ -626,8 +597,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+           have hrw : A.length + r.1 < w.length := by rw [hw_len]; omega
+           have hsw : A.length + s.1 < w.length := by rw [hw_len]; omega
+           refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-          · rw [h_inB_add r.isLt, h_inB (by omega) hjB]; exact hr
+-          · rw [h_inB_add s.isLt, h_inB hiAB hiB]; exact hs
++          · rwa [h_inB_add r.isLt, h_inB (by omega) hjB]
++          · rwa [h_inB_add s.isLt, h_inB hiAB hiB]
+         · by_cases hiC : A.length + B.length ≤ i.1
+           · -- Case (C, C)
+             rw [h_inC hiC hi_lt, h_inC (by omega) hj_lt] at h3
+@@ -641,8 +612,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             have hrw : A.length + B.length + r.1 < w.length := by rw [hw_len]; omega
+             have hsw : A.length + B.length + s.1 < w.length := by rw [hw_len]; omega
+             refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-            · rw [h_inC_add r.isLt, h_inC (by omega) hj_lt]; exact hr
+-            · rw [h_inC_add s.isLt, h_inC hiC hi_lt]; exact hs
++            · rwa [h_inC_add r.isLt, h_inC (by omega) hj_lt]
++            · rwa [h_inC_add s.isLt, h_inC hiC hi_lt]
+           · -- Case (B, C)
+             have hiB : i.1 < A.length + B.length := by omega
+             have hjC : A.length + B.length ≤ j.1 := by omega
+@@ -651,7 +622,6 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             rcases le_total (w[i.1]'hi_lt) (w[j.1]'hj_lt) with hle | hle
+             · obtain ⟨k, hk, hqk, hkj, hwk⟩ := list_discrete_ivt hw_ne hw_step hjC hj_lt
+                 (v := w[i.1]'hi_lt) (Or.inl ⟨by rw [hC_first]; exact hwi_ge, hle⟩)
+-              have hk_sum : k < A.length + B.length + C.length := Nat.lt_of_lt_of_eq hk hw_len
+               have hkC : k - (A.length + B.length) < C.length := by omega
+               have hjC' : j.1 - (A.length + B.length) < C.length := by omega
+               let kC : Fin C.length := ⟨k - (A.length + B.length), hkC⟩
+@@ -659,7 +629,7 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+               have h3' : 3 ≤ Int.natAbs ((C[kC] : ℤ) - (C[jC] : ℤ)) := by
+                 change 3 ≤ Int.natAbs ((C[k - (A.length + B.length)]'hkC : ℤ) -
+                   (C[j.1 - (A.length + B.length)]'hjC' : ℤ))
+-                rw [← h_inC hqk hk, ← h_inC hjC hj_lt, hwk]; exact h3
++                rwa [← h_inC hqk hk, ← h_inC hjC hj_lt, hwk]
+               obtain ⟨r, s, hkr, hrs, hsj, hr, hs⟩ :=
+                 hCcrook (i := kC) (j := jC)
+                   (by change k - (A.length + B.length) ≤ j.1 - (A.length + B.length); omega) h3'
+@@ -668,8 +638,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+               have hrw : A.length + B.length + r.1 < w.length := by rw [hw_len]; omega
+               have hsw : A.length + B.length + s.1 < w.length := by rw [hw_len]; omega
+               refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-              · rw [h_inC_add r.isLt, h_inC hjC hj_lt]; exact hr
+-              · rw [h_inC_add s.isLt, ← hwk, h_inC hqk hk]; exact hs
++              · rwa [h_inC_add r.isLt, h_inC hjC hj_lt]
++              · rwa [h_inC_add s.isLt, ← hwk, h_inC hqk hk]
+             · have hip : i.1 ≤ A.length + B.length - 1 := by omega
+               have hplast : A.length + B.length - 1 < w.length := by rw [hw_len]; omega
+               obtain ⟨k, hk, hik, hkp, hwk⟩ := list_discrete_ivt hw_ne hw_step hip hplast
+@@ -681,7 +651,7 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+               have h3' : 3 ≤ Int.natAbs ((B[iB] : ℤ) - (B[kB] : ℤ)) := by
+                 change 3 ≤ Int.natAbs ((B[i.1 - A.length]'hiB' : ℤ) -
+                   (B[k - A.length]'hkB' : ℤ))
+-                rw [← h_inB hiAB hiB, ← h_inB (by omega) (by omega), hwk]; exact h3
++                rwa [← h_inB hiAB hiB, ← h_inB (by omega) (by omega), hwk]
+               obtain ⟨r, s, hir, hrs, hsk, hr, hs⟩ :=
+                 hBcrook (i := iB) (j := kB) (by change i.1 - A.length ≤ k - A.length; omega) h3'
+               change i.1 - A.length ≤ r.1 at hir
+@@ -689,8 +659,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+               have hrw : A.length + r.1 < w.length := by rw [hw_len]; omega
+               have hsw : A.length + s.1 < w.length := by rw [hw_len]; omega
+               refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-              · rw [h_inB_add r.isLt, ← hwk, h_inB (by omega) (by omega)]; exact hr
+-              · rw [h_inB_add s.isLt, h_inB hiAB hiB]; exact hs
++              · rwa [h_inB_add r.isLt, ← hwk, h_inB (by omega) (by omega)]
++              · rwa [h_inB_add s.isLt, h_inB hiAB hiB]
+       · -- Now i < A.length and A.length ≤ j
+         have hiA : i.1 < A.length := by omega
+         have hjgeA : A.length ≤ j.1 := by omega
+@@ -708,15 +678,14 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             let kA : Fin A.length := ⟨k, hkA⟩
+             have h3' : 3 ≤ Int.natAbs ((A[iA] : ℤ) - (A[kA] : ℤ)) := by
+               change 3 ≤ Int.natAbs ((A[i.1]'hiA : ℤ) - (A[k]'hkA : ℤ))
+-              rw [← h_inA hiA, ← h_inA hkA, hwk]; exact h3
++              rwa [← h_inA hiA, ← h_inA hkA, hwk]
+             obtain ⟨r, s, hir, hrs, hsk, hr, hs⟩ := hAcrook (i := iA) (j := kA) hik h3'
+             have hrw : r.1 < w.length := by rw [hw_len]; omega
+             have hsw : s.1 < w.length := by rw [hw_len]; omega
+             refine liftFin hrw hsw hir hrs (by omega) ?_ ?_
+-            · rw [h_inA r.isLt, ← hwk, h_inA hkA]; exact hr
+-            · rw [h_inA s.isLt, h_inA hiA]; exact hs
+-          · have hjB_w : j.1 < w.length := hj_lt
+-            obtain ⟨k, hk, hAk, hkj, hwk⟩ := list_discrete_ivt hw_ne hw_step hjgeA hjB_w
++            · rwa [h_inA r.isLt, ← hwk, h_inA hkA]
++            · rwa [h_inA s.isLt, h_inA hiA]
++          · obtain ⟨k, hk, hAk, hkj, hwk⟩ := list_discrete_ivt hw_ne hw_step hjgeA hj_lt
+               (v := w[i.1]'hi_lt) (Or.inr ⟨hle, by rw [hB_first]; exact hwi_le⟩)
+             have hkB : k - A.length < B.length := by omega
+             have hjB' : j.1 - A.length < B.length := by omega
+@@ -725,7 +694,7 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             have h3' : 3 ≤ Int.natAbs ((B[kB] : ℤ) - (B[jB] : ℤ)) := by
+               change 3 ≤ Int.natAbs ((B[k - A.length]'hkB : ℤ) -
+                 (B[j.1 - A.length]'hjB' : ℤ))
+-              rw [← h_inB hAk (by omega), ← h_inB hjgeA hjB, hwk]; exact h3
++              rwa [← h_inB hAk (by omega), ← h_inB hjgeA hjB, hwk]
+             obtain ⟨r, s, hkr, hrs, hsj, hr, hs⟩ :=
+               hBcrook (i := kB) (j := jB) (by change k - A.length ≤ j.1 - A.length; omega) h3'
+             change k - A.length ≤ r.1 at hkr
+@@ -733,16 +702,15 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             have hrw : A.length + r.1 < w.length := by rw [hw_len]; omega
+             have hsw : A.length + s.1 < w.length := by rw [hw_len]; omega
+             refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-            · rw [h_inB_add r.isLt, h_inB hjgeA hjB]; exact hr
+-            · rw [h_inB_add s.isLt, ← hwk, h_inB hAk (by omega)]; exact hs
++            · rwa [h_inB_add r.isLt, h_inB hjgeA hjB]
++            · rwa [h_inB_add s.isLt, ← hwk, h_inB hAk (by omega)]
+         · -- Case (A, C)
+           have hjC : A.length + B.length ≤ j.1 := by omega
+           have hwi_le : w[i.1]'hi_lt ≤ n + 2 := by rw [h_inA hiA]; exact hA_le hiA
+           have hwj_ge : 1 ≤ w[j.1]'hj_lt := by rw [h_inC hjC hj_lt]; exact hC_ge (by omega)
+           have hwj_le : w[j.1]'hj_lt ≤ n + 3 := by rw [h_inC hjC hj_lt]; exact hC_le (by omega)
+           rcases le_total (w[i.1]'hi_lt) (w[j.1]'hj_lt) with hle | hle
+-          · have hwij : w[i.1]'hi_lt + 3 ≤ w[j.1]'hj_lt := by omega
+-            let vj := min (w[j.1]'hj_lt) (n + 2)
++          · let vj := min (w[j.1]'hj_lt) (n + 2)
+             let vi := max (w[i.1]'hi_lt) 1
+             have hip : i.1 ≤ A.length - 1 := by omega
+             have hAlast_lt : A.length - 1 < w.length := by rw [hw_len]; omega
+@@ -771,7 +739,7 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             have h3' : 3 ≤ Int.natAbs ((B[k₁B] : ℤ) - (B[k₂B] : ℤ)) := by
+               change 3 ≤ Int.natAbs ((B[k₁ - A.length]'hk1B : ℤ) -
+                 (B[k₂ - A.length]'hk2B : ℤ))
+-              rw [← h_inB hp1k₁ (by omega), ← h_inB (by omega) (by omega), hwk₁, hwk₂]; exact h3
++              rwa [← h_inB hp1k₁ (by omega), ← h_inB (by omega) (by omega), hwk₁, hwk₂]
+             obtain ⟨r, s, hk₁r, hrs, hsk₂, hr, hs⟩ :=
+               hBcrook (i := k₁B) (j := k₂B) (by change k₁ - A.length ≤ k₂ - A.length; omega) h3'
+             change k₁ - A.length ≤ r.1 at hk₁r
+@@ -779,8 +747,8 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             have hrw : A.length + r.1 < w.length := by rw [hw_len]; omega
+             have hsw : A.length + s.1 < w.length := by rw [hw_len]; omega
+             refine liftFin hrw hsw (by omega) (by omega) (by omega) ?_ ?_
+-            · rw [h_inB_add r.isLt, ← hwk₂, h_inB (by omega) (by omega)]; exact hr
+-            · rw [h_inB_add s.isLt, ← hwk₁, h_inB hp1k₁ (by omega)]; exact hs
++            · rwa [h_inB_add r.isLt, ← hwk₂, h_inB (by omega) (by omega)]
++            · rwa [h_inB_add s.isLt, ← hwk₁, h_inB hp1k₁ (by omega)]
+ 
+ /-- A finite walk `w : List ℕ` is *`1`-crooked* if for all `i ≤ j` in `Fin w.length`, there exist
+ `i ≤ r ≤ s ≤ j` with `|w[r] - w[j]| ≤ 1` and `|w[s] - w[i]| ≤ 1`. -/

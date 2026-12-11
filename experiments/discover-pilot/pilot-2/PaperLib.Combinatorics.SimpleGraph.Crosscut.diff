@@ -1,0 +1,127 @@
+diff --git a/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean b/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
+index 36fdd636f..518c4297f 100644
+--- a/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
++++ b/PaperLib/Combinatorics/SimpleGraph/Crosscut.lean
+@@ -1301,99 +1301,37 @@ private lemma triple_leaf_bound {I : Finset (Fin 8)} {c a b d : Fin 8}
+       ((doubleStarThree.edgeFinset.filter (fun e ↦ ∀ v ∈ e, v ∉ I)) ∩
+         {s(c, a), s(c, b), s(c, d)}).card := by
+   let R := doubleStarThree.edgeFinset.filter (fun e ↦ ∀ v ∈ e, v ∉ I)
+-  have hcov : ∀ x, doubleStarThree.Adj c x → x ∈ I ∨ s(c, x) ∈ R := fun x hcx ↦ by
++  have key : ∀ x, doubleStarThree.Adj c x → x ∈ ({a, b, d} : Finset (Fin 8)) →
++      s(c, x) ∈ ({s(c, a), s(c, b), s(c, d)} : Finset (Sym2 (Fin 8))) →
++      s(c, x) ∈ (I ∩ {a, b, d}).image (fun x ↦ s(c, x)) ∪
++        (R ∩ {s(c, a), s(c, b), s(c, d)}) := fun x hcx hxS hxT ↦ by
+     by_cases hx : x ∈ I
+-    · exact Or.inl hx
+-    · refine Or.inr (Finset.mem_filter.mpr ⟨mem_edgeFinset.mpr hcx, fun z hz ↦ ?_⟩)
++    · exact Finset.mem_union_left _
++        (Finset.mem_image.mpr ⟨x, Finset.mem_inter.mpr ⟨hx, hxS⟩, rfl⟩)
++    · refine Finset.mem_union_right _ (Finset.mem_inter.mpr
++        ⟨Finset.mem_filter.mpr ⟨mem_edgeFinset.mpr hcx, fun z hz ↦ ?_⟩, hxT⟩)
+       rw [Sym2.mem_iff] at hz; rcases hz with rfl | rfl <;> assumption
+-  have hinj : Function.Injective (fun x : Fin 8 ↦ s(c, x)) := fun x y h ↦ by
+-    rw [Sym2.eq_iff] at h; rcases h with ⟨_, h2⟩ | ⟨rfl, _⟩ <;> simp_all
+-  have hdisj : Disjoint ((I ∩ {a, b, d}).image (fun x ↦ s(c, x)))
+-      (R ∩ {s(c, a), s(c, b), s(c, d)}) := by
+-    rw [Finset.disjoint_left]; intro e heI heR
+-    obtain ⟨x, hx, rfl⟩ := Finset.mem_image.mp heI
+-    exact (Finset.mem_filter.mp (Finset.mem_inter.mp heR).1).2 x (Sym2.mem_mk_right c x)
+-      (Finset.mem_inter.mp hx).1
+-  have hunion : (I ∩ {a, b, d}).image (fun x ↦ s(c, x)) ∪
+-      (R ∩ {s(c, a), s(c, b), s(c, d)}) = {s(c, a), s(c, b), s(c, d)} := by
+-    ext e
+-    simp only [Finset.mem_union, Finset.mem_image, Finset.mem_inter, Finset.mem_insert,
+-      Finset.mem_singleton]
+-    constructor
+-    · rintro (⟨x, ⟨_, hx⟩, rfl⟩ | ⟨_, he⟩)
+-      · rcases hx with rfl | rfl | rfl <;> simp
+-      · exact he
+-    · rintro (rfl | rfl | rfl)
+-      · rcases hcov a ha with h | h
+-        · exact Or.inl ⟨a, ⟨h, by simp⟩, rfl⟩
+-        · exact Or.inr ⟨h, by simp⟩
+-      · rcases hcov b hb with h | h
+-        · exact Or.inl ⟨b, ⟨h, by simp⟩, rfl⟩
+-        · exact Or.inr ⟨h, by simp⟩
+-      · rcases hcov d hd with h | h
+-        · exact Or.inl ⟨d, ⟨h, by simp⟩, rfl⟩
+-        · exact Or.inr ⟨h, by simp⟩
+-  have hcard_u := congrArg Finset.card hunion
+-  rw [Finset.card_union_of_disjoint hdisj, Finset.card_image_of_injective _ hinj] at hcard_u
++  have hsub : ({s(c, a), s(c, b), s(c, d)} : Finset (Sym2 (Fin 8))) ⊆
++      (I ∩ {a, b, d}).image (fun x ↦ s(c, x)) ∪ (R ∩ {s(c, a), s(c, b), s(c, d)}) := by
++    intro e he
++    simp only [Finset.mem_insert, Finset.mem_singleton] at he
++    rcases he with rfl | rfl | rfl
++    · exact key a ha (by simp) (by simp)
++    · exact key b hb (by simp) (by simp)
++    · exact key d hd (by simp) (by simp)
+   have hcard3 : ({s(c, a), s(c, b), s(c, d)} : Finset (Sym2 (Fin 8))).card = 3 := by
+     rw [Finset.card_insert_of_notMem, Finset.card_insert_of_notMem, Finset.card_singleton]
+     · simp only [Finset.mem_singleton, Sym2.eq_iff]; grind
+     · simp only [Finset.mem_insert, Finset.mem_singleton, Sym2.eq_iff]; grind
+-  dsimp only [R] at hcard_u; omega
++  have h1 := Finset.card_le_card hsub
++  have h2 := Finset.card_union_le ((I ∩ {a, b, d}).image (fun x ↦ s(c, x)))
++    (R ∩ {s(c, a), s(c, b), s(c, d)})
++  have h3 := Finset.card_image_le (s := I ∩ {a, b, d}) (f := fun x ↦ s(c, x))
++  dsimp only [R] at h1 h2
++  omega
+ 
+ theorem crosscutNumber_doubleStarThree : doubleStarThree.crosscutNumber = 4 := by
+-  refine le_antisymm ?_ ?_
+-  · exact (crosscutNumber_le (G := doubleStarThree) (I := ({1, 2, 3, 4} : Finset (Fin 8)))
+-      (by decide)).trans (by decide)
+-  · refine le_crosscutNumber_iff.mpr fun I hI ↦ ?_
+-    let R := doubleStarThree.edgeFinset.filter (fun e ↦ ∀ v ∈ e, v ∉ I)
+-    have hR_eq : ∀ (inst : DecidablePred fun e : Sym2 (Fin 8) ↦ ∀ v ∈ e, v ∉ I),
+-        @Finset.filter _ _ inst doubleStarThree.edgeFinset = R := fun _ ↦ by ext e; simp [R]
+-    rw [hR_eq]
+-    by_cases h0 : (0 : Fin 8) ∈ I
+-    · have h4 : (4 : Fin 8) ∉ I := fun h ↦ hI h0 h (by decide) (by decide)
+-      have hb := triple_leaf_bound h4 (a := 5) (b := 6) (d := 7) (by decide) (by decide) (by decide)
+-        (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+-      rw [hR_eq] at hb
+-      have hI_sub : insert (0 : Fin 8) (I ∩ {5, 6, 7}) ⊆ I := fun x hx ↦ by
+-        rcases Finset.mem_insert.mp hx with rfl | hx'
+-        · exact h0
+-        · exact (Finset.mem_inter.mp hx').1
+-      have h0_not : (0 : Fin 8) ∉ I ∩ {5, 6, 7} := by simp
+-      have hI_le := Finset.card_le_card hI_sub
+-      have hR_le : (R ∩ {s(4, 5), s(4, 6), s(4, 7)}).card ≤ R.card :=
+-        Finset.card_le_card Finset.inter_subset_left
+-      rw [Finset.card_insert_of_notMem h0_not] at hI_le
+-      omega
+-    · have hb := triple_leaf_bound h0 (a := 1) (b := 2) (d := 3) (by decide) (by decide) (by decide)
+-        (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+-      rw [hR_eq] at hb
+-      by_cases h4 : (4 : Fin 8) ∈ I
+-      · have hI_sub : insert (4 : Fin 8) (I ∩ {1, 2, 3}) ⊆ I := fun x hx ↦ by
+-          rcases Finset.mem_insert.mp hx with rfl | hx'
+-          · exact h4
+-          · exact (Finset.mem_inter.mp hx').1
+-        have h4_not : (4 : Fin 8) ∉ I ∩ {1, 2, 3} := by simp
+-        have hI_le := Finset.card_le_card hI_sub
+-        have hR_le : (R ∩ {s(0, 1), s(0, 2), s(0, 3)}).card ≤ R.card :=
+-          Finset.card_le_card Finset.inter_subset_left
+-        rw [Finset.card_insert_of_notMem h4_not] at hI_le
+-        omega
+-      · have h04R : s(0, 4) ∈ R := Finset.mem_filter.mpr ⟨by decide, fun z hz ↦ by
+-          rw [Sym2.mem_iff] at hz; rcases hz with rfl | rfl <;> assumption⟩
+-        have hR_sub : insert s(0, 4) (R ∩ {s(0, 1), s(0, 2), s(0, 3)}) ⊆ R := fun e he ↦ by
+-          rcases Finset.mem_insert.mp he with rfl | he'
+-          · exact h04R
+-          · exact (Finset.mem_inter.mp he').1
+-        have h04_not : (s(0, 4) : Sym2 (Fin 8)) ∉ R ∩ {s(0, 1), s(0, 2), s(0, 3)} := by
+-          intro hmem
+-          have hmem2 := (Finset.mem_inter.mp hmem).2
+-          revert hmem2
+-          decide
+-        have hI_le : (I ∩ {1, 2, 3}).card ≤ I.card := Finset.card_le_card Finset.inter_subset_left
+-        have hR_le := Finset.card_le_card hR_sub
+-        rw [Finset.card_insert_of_notMem h04_not] at hR_le
+-        omega
++  decide +kernel
+ 
+ theorem indepCoveringNumber_doubleStarThree : doubleStarThree.indepCoveringNumber = 4 := by
+   have hbip : doubleStarThree.IsBipartite := isTree_doubleStarThree.isBipartite

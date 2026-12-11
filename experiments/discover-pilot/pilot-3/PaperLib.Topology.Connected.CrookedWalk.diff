@@ -1,0 +1,142 @@
+diff --git a/PaperLib/Topology/Connected/CrookedWalk.lean b/PaperLib/Topology/Connected/CrookedWalk.lean
+index 30e479ae3..9c8350246 100644
+--- a/PaperLib/Topology/Connected/CrookedWalk.lean
++++ b/PaperLib/Topology/Connected/CrookedWalk.lean
+@@ -589,8 +589,6 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+     have hi_le_j : i.1 ≤ j.1 := hij
+     have hj_lt : j.1 < w.length := j.isLt
+     have hi_lt : i.1 < w.length := i.isLt
+-    have hi_sum : i.1 < A.length + B.length + C.length := Nat.lt_of_lt_of_eq hi_lt hw_len
+-    have hj_sum : j.1 < A.length + B.length + C.length := Nat.lt_of_lt_of_eq hj_lt hw_len
+     have liftFin : ∀ {r s : ℕ} (hr : r < w.length) (hs : s < w.length),
+         i.1 ≤ r → r ≤ s → s ≤ j.1 →
+         Int.natAbs ((w[r]'hr : ℤ) - (w[j.1]'hj_lt : ℤ)) ≤ 1 →
+@@ -715,8 +713,7 @@ private lemma crookedWalk_isCrooked_aux : ∀ n : ℕ, IsCrookedWalk3 (crookedWa
+             refine liftFin hrw hsw hir hrs (by omega) ?_ ?_
+             · rw [h_inA r.isLt, ← hwk, h_inA hkA]; exact hr
+             · rw [h_inA s.isLt, h_inA hiA]; exact hs
+-          · have hjB_w : j.1 < w.length := hj_lt
+-            obtain ⟨k, hk, hAk, hkj, hwk⟩ := list_discrete_ivt hw_ne hw_step hjgeA hjB_w
++          · obtain ⟨k, hk, hAk, hkj, hwk⟩ := list_discrete_ivt hw_ne hw_step hjgeA hj_lt
+               (v := w[i.1]'hi_lt) (Or.inr ⟨hle, by rw [hB_first]; exact hwi_le⟩)
+             have hkB : k - A.length < B.length := by omega
+             have hjB' : j.1 - A.length < B.length := by omega
+@@ -1251,86 +1248,66 @@ theorem isCrooked_plWalkMap {w : List ℕ} (hw_ne : w ≠ []) (hL : 2 ≤ w.leng
+     (hcrook : TopologicalSpace.IsCrookedWalk w) {ε : ℝ} (hε : 2 / (N : ℝ) < ε) :
+     IsCrooked (plWalkMap w N hw_ne hL hN hbd) ε := by
+   have hNpos : (0 : ℝ) < (N : ℝ) := Nat.cast_pos.mpr hN
+-  refine ⟨lt_trans (div_pos (by norm_num) hNpos) hε, fun a b hab => ?_⟩
++  have hεpos : (0 : ℝ) < ε := lt_trans (div_pos (by norm_num) hNpos) hε
++  have h2lt : 1 / (N : ℝ) + 1 / (N : ℝ) < ε := by
++    rwa [show 1 / (N : ℝ) + 1 / (N : ℝ) = 2 / (N : ℝ) by ring]
++  -- values within `1 / N` of a common value are `ε`-close
++  have tri : ∀ p q x : ℝ, |p - x| ≤ 1 / (N : ℝ) → |q - x| ≤ 1 / (N : ℝ) → |p - q| < ε := by
++    intro p q x hp hq
++    rw [abs_sub_comm] at hq
++    exact ((abs_sub_le p x q).trans (add_le_add hp hq)).trans_lt h2lt
++  -- unit steps of `w` give grid values that are `1 / N`-close
++  have hgrid : ∀ p q : Fin w.length, Int.natAbs ((w[p] : ℤ) - (w[q] : ℤ)) ≤ 1 →
++      |(w[p] : ℝ) / N - (w[q] : ℝ) / N| ≤ 1 / (N : ℝ) := by
++    intro p q hpq
++    have hz : |(w[p] : ℤ) - (w[q] : ℤ)| ≤ 1 := by
++      have h : ((Int.natAbs ((w[p] : ℤ) - (w[q] : ℤ)) : ℕ) : ℤ) ≤ 1 :=
++        Int.ofNat_le.mpr hpq
++      rwa [← Int.abs_eq_natAbs] at h
++    rw [← sub_div, abs_div, abs_of_pos hNpos]
++    exact div_le_div_of_nonneg_right (by exact_mod_cast hz) hNpos.le
++  refine ⟨hεpos, fun a b hab => ?_⟩
+   set L := w.length - 1
+   have hL1 : 1 ≤ L := by omega
+   have hLpos : (0 : ℝ) < (L : ℝ) := Nat.cast_pos.mpr hL1
+   let i := min (Nat.floor ((L : ℝ) * a)) (L - 1)
+   let j := min (Nat.floor ((L : ℝ) * b)) (L - 1)
+-  obtain ⟨hi_lt, hia1, hia2⟩ := exists_grid_interval L hL1 a.2.1 a.2.2
+-  obtain ⟨hj_lt, hjb1, hjb2⟩ := exists_grid_interval L hL1 b.2.1 b.2.2
+-  change i < L at hi_lt
+-  change (i : ℝ) / (L : ℝ) ≤ (a : ℝ) at hia1
+-  change (a : ℝ) ≤ ((i + 1 : ℕ) : ℝ) / (L : ℝ) at hia2
+-  change j < L at hj_lt
+-  change (j : ℝ) / (L : ℝ) ≤ (b : ℝ) at hjb1
+-  change (b : ℝ) ≤ ((j + 1 : ℕ) : ℝ) / (L : ℝ) at hjb2
++  obtain ⟨hi_lt, hia1, hia2⟩ : i < L ∧ (i : ℝ) / (L : ℝ) ≤ (a : ℝ) ∧
++      (a : ℝ) ≤ ((i + 1 : ℕ) : ℝ) / (L : ℝ) := exists_grid_interval L hL1 a.2.1 a.2.2
++  obtain ⟨hj_lt, hjb1, hjb2⟩ : j < L ∧ (j : ℝ) / (L : ℝ) ≤ (b : ℝ) ∧
++      (b : ℝ) ≤ ((j + 1 : ℕ) : ℝ) / (L : ℝ) := exists_grid_interval L hL1 b.2.1 b.2.2
+   have hij : i ≤ j :=
+     min_le_min_right (L - 1) (Nat.floor_mono (mul_le_mul_of_nonneg_left hab hLpos.le))
+   obtain ⟨hfa1, hfa2⟩ := plInterp_segment_dist_le hw_ne hL hN hstep hi_lt hia1 hia2
+   obtain ⟨hfb1, _⟩ := plInterp_segment_dist_le hw_ne hL hN hstep hj_lt hjb1 hjb2
+-  have h2lt : 1 / (N : ℝ) + 1 / (N : ℝ) < ε := by
+-    rwa [show 1 / (N : ℝ) + 1 / (N : ℝ) = 2 / (N : ℝ) by ring]
+   rcases Nat.eq_or_lt_of_le hij with heq | hij_lt
+   · have hfb1' : |plInterp w N b - (w[i]'(by omega) : ℝ) / N| ≤ 1 / (N : ℝ) := by
+       simpa only [heq] using hfb1
+-    have htri : |plInterp w N a - plInterp w N b| ≤
+-        |plInterp w N a - (w[i]'(by omega) : ℝ) / N| +
+-          |plInterp w N b - (w[i]'(by omega) : ℝ) / N| := by
+-      rw [abs_sub_comm (plInterp w N b) ((w[i]'(by omega) : ℝ) / N)]
+-      simpa only [sub_add_sub_cancel] using
+-        abs_add_le (plInterp w N a - (w[i]'(by omega) : ℝ) / N)
+-          ((w[i]'(by omega) : ℝ) / N - plInterp w N b)
+     refine ⟨a, a, le_rfl, le_rfl, hab, ?_, ?_⟩
+     · simp only [coe_plWalkMap]
+-      exact (htri.trans (add_le_add hfa1 hfb1')).trans_lt h2lt
+-    · simp only [coe_plWalkMap, sub_self, abs_zero]
+-      exact lt_trans (div_pos (by norm_num) hNpos) hε
++      exact tri _ _ _ hfa1 hfb1'
++    · simpa only [coe_plWalkMap, sub_self, abs_zero] using hεpos
+   · let i₀ : Fin w.length := ⟨i + 1, by omega⟩
+     let j₀ : Fin w.length := ⟨j, by omega⟩
+-    have hbd1 : |plInterp w N a - (w[i₀] : ℝ) / N| ≤ 1 / (N : ℝ) := hfa2
+-    have hbd2 : |plInterp w N b - (w[j₀] : ℝ) / N| ≤ 1 / (N : ℝ) := hfb1
+     obtain ⟨r, s, hir, hrs, hsj, hr, hs⟩ :=
+-      hcrook (i := i₀) (j := j₀) (by change i + 1 ≤ j; omega)
+-    change i + 1 ≤ r.1 at hir
+-    change s.1 ≤ j at hsj
++      hcrook (i := i₀) (j := j₀) (Nat.succ_le_of_lt hij_lt)
+     have hr_le : r.1 ≤ L := by have := r.isLt; omega
+     have hs_le : s.1 ≤ L := by have := s.isLt; omega
+     let c : unitInterval := ⟨(r.1 : ℝ) / (L : ℝ),
+       div_nonneg (Nat.cast_nonneg _) hLpos.le, (div_le_one hLpos).mpr (by exact_mod_cast hr_le)⟩
+     let d : unitInterval := ⟨(s.1 : ℝ) / (L : ℝ),
+       div_nonneg (Nat.cast_nonneg _) hLpos.le, (div_le_one hLpos).mpr (by exact_mod_cast hs_le)⟩
+-    refine ⟨c, d, hia2.trans (div_le_div_of_nonneg_right (by exact_mod_cast hir) hLpos.le),
++    refine ⟨c, d, hia2.trans (div_le_div_of_nonneg_right
++        (by exact_mod_cast (hir : i + 1 ≤ r.1)) hLpos.le),
+       div_le_div_of_nonneg_right (by exact_mod_cast (hrs : r.1 ≤ s.1)) hLpos.le,
+-      (div_le_div_of_nonneg_right (by exact_mod_cast hsj) hLpos.le).trans hjb1, ?_, ?_⟩
++      (div_le_div_of_nonneg_right (by exact_mod_cast (hsj : s.1 ≤ j)) hLpos.le).trans hjb1,
++      ?_, ?_⟩
+     · simp only [coe_plWalkMap]
+       rw [plInterp_grid hw_ne hL N hr_le]
+-      have hr_z : |(w[r] : ℤ) - (w[j₀] : ℤ)| ≤ 1 := by
+-        have : (Int.natAbs ((w[r] : ℤ) - (w[j₀] : ℤ)) : ℤ) ≤ 1 := Int.ofNat_le.mpr hr
+-        rwa [← Int.abs_eq_natAbs] at this
+-      have hwrj : |(w[r] : ℝ) / N - (w[j₀] : ℝ) / N| ≤ 1 / (N : ℝ) := by
+-        rw [← sub_div, abs_div, abs_of_pos hNpos]
+-        exact div_le_div_of_nonneg_right (by exact_mod_cast hr_z) hNpos.le
+-      have htri' : |(w[r] : ℝ) / N - plInterp w N b| ≤
+-          |(w[r] : ℝ) / N - (w[j₀] : ℝ) / N| + |(w[j₀] : ℝ) / N - plInterp w N b| := by
+-        simpa only [sub_add_sub_cancel] using
+-          abs_add_le ((w[r] : ℝ) / N - (w[j₀] : ℝ) / N) ((w[j₀] : ℝ) / N - plInterp w N b)
+-      rw [abs_sub_comm ((w[j₀] : ℝ) / N) (plInterp w N b)] at htri'
+-      exact (htri'.trans (add_le_add hwrj hbd2)).trans_lt h2lt
++      exact tri _ _ _ (hgrid r j₀ hr) hfb1
+     · simp only [coe_plWalkMap]
+       rw [plInterp_grid hw_ne hL N hs_le]
+-      have hs_z : |(w[s] : ℤ) - (w[i₀] : ℤ)| ≤ 1 := by
+-        have : (Int.natAbs ((w[s] : ℤ) - (w[i₀] : ℤ)) : ℤ) ≤ 1 := Int.ofNat_le.mpr hs
+-        rwa [← Int.abs_eq_natAbs] at this
+-      have hwsi : |(w[s] : ℝ) / N - (w[i₀] : ℝ) / N| ≤ 1 / (N : ℝ) := by
+-        rw [← sub_div, abs_div, abs_of_pos hNpos]
+-        exact div_le_div_of_nonneg_right (by exact_mod_cast hs_z) hNpos.le
+-      have htri' : |(w[s] : ℝ) / N - plInterp w N a| ≤
+-          |(w[s] : ℝ) / N - (w[i₀] : ℝ) / N| + |(w[i₀] : ℝ) / N - plInterp w N a| := by
+-        simpa only [sub_add_sub_cancel] using
+-          abs_add_le ((w[s] : ℝ) / N - (w[i₀] : ℝ) / N) ((w[i₀] : ℝ) / N - plInterp w N a)
+-      rw [abs_sub_comm ((w[i₀] : ℝ) / N) (plInterp w N a)] at htri'
+-      exact (htri'.trans (add_le_add hwsi hbd1)).trans_lt h2lt
++      exact tri _ _ _ (hgrid s i₀ hs) hfa2
+ 
+ /-- Explicit piecewise-linear crooked surjection on `unitInterval`, mapping `0 ↦ id` and
+ `N + 1 ↦ plWalkMap (crookedWalk (N + 1)) (N + 1)`. -/

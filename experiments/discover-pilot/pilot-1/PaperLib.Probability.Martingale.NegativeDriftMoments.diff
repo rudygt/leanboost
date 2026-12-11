@@ -1,0 +1,299 @@
+diff --git a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+index beb892635..65f68b8d9 100644
+--- a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
++++ b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+@@ -497,7 +497,6 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+   have hE_m : MeasurableSet[ℱ m] E :=
+     hInit_m.inter (measurableSet_stayAboveEvent hX_adapt B a (d + 1) m le_rfl)
+   have hE_meas : MeasurableSet E := hm_le _ hE_m
+-  have hInit_meas : MeasurableSet initEvent := hm_le _ hInit_m
+   have hZs_d := integrable_rpow_excursionProc B (by linarith : 0 ≤ s) hsp.le hγ.le hX_adapt
+     hX_nonneg hX0_int hInc_int a d
+   have hZs_succ := integrable_rpow_excursionProc B (by linarith : 0 ≤ s) hsp.le hγ.le hX_adapt
+@@ -521,12 +520,19 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+           ((excursionProc B γ X a (d + 1) ω) ^ s - (excursionProc B γ X a d ω) ^ s) ∂P =
+         ∫ ω in E,
+           ((excursionProc B γ X a (d + 1) ω) ^ s - (excursionProc B γ X a d ω) ^ s) ∂P := by
+-      rw [← integral_indicator hInit_meas, ← integral_indicator hE_meas, hind_eq]
++      rw [← integral_indicator (hm_le _ hInit_m), ← integral_indicator hE_meas, hind_eq]
+     rw [integral_sub hZs_succ.integrableOn hZs_d.integrableOn] at hset_eq
+     linarith
+   let U : Ω → ℝ := fun ω ↦ max B (excursionProc B γ X a d ω)
+   let d_tilde : Ω → ℝ := fun ω ↦ X (m + 1) ω - X m ω + γ
+   have hB_pos : 0 < B := by linarith
++  have hU_ge : ∀ ω, B ≤ U ω := fun ω ↦ le_max_left _ _
++  have hU_nn : ∀ ω, 0 ≤ U ω := fun ω ↦ hB_pos.le.trans (hU_ge ω)
++  have hU_rpow_le : ∀ ω (q : ℝ), q ≤ 0 → (U ω) ^ q ≤ B ^ q := by
++    intro ω q hq
++    rw [show q = -(-q) by ring, Real.rpow_neg (hU_nn ω), Real.rpow_neg hB_pos.le]
++    exact inv_anti₀ (Real.rpow_pos_of_pos hB_pos _)
++      (Real.rpow_le_rpow hB_pos.le (hU_ge ω) (by linarith))
+   have hZd_sm : StronglyMeasurable[ℱ m] (excursionProc B γ X a d) :=
+     stronglyMeasurable_excursionProc hX_adapt B γ a d
+   have hΔ_int := integrable_sub_of_integrable_abs_sub_rpow (by linarith) hX_adapt hInc_int m
+@@ -534,16 +540,18 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+   have hd_tilde_sm : StronglyMeasurable d_tilde :=
+     (((hX_adapt (m + 1)).mono (ℱ.le (m + 1))).sub ((hX_adapt m).mono (ℱ.le m))).add
+       stronglyMeasurable_const
++  have hd_tilde_bd : ∀ ω, |d_tilde ω| ^ p ≤
++      (2 : ℝ) ^ p * (|X (m + 1) ω - X m ω| ^ p + γ ^ p) := fun ω ↦
++    (Real.rpow_le_rpow (abs_nonneg _)
++      (by simpa [d_tilde, abs_of_pos hγ] using abs_add_le (X (m + 1) ω - X m ω) γ)
++      (by linarith)).trans (add_rpow_le_two_rpow_mul_add (abs_nonneg _) hγ.le (by linarith))
+   have hd_tilde_p_int : Integrable (fun ω ↦ |d_tilde ω| ^ p) P := by
+     have hsm : StronglyMeasurable (fun ω ↦ |d_tilde ω| ^ p) :=
+       (Real.continuous_rpow_const (by linarith : 0 ≤ p)).comp_stronglyMeasurable hd_tilde_sm.norm
+     refine (((hInc_int m).add (integrable_const (γ ^ p))).const_mul ((2 : ℝ) ^ p)).mono'
+       hsm.aestronglyMeasurable (ae_of_all _ fun ω ↦ ?_)
+     rw [Real.norm_eq_abs, abs_of_nonneg (Real.rpow_nonneg (abs_nonneg _) p)]
+-    have htri : |d_tilde ω| ≤ |X (m + 1) ω - X m ω| + γ := by
+-      simpa [d_tilde, abs_of_pos hγ] using abs_add_le (X (m + 1) ω - X m ω) γ
+-    exact (Real.rpow_le_rpow (abs_nonneg _) htri (by linarith)).trans
+-      (add_rpow_le_two_rpow_mul_add (abs_nonneg _) hγ.le (by linarith))
++    exact hd_tilde_bd ω
+   have hd_tilde_sq_int : Integrable (fun ω ↦ (d_tilde ω) ^ 2) P := by
+     refine ((integrable_const 1).add hd_tilde_p_int).mono' (hd_tilde_sm.pow 2).aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+@@ -556,8 +564,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       hInc_int a d
+     refine ((integrable_const (B ^ q)).add hZ_q).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-    rw [Real.norm_eq_abs, abs_of_nonneg (Real.rpow_nonneg hU_nn q), Pi.add_apply]
++    rw [Real.norm_eq_abs, abs_of_nonneg (Real.rpow_nonneg (hU_nn ω) q), Pi.add_apply]
+     have hBq : 0 ≤ B ^ q := Real.rpow_nonneg hB_pos.le q
+     have hZq : 0 ≤ (excursionProc B γ X a d ω) ^ q :=
+       Real.rpow_nonneg (excursionProc_nonneg hX_nonneg B hγ.le a d ω) q
+@@ -575,13 +582,12 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     refine ((((hU_rpow_int q₁ hq₁_0 hq₁_p).const_mul ((p - 1) / p)).add
+       (hd_tilde_p_int.const_mul (1 / p))).const_mul s).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-    have hy := young_rpow_mul_le hU_nn (abs_nonneg (d_tilde ω)) zero_lt_one
++    have hy := young_rpow_mul_le (hU_nn ω) (abs_nonneg (d_tilde ω)) zero_lt_one
+       (by linarith : (1 : ℝ) < p) (s - 1)
+     rw [Real.rpow_one] at hy
+     dsimp only [f₁, q₁]
+     rw [Real.norm_eq_abs, abs_mul, abs_mul, abs_of_pos (by linarith : 0 < s),
+-      abs_of_nonneg (Real.rpow_nonneg hU_nn _), mul_assoc, Pi.add_apply]
++      abs_of_nonneg (Real.rpow_nonneg (hU_nn ω) _), mul_assoc, Pi.add_apply]
+     exact mul_le_mul_of_nonneg_left hy (by linarith)
+   have hf₂_int : Integrable f₂ P := by
+     have hsm : StronglyMeasurable f₂ := ((stronglyMeasurable_const.mul
+@@ -590,31 +596,24 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     rcases le_or_gt s 2 with hs2 | hs2
+     · refine (hd_tilde_sq_int.const_mul (C₁ * B ^ (s - 2))).mono' hsm.aestronglyMeasurable
+         (ae_of_all _ fun ω ↦ ?_)
+-      have hU_ge : B ≤ U ω := le_max_left B _
+-      have hU_nn : 0 ≤ U ω := hB_pos.le.trans hU_ge
+-      have hUs2_le : (U ω) ^ (s - 2) ≤ B ^ (s - 2) := by
+-        have hneg : s - 2 = -(2 - s) := by ring
+-        rw [hneg, Real.rpow_neg hU_nn, Real.rpow_neg hB_pos.le]
+-        exact inv_anti₀ (Real.rpow_pos_of_pos hB_pos (2 - s))
+-          (Real.rpow_le_rpow hB_pos.le hU_ge (by linarith))
+       dsimp only [f₂]
+-      rw [Real.norm_eq_abs,
+-        abs_of_nonneg (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg hU_nn _)) (sq_nonneg _))]
+-      exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hUs2_le hC₁_pos.le) (sq_nonneg _)
++      rw [Real.norm_eq_abs, abs_of_nonneg
++        (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (sq_nonneg _))]
++      exact mul_le_mul_of_nonneg_right
++        (mul_le_mul_of_nonneg_left (hU_rpow_le ω _ (by linarith)) hC₁_pos.le) (sq_nonneg _)
+     · let q₂ : ℝ := (s - 2) * p / (p - 2)
+       have hq₂_0 : 0 ≤ q₂ := div_nonneg (mul_nonneg (by linarith) (by linarith)) (by linarith)
+       have hq₂_p : q₂ ≤ p := (div_le_iff₀ (by linarith : 0 < p - 2)).mpr (by nlinarith)
+       refine ((((hU_rpow_int q₂ hq₂_0 hq₂_p).const_mul ((p - 2) / p)).add
+         (hd_tilde_p_int.const_mul (2 / p))).const_mul C₁).mono' hsm.aestronglyMeasurable
+         (ae_of_all _ fun ω ↦ ?_)
+-      have hU_nn : 0 ≤ U ω := hB_pos.le.trans (le_max_left _ _)
+-      have hy := young_rpow_mul_le hU_nn (abs_nonneg (d_tilde ω)) (by norm_num : (0 : ℝ) < 2)
+-        hp (s - 2)
++      have hy := young_rpow_mul_le (hU_nn ω) (abs_nonneg (d_tilde ω))
++        (by norm_num : (0 : ℝ) < 2) hp (s - 2)
+       rw [Real.rpow_two, sq_abs] at hy
+       dsimp only [f₂, q₂]
+       rw [Real.norm_eq_abs, abs_of_nonneg
+-        (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg hU_nn _)) (sq_nonneg _)), mul_assoc,
+-        Pi.add_apply]
++        (mul_nonneg (mul_nonneg hC₁_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (sq_nonneg _)),
++        mul_assoc, Pi.add_apply]
+       exact mul_le_mul_of_nonneg_left hy hC₁_pos.le
+   have hf₃_int : Integrable f₃ P := by
+     have hsm : StronglyMeasurable f₃ := ((stronglyMeasurable_const.mul
+@@ -623,17 +622,11 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+         hd_tilde_sm.norm))
+     refine (hd_tilde_p_int.const_mul (C₂ * B ^ (s - p))).mono' hsm.aestronglyMeasurable
+       (ae_of_all _ fun ω ↦ ?_)
+-    have hU_ge : B ≤ U ω := le_max_left B _
+-    have hU_nn : 0 ≤ U ω := hB_pos.le.trans hU_ge
+-    have hUsp_le : (U ω) ^ (s - p) ≤ B ^ (s - p) := by
+-      have hneg : s - p = -(p - s) := by ring
+-      rw [hneg, Real.rpow_neg hU_nn, Real.rpow_neg hB_pos.le]
+-      exact inv_anti₀ (Real.rpow_pos_of_pos hB_pos (p - s))
+-        (Real.rpow_le_rpow hB_pos.le hU_ge (by linarith))
+     dsimp only [f₃]
+     rw [Real.norm_eq_abs, abs_of_nonneg (mul_nonneg
+-      (mul_nonneg hC₂_pos.le (Real.rpow_nonneg hU_nn _)) (Real.rpow_nonneg (abs_nonneg _) p))]
+-    exact mul_le_mul_of_nonneg_right (mul_le_mul_of_nonneg_left hUsp_le hC₂_pos.le)
++      (mul_nonneg hC₂_pos.le (Real.rpow_nonneg (hU_nn ω) _)) (Real.rpow_nonneg (abs_nonneg _) p))]
++    exact mul_le_mul_of_nonneg_right
++      (mul_le_mul_of_nonneg_left (hU_rpow_le ω _ (by linarith)) hC₂_pos.le)
+       (Real.rpow_nonneg (abs_nonneg _) p)
+   have hptw : ∀ ω ∈ E,
+       (excursionProc B γ X a (d + 1) ω) ^ s - (excursionProc B γ X a d ω) ^ s ≤
+@@ -695,10 +688,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     have hpt : (fun ω' ↦ |d_tilde ω'| ^ p) ≤ᵐ[P] ((2 : ℝ) ^ p) • g_dom :=
+       ae_of_all _ fun ω' ↦ by
+         simp only [g_dom, Pi.smul_apply, Pi.add_apply, smul_eq_mul]
+-        exact (Real.rpow_le_rpow (abs_nonneg _)
+-          (by simpa [d_tilde, abs_of_pos hγ] using abs_add_le (X (m + 1) ω' - X m ω') γ)
+-          (by linarith)).trans
+-          (add_rpow_le_two_rpow_mul_add (abs_nonneg _) hγ.le (by linarith))
++        exact hd_tilde_bd ω'
+     have hmono := condExp_mono (m := ℱ m) hd_tilde_p_int
+       (((hInc_int m).add (integrable_const (γ ^ p))).smul ((2 : ℝ) ^ p)) hpt
+     have hlin1 := condExp_smul (μ := P) ((2 : ℝ) ^ p) g_dom (ℱ m)
+@@ -723,10 +713,9 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     rw [ae_restrict_iff' hE_meas]
+     filter_upwards [hpull1, hpull2, hpull3, hce_d, hce_sq, hce_p, hdrift m] with ω
+       hp1 hp2 hp3 hd1 hsq1 hp_bd hdr hωE
+-    have hdr_ω : (P[fun ω' ↦ X (m + 1) ω' - X m ω' | ℱ m]) ω ≤ -α := hdr (hB_β.trans hωE.2.2)
+-    have hd_ω : (P[d_tilde | ℱ m]) ω ≤ -(α / 2) := by dsimp only [γ] at hd1; linarith
+-    have hU_ge : B ≤ U ω := le_max_left B _
+-    have hU_pos : 0 < U ω := hB_pos.trans_le hU_ge
++    have hd_ω : (P[d_tilde | ℱ m]) ω ≤ -(α / 2) := by
++      dsimp only [γ] at hd1; linarith [hdr (hB_β.trans hωE.2.2)]
++    have hU_pos : 0 < U ω := hB_pos.trans_le (hU_ge ω)
+     have h1_le : (s * (U ω) ^ (s - 1)) * (P[d_tilde | ℱ m]) ω ≤ -s * (α / 2) * (U ω) ^ (s - 1) := by
+       have := mul_pos (by linarith : 0 < s) (Real.rpow_pos_of_pos hU_pos (s - 1))
+       nlinarith
+@@ -739,7 +728,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+       have := mul_pos hC₂_pos (Real.rpow_pos_of_pos hU_pos (s - p))
+       nlinarith
+     have hpoly := drift_polynomial_nonpos_of_le hs1 hp hα hC₁_pos hC₂_pos hθ_tilde hB1
+-      hB_large hU_ge
++      hB_large (hU_ge ω)
+     linarith
+   have hint_ce_nonpos : ∫ ω in E, (P[f₁ | ℱ m] ω + P[f₂ | ℱ m] ω + P[f₃ | ℱ m] ω) ∂P ≤ 0 := by
+     simpa using integral_mono_ae
+@@ -835,6 +824,8 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+     integrable_rpow_of_integrable_rpow_zero_and_inc hr0.le (by linarith) hX_adapt hX_nonneg
+       hX0_int hInc_int n
+   refine ⟨hX_r_int, fun n ↦ ?_⟩
++  have hInit : ∀ k, MeasurableSet[ℱ k] {ω | X k ω ≤ B} := fun k ↦
++    measurableSet_Iic.preimage ((hX_adapt k).measurable)
+   have hexcur_le : ∀ (a d : ℕ) {initEvent : Set Ω}, MeasurableSet[ℱ a] initEvent →
+       ∫ ω in initEvent, (excursionProc B γ X a d ω) ^ s ∂P ≤
+         ∫ ω in initEvent, (X a ω) ^ s ∂P := by
+@@ -846,8 +837,6 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+         hB_large hX_adapt hX_nonneg hX0_int hInc_int hdrift hmom a d hInit).trans ih
+   have hEntry_le : ∀ k : ℕ, ∫ ω in {ω | X k ω ≤ B}, (X (k + 1) ω) ^ s ∂P ≤ C_star := by
+     intro k
+-    have hInit_k : MeasurableSet {ω | X k ω ≤ B} :=
+-      (ℱ.le k) _ (measurableSet_Iic.preimage ((hX_adapt k).measurable))
+     have hXs_int := integrable_rpow_of_integrable_rpow_zero_and_inc (by linarith : 0 ≤ s) hsp.le
+       hX_adapt hX_nonneg hX0_int hInc_int (k + 1)
+     have hdom_int : Integrable (fun ω ↦
+@@ -856,10 +845,10 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+     have h1 : ∫ ω in {ω | X k ω ≤ B}, (X (k + 1) ω) ^ s ∂P ≤
+         ∫ ω in {ω | X k ω ≤ B},
+           (2 : ℝ) ^ s * (B ^ s + 1 + |X (k + 1) ω - X k ω| ^ p) ∂P := by
+-      refine setIntegral_mono_on hXs_int.integrableOn hdom_int.integrableOn hInit_k fun ω hω ↦ ?_
++      refine setIntegral_mono_on hXs_int.integrableOn hdom_int.integrableOn
++        ((ℱ.le k) _ (hInit k)) fun ω hω ↦ ?_
+       have hle : X (k + 1) ω ≤ B + |X (k + 1) ω - X k ω| := by
+-        have hkB : X k ω ≤ B := hω
+-        linarith [le_abs_self (X (k + 1) ω - X k ω)]
++        linarith [le_abs_self (X (k + 1) ω - X k ω), show X k ω ≤ B from hω]
+       have hr1 := (Real.rpow_le_rpow (hX_nonneg (k + 1) ω) hle (by linarith : 0 ≤ s)).trans
+         (add_rpow_le_two_rpow_mul_add hB_pos.le (abs_nonneg _) (by linarith))
+       have hr2 := rpow_le_one_add_rpow_of_le (abs_nonneg (X (k + 1) ω - X k ω))
+@@ -892,8 +881,7 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       (Real.rpow_nonneg (by positivity) (s - r))
+   have hterm_int : ∀ k, Integrable (term k) P := fun k ↦
+     ((integrable_rpow_excursionProc B (by linarith : 0 ≤ s) hsp.le hγ.le hX_adapt hX_nonneg
+-      hX0_int hInc_int (k + 1) (n - (k + 1))).indicator
+-      ((ℱ.le k) _ (measurableSet_Iic.preimage ((hX_adapt k).measurable)))).div_const _
++      hX0_int hInc_int (k + 1) (n - (k + 1))).indicator ((ℱ.le k) _ (hInit k))).div_const _
+   have hptw_decomp : ∀ ω, (X n ω) ^ r ≤
+       B ^ r + (excursionProc B γ X 0 n ω) ^ s + ∑ k ∈ Finset.range n, term k ω := by
+     intro ω
+@@ -909,7 +897,6 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       · let k₀ := S.max' hS
+         have hk₀_mem : k₀ ∈ S := Finset.max'_mem S hS
+         have hk₀_lt : k₀ < n := Finset.mem_range.mp (Finset.mem_filter.mp hk₀_mem).1
+-        have hk₀_le_B : X k₀ ω ≤ B := (Finset.mem_filter.mp hk₀_mem).2
+         let d₀ := n - (k₀ + 1)
+         have hstay : ω ∈ stayAboveEvent B X (k₀ + 1) d₀ := by
+           refine mem_stayAboveEvent_of_forall_gt fun j hj ↦ ?_
+@@ -922,8 +909,8 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+               ⟨Finset.mem_range.mpr hlt, hnot⟩)
+             omega
+         have hZ_eq : excursionProc B γ X (k₀ + 1) d₀ ω = X n ω + γ * (d₀ : ℝ) := by
+-          have := excursionProc_eq_of_mem_stayAboveEvent B γ X (k₀ + 1) d₀ hstay
+-          simpa [show k₀ + 1 + d₀ = n by omega] using this
++          simpa [show k₀ + 1 + d₀ = n by omega] using
++            excursionProc_eq_of_mem_stayAboveEvent B γ X (k₀ + 1) d₀ hstay
+         have hZ_ge1 : 1 + γ * (d₀ : ℝ) ≤ excursionProc B γ X (k₀ + 1) d₀ ω := by
+           rw [hZ_eq]; linarith [lt_of_le_of_lt hB1 hXn_gt]
+         have hZ_geX : X n ω ≤ excursionProc B γ X (k₀ + 1) d₀ ω := by
+@@ -943,22 +930,19 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+             _ = (excursionProc B γ X (k₀ + 1) d₀ ω) ^ s := by
+               rw [← Real.rpow_add hZ_pos]; ring_nf
+         have hle_term : (X n ω) ^ r ≤ term k₀ ω := by
+-          have hmem_init : ω ∈ initSet k₀ := hk₀_le_B
+           have hdenom_pos : 0 < (1 + γ * (d₀ : ℝ)) ^ (s - r) :=
+             Real.rpow_pos_of_pos (by positivity) (s - r)
+           dsimp only [term, d₀] at hprod hdenom_pos ⊢
+-          rw [Set.indicator_of_mem hmem_init, le_div_iff₀ hdenom_pos]
+-          exact hprod
++          rwa [Set.indicator_of_mem
++            (show ω ∈ initSet k₀ from (Finset.mem_filter.mp hk₀_mem).2), le_div_iff₀ hdenom_pos]
+         linarith [Finset.single_le_sum (fun k _ ↦ hterm_nn k ω) (Finset.mem_range.mpr hk₀_lt)]
+-      · rw [Finset.not_nonempty_iff_eq_empty] at hS
+-        have hstay0 : ω ∈ stayAboveEvent B X 0 n := by
++      · have hstay0 : ω ∈ stayAboveEvent B X 0 n := by
+           refine mem_stayAboveEvent_of_forall_gt fun j hj ↦ ?_
+           by_contra hnot
+           push Not at hnot
+           have hmem : j ∈ S :=
+             Finset.mem_filter.mpr ⟨Finset.mem_range.mpr hj, by simpa using hnot⟩
+-          rw [hS] at hmem
+-          exact Finset.notMem_empty j hmem
++          exact hS ⟨j, hmem⟩
+         have hZ0_eq : excursionProc B γ X 0 n ω = X n ω + γ * (n : ℝ) := by
+           simpa using excursionProc_eq_of_mem_stayAboveEvent B γ X 0 n hstay0
+         have hZ0_geX : X n ω ≤ excursionProc B γ X 0 n ω := by
+@@ -1005,14 +989,12 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+       intro k hk
+       have hsub_eq : n - (k + 1) = n - 1 - k := by omega
+       have hInit_k1 : MeasurableSet[ℱ (k + 1)] (initSet k) :=
+-        ℱ.mono (Nat.le_succ k) _ (measurableSet_Iic.preimage ((hX_adapt k).measurable))
+-      have hInit_meas : MeasurableSet (initSet k) := (ℱ.le (k + 1)) _ hInit_k1
+-      have hnum_le :
+-          ∫ ω in initSet k, (excursionProc B γ X (k + 1) (n - (k + 1)) ω) ^ s ∂P ≤ C_star :=
+-        (hexcur_le (k + 1) (n - (k + 1)) hInit_k1).trans (hEntry_le k)
++        ℱ.mono (Nat.le_succ k) _ (hInit k)
+       dsimp only [term]
+-      rw [integral_div, integral_indicator hInit_meas, ← hsub_eq]
+-      exact div_le_div_of_nonneg_right hnum_le (Real.rpow_nonneg (by positivity) _)
++      rw [integral_div, integral_indicator ((ℱ.le (k + 1)) _ hInit_k1), ← hsub_eq]
++      exact div_le_div_of_nonneg_right
++        ((hexcur_le (k + 1) (n - (k + 1)) hInit_k1).trans (hEntry_le k))
++        (Real.rpow_nonneg (by positivity) _)
+     calc
+       ∑ k ∈ Finset.range n, ∫ ω, term k ω ∂P ≤
+           ∑ k ∈ Finset.range n, C_star / (1 + γ * ((n - 1 - k : ℕ) : ℝ)) ^ (s - r) :=
+@@ -1023,10 +1005,8 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+             (C_star / c ^ (s - r)) * (1 / ((d + 1 : ℕ) : ℝ) ^ (s - r)) := by
+         refine Finset.sum_le_sum fun d _ ↦ ?_
+         have hcd : c * ((d + 1 : ℕ) : ℝ) ≤ 1 + γ * (d : ℝ) := by
+-          have hc1 : c ≤ 1 := min_le_left 1 γ
+-          have hcγ : c ≤ γ := min_le_right 1 γ
+-          have hd_nn : 0 ≤ (d : ℝ) := Nat.cast_nonneg d
+-          push_cast; nlinarith
++          push_cast
++          nlinarith [min_le_left 1 γ, min_le_right 1 γ, (Nat.cast_nonneg d : (0 : ℝ) ≤ d)]
+         have hpow_le :
+             c ^ (s - r) * ((d + 1 : ℕ) : ℝ) ^ (s - r) ≤ (1 + γ * (d : ℝ)) ^ (s - r) :=
+           Real.mul_rpow hc_pos.le (Nat.cast_nonneg (d + 1)) ▸

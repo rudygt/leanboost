@@ -1,0 +1,55 @@
+diff --git a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+index c1866450c..011043250 100644
+--- a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
++++ b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+@@ -971,6 +971,7 @@ private lemma basin_single_mean_bounds {g Gu : ℝ → ℝ} {c s₂ ε₂ η κ
+   have hs₂_c : s₂ ≤ c := by nlinarith only [hc, hs₂_η, hη64]
+   obtain ⟨hGu_int, htail_up⟩ := tail_integral_le_six_mul β hc hs₂ hs₂_c hε₂ (hε₂_η.trans hη64)
+     hGu_bounds hGu_anti hGu_step
++  have hsc0 : 0 ≤ s₂ / c := div_nonneg hs₂ hc.le
+   refine ⟨hGu_int, ?_, ?_⟩
+   · let M : ℕ := ⌈2 * β⌉₊
+     let T : ℝ := (M : ℝ) * (2 * c)
+@@ -995,6 +996,9 @@ private lemma basin_single_mean_bounds {g Gu : ℝ → ℝ} {c s₂ ε₂ η κ
+     have hh_int : IntegrableOn (fun t : ℝ ↦ Real.exp (-t / c)) (Set.Ico s₂ T) :=
+       ((by fun_prop : Continuous (fun t : ℝ ↦ Real.exp (-t / c))).integrableOn_Icc).mono_set
+         Set.Ico_subset_Icc_self
++    have hexp_le1 : ∀ x : ℝ, 0 ≤ x / c → Real.exp (-x / c) ≤ 1 := fun x hx ↦ by
++      rw [← Real.exp_zero]
++      exact Real.exp_le_exp.mpr (by linarith [show -x / c = -(x / c) by ring])
+     have hpt_mid : ∀ t ∈ Set.Ico s₂ T, Gu t ≤ Real.exp (-t / c) + (3 * η + E₀) := by
+       intro t ht
+       have hts : 0 ≤ t - s₂ := sub_nonneg.mpr ht.1
+@@ -1006,29 +1010,18 @@ private lemma basin_single_mean_bounds {g Gu : ℝ → ℝ} {c s₂ ε₂ η κ
+         rw [show Real.exp (-((t - s₂) / c)) - Real.exp (-t / c) =
+           Real.exp (-t / c) * (Real.exp (s₂ / c) - 1) by
+             rw [mul_sub, mul_one, ← Real.exp_add]; ring_nf]
+-        have hexp_t : Real.exp (-t / c) ≤ 1 := by
+-          rw [← Real.exp_zero]
+-          exact Real.exp_le_exp.mpr (by
+-            have : 0 ≤ t / c := div_nonneg (hs₂.trans ht.1) hc.le
+-            linarith [show -t / c = -(t / c) by ring])
+-        have hsc0 : 0 ≤ s₂ / c := div_nonneg hs₂ hc.le
+         have hsc_η : s₂ / c ≤ η := (div_le_iff₀ hc).mpr (by linarith only [hs₂_η])
+         have hexp_s : Real.exp (s₂ / c) - 1 ≤ 2 * η :=
+           (exp_sub_one_le_two_mul hsc0 (hsc_η.trans (by linarith only [hη64]))).trans
+             (by linarith only [hsc_η])
+-        exact (mul_le_mul hexp_t hexp_s (by linarith [Real.add_one_le_exp (s₂ / c)])
+-          zero_le_one).trans (by linarith)
++        exact (mul_le_mul (hexp_le1 t (div_nonneg (hs₂.trans ht.1) hc.le)) hexp_s
++          (by linarith [Real.add_one_le_exp (s₂ / c)]) zero_le_one).trans (by linarith)
+       linarith only [h1, h2, h3, hε₂_η]
+     have hIco2 := setIntegral_Ico_le_add_const (E := 3 * η + E₀) hs₂_T
+       (hGu_int.mono_set fun _ ht ↦ hs₂.trans ht.1) hh_int hpt_mid
+     rw [integral_Ico_exp_neg_div hc hs₂_T] at hIco2
+-    have hexp_s₂ : Real.exp (-s₂ / c) ≤ 1 := by
+-      rw [← Real.exp_zero]
+-      exact Real.exp_le_exp.mpr (by
+-        have : 0 ≤ s₂ / c := div_nonneg hs₂ hc.le
+-        linarith [show -s₂ / c = -(s₂ / c) by ring])
+     have hc_part : c * (Real.exp (-s₂ / c) - Real.exp (-T / c)) ≤ c := by
+-      nlinarith only [hc, hexp_s₂, Real.exp_nonneg (-T / c)]
++      nlinarith only [hc, hexp_le1 s₂ hsc0, Real.exp_nonneg (-T / c)]
+     have herr_part : (T - s₂) * (3 * η + E₀) ≤ 6 * c * (3 * (β * η) + β * E₀) :=
+       (mul_le_mul_of_nonneg_right (by linarith only [hT_le, hs₂] : T - s₂ ≤ 6 * β * c)
+         (by positivity)).trans_eq (by ring)

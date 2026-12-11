@@ -1,0 +1,34 @@
+[PaperLib.NumberTheory.Diophantine.OddDyadicShift] loop starts (spent so far $0.00)
+Traceback (most recent call last):
+  File "leanboost/scripts/discover_pilot.py", line 175, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "leanboost/scripts/discover_pilot.py", line 151, in main
+    peak = memory.stop()
+           ^^^^^^^^^^^^^
+  File "leanboost/scripts/discover_pilot.py", line 99, in stop
+    self.join(5)
+  File "/usr/lib/python3.12/threading.py", line 1151, in join
+    self._wait_for_tstate_lock(timeout=max(timeout, 0))
+  File "/usr/lib/python3.12/threading.py", line 1169, in _wait_for_tstate_lock
+    self._stop()
+TypeError: 'Event' object is not callable
+== replay with plain lean
+PaperLib.NumberTheory.Diophantine.OddDyadicShift baseline f8c80a8503: plain 12.637 s cpu 31.809 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate ddef8e2b6a: plain 12.986 s cpu 31.478 s, compiled False, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate 96a69228e0: plain 12.829 s cpu 31.541 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate fc738fa474: plain 13.101 s cpu 32.142 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate a0416e8e27: plain 12.662 s cpu 31.365 s, compiled True, agrees True
+PaperLib.NumberTheory.Diophantine.OddDyadicShift candidate 35517476b8: plain 12.711 s cpu 31.469 s, compiled True, agrees True
+{
+ "checks": 6,
+ "timeouts": 0,
+ "plain_wall_s": 76.9,
+ "plain_cpu_s": 189.8,
+ "plain_median_wall_s": 12.77,
+ "plain_peak_rss_mib": 1685.1,
+ "leanboost_check_s": 35.7
+}
+verdict disagreements: 0; details in runs/pilot-1/replay.json
+ M PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
+PILOT-DONE

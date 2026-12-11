@@ -1,0 +1,453 @@
+{
+ "summary": {
+  "candidate_checks": 29,
+  "candidate_wall_s": 126.2,
+  "candidate_cpu_s": 126.9,
+  "candidate_median_wall_s": 4.598,
+  "baseline_wall_s": 109.2,
+  "baseline_cpu_s": 109.1,
+  "peak_pss_mib": 1741.8
+ },
+ "files": [
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "peak_pss_mib": 1288.2
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "peak_pss_mib": 1425.7
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "peak_pss_mib": 1587.6
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "peak_pss_mib": 1741.8
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "peak_pss_mib": 1609.4
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "peak_pss_mib": 1498.8
+  }
+ ],
+ "rows": [
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "baseline",
+   "sha": "3011c3a611a299fac6a4c1a4737d59debdabadf05915b910623f764f97cb84ad",
+   "wall_s": 14.843,
+   "cpu_s": 14.82,
+   "pss_after_mib": 1019.4,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 97
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "97ce5e78ec1fd5a4994da3e6cdc33ad1a6e816b889dc34d2e9ad9aec49b40971",
+   "loop_check_s": 1.06,
+   "wall_s": 1.381,
+   "cpu_s": 1.37,
+   "pss_after_mib": 1035.4,
+   "ok": true,
+   "reused_cmds": 29,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "682fa08070597d4067d7b0184367d8b68dc3999ae3b73c03ab4184b51730d195",
+   "loop_check_s": 0.748,
+   "wall_s": 1.036,
+   "cpu_s": 1.07,
+   "pss_after_mib": 1063.6,
+   "ok": false,
+   "reused_cmds": 29,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "59b88fd7bde4ab61a699404615b33ccfa562eeee19c6d96d6fbe9b929655ea53",
+   "loop_check_s": 1.113,
+   "wall_s": 1.42,
+   "cpu_s": 1.43,
+   "pss_after_mib": 1068.6,
+   "ok": true,
+   "reused_cmds": 29,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "f70f36d4a306373125ce07f1ce451523ec90a594b818468cb6b48f87d2e5d8f9",
+   "loop_check_s": 1.073,
+   "wall_s": 1.383,
+   "cpu_s": 1.42,
+   "pss_after_mib": 1069.6,
+   "ok": true,
+   "reused_cmds": 29,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Combinatorics.SimpleGraph.Crosscut.jsonl",
+   "kind": "candidate",
+   "sha": "2ce0ca6cb724505480ed80c1c2c0673f28eadcea05590e0243f1a847f463f609",
+   "loop_check_s": 1.085,
+   "wall_s": 1.408,
+   "cpu_s": 1.44,
+   "pss_after_mib": 1064.4,
+   "ok": true,
+   "reused_cmds": 29,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "baseline",
+   "sha": "f8c80a8503d225df7140657ef7f35c9c3e84995d22199c87f847c57934856a5d",
+   "wall_s": 26.041,
+   "cpu_s": 26.01,
+   "pss_after_mib": 1122.8,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 66
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "ddef8e2b6a49c227b1bf843aa1d242ef6e6c4745cce8b82bce39ff0d115ca34e",
+   "loop_check_s": 1.217,
+   "wall_s": 1.603,
+   "cpu_s": 1.62,
+   "pss_after_mib": 1172.9,
+   "ok": false,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "96a69228e0d1b81275481c975abb82b9081768f83737b15c865abf404e66fd6d",
+   "loop_check_s": 1.525,
+   "wall_s": 1.65,
+   "cpu_s": 1.69,
+   "pss_after_mib": 1210.6,
+   "ok": true,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "fc738fa474260f4324609c3b22b13175350157ead6c9809d43836e15e62712cd",
+   "loop_check_s": 1.301,
+   "wall_s": 1.689,
+   "cpu_s": 1.73,
+   "pss_after_mib": 1208.2,
+   "ok": true,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "a0416e8e2790119227ce108a7e4a15a59bcadc44239d45912dd8da130a7d2d10",
+   "loop_check_s": 3.0,
+   "wall_s": 3.341,
+   "cpu_s": 3.38,
+   "pss_after_mib": 1198.1,
+   "ok": true,
+   "reused_cmds": 13,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.Diophantine.OddDyadicShift.jsonl",
+   "kind": "candidate",
+   "sha": "35517476b8bd5fef347d33c089707afdeea3fe4e7887106df374005c9b3840aa",
+   "loop_check_s": 1.263,
+   "wall_s": 1.718,
+   "cpu_s": 1.75,
+   "pss_after_mib": 1196.3,
+   "ok": true,
+   "reused_cmds": 18,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "baseline",
+   "sha": "0e8328072c21dbc61939a699c33ca2785766824cee207315ae25aaa90d00d6de",
+   "wall_s": 16.316,
+   "cpu_s": 16.3,
+   "pss_after_mib": 1411.6,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 65
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "facf5904ec39dfd806d506d0d487dc1d21dec7aef1e7f73396eed713e2c4b2b9",
+   "loop_check_s": 5.471,
+   "wall_s": 5.818,
+   "cpu_s": 5.82,
+   "pss_after_mib": 1476.5,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "3a857785076bf9d5b1f8a0423a884050b15ef8c5292a4ea4c80f5e08479d83b9",
+   "loop_check_s": 5.52,
+   "wall_s": 6.059,
+   "cpu_s": 6.09,
+   "pss_after_mib": 1506.1,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "2945dcee3101a406564d094175b6e52ffc1fe56c68769b55d0b5f85d6e2183dd",
+   "loop_check_s": 4.612,
+   "wall_s": 5.13,
+   "cpu_s": 5.17,
+   "pss_after_mib": 1514.5,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "fd870cdf84f0215ed65ec3feada0c212d76c2619225552409def4b575cc82d86",
+   "loop_check_s": 4.394,
+   "wall_s": 4.881,
+   "cpu_s": 4.92,
+   "pss_after_mib": 1501.1,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.NumberTheory.EulerBrick.PrimitiveCounting.jsonl",
+   "kind": "candidate",
+   "sha": "79adb7e2b07029aa21f9c475d2c5e8e861352abe86edd42ba64606334ef87a4a",
+   "loop_check_s": 4.21,
+   "wall_s": 4.735,
+   "cpu_s": 4.77,
+   "pss_after_mib": 1498.4,
+   "ok": true,
+   "reused_cmds": 38,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "baseline",
+   "sha": "3c5bc604b0f491cb7df0c0456194c265e2a6f4e5925691032c0b56592e0818f9",
+   "wall_s": 21.69,
+   "cpu_s": 21.66,
+   "pss_after_mib": 1359.0,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 62
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "4c5f7bf6b67fb0929b1142627f303759291e1240a670f3e8288595e100f8abdf",
+   "loop_check_s": 8.112,
+   "wall_s": 8.053,
+   "cpu_s": 8.07,
+   "pss_after_mib": 1461.2,
+   "ok": true,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "e64f27388ef242f5d93a029a6a27b301691b32b636e061076e8cae0f2f5ce5e2",
+   "loop_check_s": 7.593,
+   "wall_s": 7.968,
+   "cpu_s": 7.99,
+   "pss_after_mib": 1533.8,
+   "ok": false,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "40cbc475cbc24ca5611d74b475904ec074b3cc3577d529e431abfb7c00a04270",
+   "loop_check_s": 8.099,
+   "wall_s": 8.271,
+   "cpu_s": 8.3,
+   "pss_after_mib": 1534.4,
+   "ok": false,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "47f35390d26a0fad217f8875d4c3c707a692859a932b7bb5a4c59569666e8bdb",
+   "loop_check_s": 9.526,
+   "wall_s": 8.639,
+   "cpu_s": 8.66,
+   "pss_after_mib": 1541.5,
+   "ok": true,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.MarkovProcess.ExponentialExit.jsonl",
+   "kind": "candidate",
+   "sha": "bbd6dc21ff0de971fca3b64d00db4b6525ae2bfc0fff0f46f4a4759b0b265275",
+   "loop_check_s": 8.029,
+   "wall_s": 8.417,
+   "cpu_s": 8.46,
+   "pss_after_mib": 1539.8,
+   "ok": true,
+   "reused_cmds": 32,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "baseline",
+   "sha": "e9a46315aa9a1d4e2bc8c011a6fb79304d28912c395c81eef427bdc597c690e3",
+   "wall_s": 14.82,
+   "cpu_s": 14.81,
+   "pss_after_mib": 1369.5,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 50
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "756bc675a4f2a57374429bc86fff7e002b6898daaf56aa5b5dccfe4e4ca39c5e",
+   "loop_check_s": 4.178,
+   "wall_s": 4.498,
+   "cpu_s": 4.49,
+   "pss_after_mib": 1420.8,
+   "ok": true,
+   "reused_cmds": 19,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "a34abcd5c9491770f3bba8dc4facab3d878f8ca859c1c5a913980fa5480a9780",
+   "loop_check_s": 4.164,
+   "wall_s": 4.534,
+   "cpu_s": 4.57,
+   "pss_after_mib": 1460.6,
+   "ok": true,
+   "reused_cmds": 14,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "6bfb7b5f610618269f96dd7f1867a9f8dcb924a7e91344f9839393ae88e10de5",
+   "loop_check_s": 4.155,
+   "wall_s": 4.726,
+   "cpu_s": 4.75,
+   "pss_after_mib": 1478.1,
+   "ok": true,
+   "reused_cmds": 14,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "73c3cf070dc5f05501c1c0db3abc3ee3934d34dbffdfb3e89895ffa1e31efa2b",
+   "loop_check_s": 4.185,
+   "wall_s": 4.598,
+   "cpu_s": 4.62,
+   "pss_after_mib": 1472.0,
+   "ok": true,
+   "reused_cmds": 14,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Probability.Martingale.NegativeDriftMoments.jsonl",
+   "kind": "candidate",
+   "sha": "e6be1f202a868ed1ed9935ffc2b019f8b926f9c6c6f3948b0edcbd695afed2f5",
+   "loop_check_s": 4.134,
+   "wall_s": 4.649,
+   "cpu_s": 4.67,
+   "pss_after_mib": 1471.6,
+   "ok": true,
+   "reused_cmds": 19,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "baseline",
+   "sha": "0fe94c3da72965d9dd8d799096af3899a585f0d7d1d47a46865c258cf55a0850",
+   "wall_s": 15.533,
+   "cpu_s": 15.51,
+   "pss_after_mib": 1106.8,
+   "ok": true,
+   "reused_cmds": 0,
+   "added_cmds": 82
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "candidate",
+   "sha": "f7c5dc4919ae150e724d618e252356069f5f708c8d76ae48131854b9babdcd41",
+   "loop_check_s": 3.807,
+   "wall_s": 4.548,
+   "cpu_s": 4.54,
+   "pss_after_mib": 1170.7,
+   "ok": true,
+   "reused_cmds": 50,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "candidate",
+   "sha": "9ebdd7dea5711081f41d3afc779147d5bdb4c3e54bb42f41d3b11bd7abeab461",
+   "loop_check_s": 3.796,
+   "wall_s": 4.594,
+   "cpu_s": 4.63,
+   "pss_after_mib": 1279.9,
+   "ok": false,
+   "reused_cmds": 50,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "candidate",
+   "sha": "f64603e427219c959e873f87940ea9b74fda66b8d7ed140bbba5c5f04174e02e",
+   "loop_check_s": 4.2,
+   "wall_s": 4.711,
+   "cpu_s": 4.73,
+   "pss_after_mib": 1296.2,
+   "ok": true,
+   "reused_cmds": 50,
+   "added_cmds": 1
+  },
+  {
+   "log": "PaperLib.Topology.Connected.CrookedWalk.jsonl",
+   "kind": "candidate",
+   "sha": "a24d9d5d66af2821ad6ebb5f292a8c3c5cf269481ec63762370769d05f55efbc",
+   "loop_check_s": 3.788,
+   "wall_s": 4.726,
+   "cpu_s": 4.78,
+   "pss_after_mib": 1308.7,
+   "ok": true,
+   "reused_cmds": 50,
+   "added_cmds": 1
+  }
+ ]
+}
