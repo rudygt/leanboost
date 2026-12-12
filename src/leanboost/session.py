@@ -126,7 +126,20 @@ def _flatten_options(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
 
 
 class LakefileError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, source: str = "lakefile.lean") -> None:
+        super().__init__(message)
+        self.source = source
+
+
+def _config_entry_present(path: Path) -> bool:
+    """Return True if `path` exists as a directory entry (including dangling symlinks); False only when absent."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise LakefileError(str(exc), source=path.name) from exc
+    return True
 
 
 def read_lakefile(root: Path | None) -> dict[str, Any]:
@@ -137,30 +150,50 @@ def read_lakefile(root: Path | None) -> dict[str, Any]:
     """
     if root is None:
         return {}
-    if (root / "lakefile.toml").is_file():
-        return tomllib.loads((root / "lakefile.toml").read_text(encoding="utf-8"))
+    toml = root / "lakefile.toml"
+    if _config_entry_present(toml):
+        try:
+            return tomllib.loads(toml.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise LakefileError(str(exc), source=toml.name) from exc
     lean = root / "lakefile.lean"
-    if not lean.is_file():
+    if not _config_entry_present(lean):
         return {}
-    raw = lean.read_bytes()
+    try:
+        raw = lean.read_bytes()
+        raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LakefileError(str(exc), source=lean.name) from exc
     key = hashlib.sha256(str(root).encode() + b"\0" + raw).hexdigest()[:16]
     cached = CACHE_ROOT / "lakefiles" / f"{key}.toml"
     if not cached.is_file():
-        lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+        try:
+            lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+        except RuntimeError as exc:
+            raise LakefileError(str(exc), source=lean.name) from exc
         with tempfile.TemporaryDirectory(prefix="leanboost-lakefile-") as tmp:
             out = Path(tmp) / "lakefile.toml"
             try:
                 done = subprocess.run([lake, "translate-config", "toml", str(out)], cwd=root, capture_output=True,
                                       text=True, timeout=600, check=False)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                raise LakefileError(str(exc)) from exc
+                raise LakefileError(str(exc), source=lean.name) from exc
             if done.returncode != 0 or not out.is_file():
-                raise LakefileError((done.stderr or done.stdout).strip()[-600:] or f"exit {done.returncode}")
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            tmp_cached = cached.with_suffix(f".tmp{os.getpid()}")
-            shutil.copyfile(out, tmp_cached)
-            os.replace(tmp_cached, cached)
-    return tomllib.loads(cached.read_text(encoding="utf-8"))
+                raise LakefileError(
+                    (done.stderr or done.stdout).strip()[-600:] or f"exit {done.returncode}",
+                    source=lean.name,
+                )
+            try:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cached = cached.with_suffix(f".tmp{os.getpid()}")
+                shutil.copyfile(out, tmp_cached)
+                os.replace(tmp_cached, cached)
+            except OSError as exc:
+                raise LakefileError(str(exc), source=lean.name) from exc
+    try:
+        return tomllib.loads(cached.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise LakefileError(str(exc), source=lean.name) from exc
 
 
 def lean_options_for(lakefile: dict[str, Any], module_name: str) -> dict[str, str]:
@@ -373,8 +406,11 @@ class FileSessionPool:
         except LakefileError as exc:
             self._lakefile = {}
             self._lakefile_exc = exc
-            self.lakefile_error = f"hint: could not read the project's Lean options from lakefile.lean ({exc}); " \
+            source = getattr(exc, "source", "lakefile.lean")
+            self.lakefile_error = (
+                f"hint: could not read the project's Lean options from {source} ({exc}); "
                 "checking with Lean's defaults"
+            )
         self.package_name = str(self._lakefile.get("name") or "")
         self._lean_options_override = lean_options
         self._sysroot: Path | None = None
@@ -394,8 +430,10 @@ class FileSessionPool:
         if self.root is not None and (self.root / "lean-toolchain").is_file() and (self.root / ".lake").is_dir():
             ctx = checkout_context(self.root, imports)
             return ctx.sysroot, ctx.lean_path
-        has_lake = self.root is not None and (
-            (self.root / "lakefile.toml").is_file() or (self.root / "lakefile.lean").is_file()
+        has_lake = (
+            self.root is not None
+            and self.lakefile_error is None
+            and ((self.root / "lakefile.toml").is_file() or (self.root / "lakefile.lean").is_file())
         )
         sysroot, env = resolve_project_env(project_dir=self.root if has_lake else None, sysroot=self._sysroot)
         lp = tuple(p for p in env.get("LEAN_PATH", "").split(":") if p and p != str(sysroot / "lib" / "lean"))

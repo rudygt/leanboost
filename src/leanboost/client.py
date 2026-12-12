@@ -130,13 +130,15 @@ class Client:
 
         try:
             pool = FileSessionPool(**pool_kwargs)
-        except (LakefileError, tomllib.TOMLDecodeError) as exc:
-            raise ConfigurationError(f"could not read project Lake configuration: {exc}") from exc
+        except (LakefileError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+            cause = exc.__cause__ if isinstance(exc, LakefileError) and exc.__cause__ is not None else exc
+            raise ConfigurationError(f"could not read project Lake configuration: {exc}") from cause
 
         raw_warning = getattr(pool, "lakefile_error", None)
         config_warning = raw_warning if isinstance(raw_warning, str) and raw_warning else None
         if config_warning is not None and strict_config:
-            cause = getattr(pool, "_lakefile_exc", None)
+            exc = getattr(pool, "_lakefile_exc", None)
+            cause = exc.__cause__ if isinstance(exc, BaseException) and exc.__cause__ is not None else exc
             pool.close()
             if isinstance(cause, BaseException):
                 raise ConfigurationError(config_warning) from cause

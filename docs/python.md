@@ -82,11 +82,13 @@ with Client(project="path/to/project") as lean:
   nearest enclosing Lake checkout from the current working directory. Resolved once at
   construction; relative `path` arguments are resolved against that root even if the caller
   changes working directory later, and `Client` never mutates `os.getcwd()`.
-- **Project configuration (`strict_config=True`)**: if the project's `lakefile.lean` or
-  `lakefile.toml` cannot be read or evaluated, `Client` raises `ConfigurationError` by default
-  rather than silently falling back to Lean defaults (for example `autoImplicit=true`). Pass
-  `strict_config=False` to opt into fallback mode; the warning is then preserved on
-  `lean.config_warning` and on the cold check's `CheckResult.hint`.
+- **Project configuration (`strict_config=True`)**: if a present `lakefile.lean` or
+  `lakefile.toml` cannot be read or evaluated (malformed TOML, invalid UTF-8, unreadable file,
+  dangling symlink, or failing `lakefile.lean`), `Client` raises `ConfigurationError` with the
+  underlying cause by default rather than silently falling back to Lean defaults (for example
+  `autoImplicit=true`). A genuinely absent lakefile is allowed. Pass `strict_config=False` to opt
+  into fallback mode; the warning is then preserved on `lean.config_warning` and on the cold
+  check's `CheckResult.hint`.
 - **Lifecycle**: each `Client` owns one `FileSessionPool` and reuses its warm workers across
   calls. Use `with Client(...) as lean:` or call `lean.close()`. `close()` stops the owned
   workers once and is safe to call repeatedly. Any call on a closed client raises

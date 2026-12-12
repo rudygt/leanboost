@@ -985,11 +985,106 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
                 self.assertIsInstance(ctx_rt.exception.__cause__, RuntimeError)
 
     def test_configuration_error_on_lakefile_failure_and_opt_in_warning(self) -> None:
-        # Malformed lakefile.toml raises ConfigurationError preserving TOMLDecodeError cause.
-        (self.proj / "lakefile.toml").write_text("name = [\n", encoding="utf-8")
-        with self.assertRaises(ConfigurationError) as ctx_toml:
-            Client(project=self.proj)
-        self.assertIsInstance(ctx_toml.exception.__cause__, tomllib.TOMLDecodeError)
+        # Genuinely absent lakefile remains supported with no warning in both strict and fallback modes.
+        with Client(project=self.proj) as clean:
+            self.assertIsNone(clean.config_warning)
+        with Client(project=self.proj, strict_config=False) as clean_fb:
+            self.assertIsNone(clean_fb.config_warning)
+
+        # Valid symlink to a valid lakefile.toml is also supported cleanly.
+        real_toml = self.tmp / "real_lakefile.toml"
+        real_toml.write_text('name = "linked"\n', encoding="utf-8")
+        sym_proj = self.tmp / "sym_ok"
+        sym_proj.mkdir()
+        (sym_proj / "lakefile.toml").symlink_to(real_toml)
+        with Client(project=sym_proj) as linked:
+            self.assertIsNone(linked.config_warning)
+
+        def make_case_dir(name: str) -> Path:
+            d = self.tmp / f"cfg_{name}"
+            d.mkdir()
+            return d
+
+        # Matrix of configuration failures: strict raises ConfigurationError with cause;
+        # strict_config=False preserves config_warning.
+        cases: list[tuple[str, Path, type[BaseException], str]] = []
+
+        # 1. Malformed TOML
+        d_toml = make_case_dir("malformed_toml")
+        (d_toml / "lakefile.toml").write_text("name = [\n", encoding="utf-8")
+        cases.append(("malformed_toml", d_toml, tomllib.TOMLDecodeError, "lakefile.toml"))
+
+        # 2. Invalid UTF-8 in lakefile.toml and lakefile.lean
+        d_utf8_toml = make_case_dir("bad_utf8_toml")
+        (d_utf8_toml / "lakefile.toml").write_bytes(b"\xff\xfeinvalid")
+        cases.append(("bad_utf8_toml", d_utf8_toml, UnicodeDecodeError, "lakefile.toml"))
+
+        d_utf8_lean = make_case_dir("bad_utf8_lean")
+        (d_utf8_lean / "lakefile.lean").write_bytes(b"\xff\xfeinvalid")
+        cases.append(("bad_utf8_lean", d_utf8_lean, UnicodeDecodeError, "lakefile.lean"))
+
+        # 3. Filesystem read failures (directory at config path, plus unreadable file / PermissionError)
+        d_dir_toml = make_case_dir("dir_toml")
+        (d_dir_toml / "lakefile.toml").mkdir()
+        cases.append(("dir_toml", d_dir_toml, IsADirectoryError, "lakefile.toml"))
+
+        d_dir_lean = make_case_dir("dir_lean")
+        (d_dir_lean / "lakefile.lean").mkdir()
+        cases.append(("dir_lean", d_dir_lean, IsADirectoryError, "lakefile.lean"))
+
+        # 4. Dangling configuration symlinks (for both lakefile.toml and lakefile.lean)
+        d_dangle_toml = make_case_dir("dangle_toml")
+        (d_dangle_toml / "lakefile.toml").symlink_to(d_dangle_toml / "missing.toml")
+        cases.append(("dangle_toml", d_dangle_toml, FileNotFoundError, "lakefile.toml"))
+
+        d_dangle_lean = make_case_dir("dangle_lean")
+        (d_dangle_lean / "lakefile.lean").symlink_to(d_dangle_lean / "missing.lean")
+        cases.append(("dangle_lean", d_dangle_lean, FileNotFoundError, "lakefile.lean"))
+
+        # Dangling lakefile.toml must NOT silently fall through to a sibling lakefile.lean.
+        d_dangle_shadow = make_case_dir("dangle_toml_with_lean")
+        (d_dangle_shadow / "lakefile.toml").symlink_to(d_dangle_shadow / "missing.toml")
+        (d_dangle_shadow / "lakefile.lean").write_text("import Lake\n", encoding="utf-8")
+        cases.append(("dangle_toml_with_lean", d_dangle_shadow, FileNotFoundError, "lakefile.toml"))
+
+        for label, proj_dir, expected_cause, expected_source in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ConfigurationError) as ctx:
+                    Client(project=proj_dir)
+                self.assertIsInstance(ctx.exception.__cause__, expected_cause)
+                self.assertIn(expected_source, str(ctx.exception))
+
+                with Client(project=proj_dir, strict_config=False) as fb:
+                    self.assertIsNotNone(fb.config_warning)
+                    self.assertIn(expected_source, fb.config_warning or "")
+                    self.assertIn("checking with Lean's defaults", fb.config_warning or "")
+
+                # Existing FileSessionPool / CLI fallback preserves lakefile_error without crashing.
+                pool = FileSessionPool(root=proj_dir)
+                try:
+                    self.assertIn(expected_source, pool.lakefile_error or "")
+                finally:
+                    pool.close()
+
+        # Unreadable file permission error (chmod 0o000 when non-root, mocked PermissionError if root).
+        d_perm = make_case_dir("unreadable_toml")
+        perm_file = d_perm / "lakefile.toml"
+        perm_file.write_text('name = "secret"\n', encoding="utf-8")
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            perm_file.chmod(0o000)
+            self.addCleanup(perm_file.chmod, 0o600)
+            with self.assertRaises(ConfigurationError) as ctx_perm:
+                Client(project=d_perm)
+            self.assertIsInstance(ctx_perm.exception.__cause__, PermissionError)
+            with Client(project=d_perm, strict_config=False) as fb_perm:
+                self.assertIn("lakefile.toml", fb_perm.config_warning or "")
+        else:
+            with patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+                with self.assertRaises(ConfigurationError) as ctx_perm:
+                    Client(project=d_perm)
+                self.assertIsInstance(ctx_perm.exception.__cause__, PermissionError)
+                with Client(project=d_perm, strict_config=False) as fb_perm:
+                    self.assertIn("lakefile.toml", fb_perm.config_warning or "")
 
         # Simulated lakefile_error on pool raises ConfigurationError by default and closes the pool.
         cause = LakefileError("lake translate-config failed")
@@ -1441,6 +1536,24 @@ class TestClientWithLean(unittest.TestCase):
             with self.assertRaises(ConfigurationError) as ctx_broken:
                 Client(project=proj)
             self.assertIsInstance(ctx_broken.exception.__cause__, LakefileError)
+
+        # 5. Malformed lakefile.toml in fallback mode still checks with Lean defaults and preserves hint.
+        bad_toml_proj = Path(tempfile.mkdtemp(prefix="leanboost-client-badtoml-"))
+        self.addCleanup(shutil.rmtree, bad_toml_proj, True)
+        (bad_toml_proj / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (bad_toml_proj / "lakefile.toml").write_text("name = [\n", encoding="utf-8")
+        (bad_toml_proj / "Plain.lean").write_text("theorem t : True := trivial\n", encoding="utf-8")
+        with self.assertRaises(ConfigurationError) as ctx_bad_toml:
+            Client(project=bad_toml_proj)
+        self.assertIsInstance(ctx_bad_toml.exception.__cause__, tomllib.TOMLDecodeError)
+        with Client(project=bad_toml_proj, strict_config=False) as fb_toml:
+            self.assertIn("lakefile.toml", fb_toml.config_warning or "")
+            res_toml = fb_toml.check("Plain.lean")
+            self.assertTrue(res_toml.ok, res_toml)
+            self.assertIn("lakefile.toml", res_toml.hint or "")
 
 
 if __name__ == "__main__":
