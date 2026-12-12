@@ -122,6 +122,7 @@ class Client:
             "lean_options": lean_options,
             "memory_percent": memory_percent,
             "engine": engine,
+            "allow_toml_fallback": True,
         }
         if max_open is not None:
             pool_kwargs["max_open"] = max_open

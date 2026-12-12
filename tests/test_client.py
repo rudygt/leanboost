@@ -38,7 +38,7 @@ from leanboost.results import (
     parse_try_many_result,
     parse_try_result,
 )
-from leanboost.session import FileSessionPool, LakefileError
+from leanboost.session import FileSessionPool, LakefileError, serve_daemon, stop_daemon
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1059,12 +1059,16 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
                     self.assertIn(expected_source, fb.config_warning or "")
                     self.assertIn("checking with Lean's defaults", fb.config_warning or "")
 
-                # Existing FileSessionPool / CLI fallback preserves lakefile_error without crashing.
-                pool = FileSessionPool(root=proj_dir)
-                try:
-                    self.assertIn(expected_source, pool.lakefile_error or "")
-                finally:
-                    pool.close()
+                # Existing FileSessionPool / CLI behavior: lakefile.toml failures reject; lakefile.lean falls back.
+                if expected_source == "lakefile.toml":
+                    with self.assertRaises(expected_cause):
+                        FileSessionPool(root=proj_dir)
+                else:
+                    pool = FileSessionPool(root=proj_dir)
+                    try:
+                        self.assertIn(expected_source, pool.lakefile_error or "")
+                    finally:
+                        pool.close()
 
         # Unreadable file permission error (chmod 0o000 when non-root, mocked PermissionError if root).
         d_perm = make_case_dir("unreadable_toml")
@@ -1537,7 +1541,8 @@ class TestClientWithLean(unittest.TestCase):
                 Client(project=proj)
             self.assertIsInstance(ctx_broken.exception.__cause__, LakefileError)
 
-        # 5. Malformed lakefile.toml in fallback mode still checks with Lean defaults and preserves hint.
+        # 5. Malformed lakefile.toml: CLI and daemon reject on both cold and subsequent (warm-attempt) checks,
+        # while SDK strict mode raises ConfigurationError and explicit fallback mode succeeds with warning/hint.
         bad_toml_proj = Path(tempfile.mkdtemp(prefix="leanboost-client-badtoml-"))
         self.addCleanup(shutil.rmtree, bad_toml_proj, True)
         (bad_toml_proj / "lean-toolchain").write_text(
@@ -1545,7 +1550,39 @@ class TestClientWithLean(unittest.TestCase):
             encoding="utf-8",
         )
         (bad_toml_proj / "lakefile.toml").write_text("name = [\n", encoding="utf-8")
-        (bad_toml_proj / "Plain.lean").write_text("theorem t : True := trivial\n", encoding="utf-8")
+        plain = bad_toml_proj / "Plain.lean"
+        plain.write_text("theorem t : True := trivial\n", encoding="utf-8")
+
+        sdir = bad_toml_proj / "session"
+        self.addCleanup(stop_daemon, sdir)
+        with self.assertRaises(tomllib.TOMLDecodeError):
+            serve_daemon(sdir, root=bad_toml_proj)
+        self.assertFalse((sdir / "session.sock").exists())
+
+        cli_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+        cli_cmd = [
+            sys.executable,
+            "-m",
+            "leanboost.session",
+            "check",
+            str(plain),
+            "--root",
+            str(bad_toml_proj),
+            "--session-dir",
+            str(sdir),
+            "--no-fix",
+        ]
+        cold_cli = subprocess.run(cli_cmd, cwd=bad_toml_proj, env=cli_env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(cold_cli.returncode, 0, cold_cli.stdout + cold_cli.stderr)
+        self.assertIn("TOMLDecodeError", cold_cli.stdout + cold_cli.stderr)
+        self.assertFalse((sdir / "session.sock").exists())
+
+        # Second CLI check must also be rejected (no silently passing warm daemon without a warning).
+        warm_cli = subprocess.run(cli_cmd, cwd=bad_toml_proj, env=cli_env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(warm_cli.returncode, 0, warm_cli.stdout + warm_cli.stderr)
+        self.assertIn("TOMLDecodeError", warm_cli.stdout + warm_cli.stderr)
+        self.assertFalse((sdir / "session.sock").exists())
+
         with self.assertRaises(ConfigurationError) as ctx_bad_toml:
             Client(project=bad_toml_proj)
         self.assertIsInstance(ctx_bad_toml.exception.__cause__, tomllib.TOMLDecodeError)

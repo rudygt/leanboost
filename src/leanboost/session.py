@@ -397,6 +397,7 @@ class FileSessionPool:
         engine: Engine | None = None,
         memory_percent: float | None = None,
         replicas: int = DEFAULT_REPLICAS,
+        allow_toml_fallback: bool = False,
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.lakefile_error: str | None = None
@@ -404,9 +405,13 @@ class FileSessionPool:
         try:
             self._lakefile = read_lakefile(self.root)
         except LakefileError as exc:
+            source = getattr(exc, "source", "lakefile.lean")
+            if source == "lakefile.toml" and not allow_toml_fallback:
+                if isinstance(exc.__cause__, BaseException):
+                    raise exc.__cause__ from None
+                raise
             self._lakefile = {}
             self._lakefile_exc = exc
-            source = getattr(exc, "source", "lakefile.lean")
             self.lakefile_error = (
                 f"hint: could not read the project's Lean options from {source} ({exc}); "
                 "checking with Lean's defaults"
