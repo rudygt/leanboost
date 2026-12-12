@@ -4,6 +4,7 @@ from .client import Client
 from .results import (
     CheckResult,
     ClientClosedError,
+    ConfigurationError,
     Diagnostic,
     GoalNotFoundError,
     GoalsResult,
@@ -19,6 +20,7 @@ __all__ = [
     "CheckResult",
     "Client",
     "ClientClosedError",
+    "ConfigurationError",
     "Diagnostic",
     "GoalNotFoundError",
     "GoalsResult",

@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -18,6 +20,7 @@ from leanboost import (
     CheckResult,
     Client,
     ClientClosedError,
+    ConfigurationError,
     Diagnostic,
     GoalNotFoundError,
     GoalsResult,
@@ -35,7 +38,7 @@ from leanboost.results import (
     parse_try_many_result,
     parse_try_result,
 )
-from leanboost.session import FileSessionPool
+from leanboost.session import FileSessionPool, LakefileError
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -235,6 +238,7 @@ class TestResultsConversion(unittest.TestCase):
 
     def test_check_valid_warning_invalid_and_header_error(self) -> None:
         self.assertIs(leanboost.Client, Client)
+        self.assertTrue(issubclass(ConfigurationError, LeanboostError))
         self.assertTrue(issubclass(ClientClosedError, LeanboostError))
         self.assertTrue(issubclass(RequestError, LeanboostError))
         self.assertTrue(issubclass(RequestTimeoutError, (RequestError, TimeoutError)))
@@ -242,7 +246,7 @@ class TestResultsConversion(unittest.TestCase):
         self.assertTrue(issubclass(MalformedResponseError, RequestError))
         self.assertTrue(issubclass(GoalNotFoundError, RequestError))
 
-        r_ok = parse_check_result(FIXTURE_CHECK_VALID)
+        r_ok = parse_check_result({**FIXTURE_CHECK_VALID, "parent_startup_s": 0.42, "hint": "hint: native"})
         self.assertIsInstance(r_ok, CheckResult)
         self.assertEqual(r_ok.ok, True)
         self.assertEqual(r_ok.diagnostics, ())
@@ -252,6 +256,8 @@ class TestResultsConversion(unittest.TestCase):
         self.assertEqual(r_ok.wall_ms, 8.5)
         self.assertEqual(r_ok.child_ms, 2.21)
         self.assertEqual(r_ok.sync_ms, 0.2)
+        self.assertEqual(r_ok.parent_startup_s, 0.42)
+        self.assertEqual(r_ok.hint, "hint: native")
 
         r_warn = parse_check_result(FIXTURE_CHECK_WARNING)
         self.assertTrue(r_warn.ok)
@@ -308,7 +314,9 @@ class TestResultsConversion(unittest.TestCase):
                     parse_check_result(bad)
 
     def test_goals_valid_empty_unavailable_and_failures(self) -> None:
-        g = parse_goals_result(FIXTURE_GOALS_OK)
+        g = parse_goals_result(
+            {**FIXTURE_GOALS_OK, "header_errors": ["warn"], "built_imports": ["Dep"], "build_s": 0.4}
+        )
         self.assertIsInstance(g, GoalsResult)
         self.assertEqual(g.goals, ("n : Nat\n⊢ n = n",))
         self.assertEqual(g.goals_after, ())
@@ -316,6 +324,9 @@ class TestResultsConversion(unittest.TestCase):
         self.assertEqual(g.tactic, "sorry")
         self.assertTrue(g.is_sorry)
         self.assertEqual(g.elab_ms, 0.91)
+        self.assertEqual(g.header_errors, ("warn",))
+        self.assertEqual(g.built_imports, ("Dep",))
+        self.assertEqual(g.build_s, 0.4)
 
         # Empty successful goal list is distinct from unavailable goal.
         g_empty = parse_goals_result({**FIXTURE_GOALS_OK, "goals_before": []})
@@ -434,12 +445,73 @@ class TestResultsConversion(unittest.TestCase):
         with self.assertRaises(WorkerError):
             parse_try_result({"ok": False, "status": "crash", "error": "crashed"}, "rfl")
 
-        # Contradictory responses raise MalformedResponseError.
+        # Warning diagnostic alongside proved is allowed (only error diagnostics contradict proved).
+        proved_with_warn = parse_try_result(
+            {
+                **FIXTURE_TRY_PROVED,
+                "diagnostics": [{"severity": "warning", "line": 2, "col": 2, "message": "unused variable"}],
+                "header_errors": ["hdr"],
+                "built_imports": ["Dep"],
+                "build_s": 0.25,
+            },
+            "rfl",
+        )
+        self.assertTrue(proved_with_warn.proved)
+        self.assertEqual(len(proved_with_warn.diagnostics), 1)
+        self.assertEqual(proved_with_warn.header_errors, ("hdr",))
+        self.assertEqual(proved_with_warn.built_imports, ("Dep",))
+        self.assertEqual(proved_with_warn.build_s, 0.25)
+
+        # Contradictory or incomplete responses must never produce proved=True (raise MalformedResponseError).
         for bad in (
             {**FIXTURE_TRY_PROVED, "ok": False},
             {**FIXTURE_TRY_PROVED, "goals_after": ["⊢ False"]},
+            {k: v for k, v in FIXTURE_TRY_PROVED.items() if k != "goals_after"},  # missing goals_after
+            {k: v for k, v in FIXTURE_TRY_PROVED.items() if k != "proof_status"},  # missing proof_status
+            {**FIXTURE_TRY_PROVED, "proof_status": "proof contains sorry"},
+            {**FIXTURE_TRY_PROVED, "proof_status": ""},
+            {**FIXTURE_TRY_PROVED, "error": "something failed"},
+            {
+                **FIXTURE_TRY_PROVED,
+                "diagnostics": [{"severity": "error", "line": 2, "col": 2, "message": "type mismatch"}],
+            },
+            {**FIXTURE_TRY_PROVED, "status": "ok", "proof_status": None, "goals_after": []},  # ok with empty goals
+            {
+                k: v
+                for k, v in {**FIXTURE_TRY_PROVED, "status": "ok", "proof_status": None}.items()
+                if k != "goals_after"
+            },  # ok missing goals_after
+            {
+                **FIXTURE_TRY_PROVED,
+                "status": "ok",
+                "proof_status": None,
+                "goals_after": ["⊢ True"],
+                "error": "boom",
+            },
+            {
+                **FIXTURE_TRY_PROVED,
+                "status": "ok",
+                "proof_status": None,
+                "goals_after": ["⊢ True"],
+                "diagnostics": [{"severity": "error", "line": 2, "col": 2, "message": "boom"}],
+            },
+            {
+                **FIXTURE_TRY_PROVED,
+                "status": "ok",
+                "proof_status": "proof contains sorry",
+                "goals_after": ["⊢ True"],
+            },
             {"ok": True, "status": "error", "goals_before": ["⊢ True"], "line": 2},
+            {"ok": False, "status": "error", "proof_status": "Completed", "goals_before": ["⊢ True"], "line": 2},
             {"ok": True, "status": "timeout", "error": "Timed out after 0.3s"},
+            {"ok": True, "status": "experimental_hint", "error": "boom", "goals_before": ["⊢ True"], "line": 2},
+            {
+                "ok": True,
+                "status": "experimental_hint",
+                "diagnostics": [{"severity": "error", "line": 2, "col": 2, "message": "boom"}],
+                "goals_before": ["⊢ True"],
+                "line": 2,
+            },
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(MalformedResponseError):
@@ -447,8 +519,13 @@ class TestResultsConversion(unittest.TestCase):
 
     def test_try_many_ordering_duplicates_timeouts_early_stop_and_incomplete(self) -> None:
         tactics = ["rfl", "exact False", "have h : n = n := rfl", "rfl", "sleep 5000"]
-        # Reverse raw order to verify correlation & sorting by original `index`.
-        shuffled = dict(FIXTURE_TRY_MANY_MIXED, results=list(reversed(FIXTURE_TRY_MANY_MIXED["results"])))
+        # Reverse raw order to verify correlation & sorting by original `index`, and allow duplicate winner index 3.
+        shuffled = dict(
+            FIXTURE_TRY_MANY_MIXED,
+            proved_index=3,
+            proved_tactic="rfl",
+            results=list(reversed(FIXTURE_TRY_MANY_MIXED["results"])),
+        )
         attempts = parse_try_many_result(shuffled, tactics, stop_on_proved=False)
         self.assertEqual([a.index for a in attempts], [0, 1, 2, 3, 4])
         self.assertEqual([a.tactic for a in attempts], tactics)
@@ -464,6 +541,8 @@ class TestResultsConversion(unittest.TestCase):
                 "ok": False,
                 "status": "timeout",
                 "goals_before": ["⊢ True"],
+                "proved_index": None,
+                "proved_tactic": None,
                 "results": [{"index": 0, "tactic": "sleep 5000", "ok": False, "status": "timeout", "error": "Tactic timed out after 300 ms"}],
             },
             ["sleep 5000"],
@@ -485,7 +564,18 @@ class TestResultsConversion(unittest.TestCase):
                 "ok": True,
                 "status": "proved",
                 "goals_before": ["⊢ True"],
-                "results": [{"index": 0, "tactic": "trivial", "ok": True, "status": "proved", "goals_after": []}],
+                "proved_index": 0,
+                "proved_tactic": "trivial",
+                "results": [
+                    {
+                        "index": 0,
+                        "tactic": "trivial",
+                        "ok": True,
+                        "status": "proved",
+                        "proof_status": "Completed",
+                        "goals_after": [],
+                    }
+                ],
             },
             ["trivial", "simp"],
             stop_on_proved=True,
@@ -501,7 +591,18 @@ class TestResultsConversion(unittest.TestCase):
                     "ok": True,
                     "status": "proved",
                     "goals_before": ["⊢ True"],
-                    "results": [{"index": 0, "tactic": "trivial", "ok": True, "status": "proved", "goals_after": []}],
+                    "proved_index": 0,
+                    "proved_tactic": "trivial",
+                    "results": [
+                        {
+                            "index": 0,
+                            "tactic": "trivial",
+                            "ok": True,
+                            "status": "proved",
+                            "proof_status": "Completed",
+                            "goals_after": [],
+                        }
+                    ],
                 },
                 ["trivial", "simp"],
                 stop_on_proved=False,
@@ -519,16 +620,188 @@ class TestResultsConversion(unittest.TestCase):
                 stop_on_proved=True,
             )
 
-        # Empty results, duplicate index, out-of-range index, tactic mismatch -> MalformedResponseError.
-        for bad in (
-            {"ok": True, "status": "proved", "results": []},
-            {"ok": False, "status": "error", "results": [{"index": 0, "tactic": "rfl", "ok": False, "status": "error"}, {"index": 0, "tactic": "rfl", "ok": False, "status": "error"}]},
-            {"ok": False, "status": "error", "results": [{"index": 5, "tactic": "rfl", "ok": False, "status": "error"}]},
-            {"ok": False, "status": "error", "results": [{"index": 0, "tactic": "wrong", "ok": False, "status": "error"}]},
+        # Empty results, duplicate/out-of-range index, tactic mismatch, missing completion evidence,
+        # and aggregate batch contradictions -> MalformedResponseError.
+        valid_proved_item = {
+            "index": 0,
+            "tactic": "rfl",
+            "ok": True,
+            "status": "proved",
+            "proof_status": "Completed",
+            "goals_after": [],
+        }
+        valid_ok_item = {"index": 0, "tactic": "rfl", "ok": True, "status": "ok", "goals_after": ["⊢ True"]}
+        valid_err_item = {"index": 0, "tactic": "rfl", "ok": False, "status": "error"}
+        valid_to_item = {"index": 0, "tactic": "rfl", "ok": False, "status": "timeout", "error": "Tactic timed out"}
+
+        for tacs, bad in (
+            (["rfl"], {"ok": True, "status": "proved", "goals_before": ["⊢ True"], "results": []}),
+            (["rfl"], {"ok": False, "status": "error", "results": [valid_err_item]}),  # missing goals_before
+            (
+                ["rfl"],
+                {"ok": False, "status": "error", "error": "boom", "goals_before": ["⊢ True"], "results": [valid_err_item]},
+            ),
+            (
+                ["rfl"],
+                {"ok": False, "status": "error", "goals_before": ["⊢ True"], "results": [valid_err_item, valid_err_item]},
+            ),
+            (
+                ["rfl"],
+                {"ok": False, "status": "error", "goals_before": ["⊢ True"], "results": [{**valid_err_item, "index": 5}]},
+            ),
+            (
+                ["rfl"],
+                {"ok": False, "status": "error", "goals_before": ["⊢ True"], "results": [{**valid_err_item, "tactic": "wrong"}]},
+            ),
+            # Per-item proved missing proof_status / goals_after / carrying error
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [{k: v for k, v in valid_proved_item.items() if k != "proof_status"}],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [{**valid_proved_item, "proof_status": "proof contains sorry"}],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [{**valid_proved_item, "error": "boom"}],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [
+                        {
+                            **valid_proved_item,
+                            "diagnostics": [{"severity": "error", "line": 2, "col": 2, "message": "err"}],
+                        }
+                    ],
+                },
+            ),
+            # Aggregate ok / status / proved_index / proved_tactic mismatches
+            (
+                ["rfl"],
+                {
+                    "ok": False,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [valid_proved_item],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [valid_proved_item],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": None,
+                    "proved_tactic": None,
+                    "results": [valid_proved_item],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "other",
+                    "results": [valid_proved_item],
+                },
+            ),
+            (
+                ["rfl", "simp"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 1,  # points to non-proved item
+                    "proved_tactic": "simp",
+                    "results": [valid_proved_item, {"index": 1, "tactic": "simp", "ok": False, "status": "error"}],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [valid_ok_item],
+                },
+            ),
+            (
+                ["rfl"],
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "goals_before": ["⊢ True"],
+                    "proved_index": 0,
+                    "proved_tactic": "rfl",
+                    "results": [valid_ok_item],
+                },
+            ),
+            (
+                ["rfl"],
+                {"ok": True, "status": "error", "goals_before": ["⊢ True"], "results": [valid_err_item]},
+            ),
+            (
+                ["rfl", "simp"],
+                {
+                    "ok": False,
+                    "status": "timeout",  # not all items timed out
+                    "goals_before": ["⊢ True"],
+                    "results": [valid_to_item, {"index": 1, "tactic": "simp", "ok": False, "status": "error"}],
+                },
+            ),
+            (
+                ["rfl"],
+                {"ok": False, "status": "error", "goals_before": ["⊢ True"], "results": [valid_to_item]},
+            ),
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(MalformedResponseError):
-                    parse_try_many_result(bad, ["rfl"], stop_on_proved=False)
+                    parse_try_many_result(bad, tacs, stop_on_proved=False)
 
         with self.assertRaises(GoalNotFoundError):
             parse_try_many_result(
@@ -556,6 +829,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
         self.other.mkdir()
 
     def test_package_import_has_no_session_side_effects_or_runpy_warnings(self) -> None:
+        self.assertTrue((REPO_ROOT / "src" / "leanboost" / "py.typed").is_file())
         env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
         p1 = subprocess.run(
             [
@@ -583,7 +857,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
             self.assertEqual(p.returncode, 0, (mod, p.stderr))
 
     def test_project_resolution_relative_paths_and_unchanged_cwd(self) -> None:
-        fake_pool = MagicMock()
+        fake_pool = MagicMock(lakefile_error=None)
         fake_pool.check.return_value = FIXTURE_CHECK_VALID
         old_cwd = Path.cwd()
         os.chdir(self.other)
@@ -613,7 +887,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
         (self.proj / ".lake").mkdir()
         sub = self.proj / "Sub"
         sub.mkdir()
-        fake_pool = MagicMock()
+        fake_pool = MagicMock(lakefile_error=None)
         fake_pool.check.return_value = FIXTURE_CHECK_VALID
         old_cwd = Path.cwd()
         os.chdir(sub)
@@ -635,7 +909,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
         with self.assertRaises(NotADirectoryError):
             Client(project=file_as_proj)
 
-        fake_pool = MagicMock()
+        fake_pool = MagicMock(lakefile_error=None)
         with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
             with Client(project=self.proj) as lean:
                 with self.assertRaises(ValueError):
@@ -658,7 +932,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
                     lean.try_many("A.lean", line=1, tactics=["rfl"], max_parallel=0)
 
     def test_lifecycle_close_once_exception_cleanup_and_use_after_close(self) -> None:
-        fake_pool = MagicMock()
+        fake_pool = MagicMock(lakefile_error=None)
         fake_pool.check.return_value = FIXTURE_CHECK_VALID
         with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
             lean = Client(project=self.proj)
@@ -683,7 +957,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
                     pass
 
         # Exception inside `with` still closes pool exactly once and propagates original error.
-        fake_pool2 = MagicMock()
+        fake_pool2 = MagicMock(lakefile_error=None)
         with patch("leanboost.session.FileSessionPool", return_value=fake_pool2):
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 with Client(project=self.proj) as lean2:
@@ -692,7 +966,7 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
             fake_pool2.close.assert_called_once()
 
     def test_pool_exception_wrapping_preserves_causes(self) -> None:
-        fake_pool = MagicMock()
+        fake_pool = MagicMock(lakefile_error=None)
         with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
             with Client(project=self.proj) as lean:
                 fake_pool.check.side_effect = TimeoutError("inner timeout")
@@ -709,6 +983,35 @@ class TestClientUnitAndLifecycle(unittest.TestCase):
                 with self.assertRaises(WorkerError) as ctx_rt:
                     lean.check("A.lean")
                 self.assertIsInstance(ctx_rt.exception.__cause__, RuntimeError)
+
+    def test_configuration_error_on_lakefile_failure_and_opt_in_warning(self) -> None:
+        # Malformed lakefile.toml raises ConfigurationError preserving TOMLDecodeError cause.
+        (self.proj / "lakefile.toml").write_text("name = [\n", encoding="utf-8")
+        with self.assertRaises(ConfigurationError) as ctx_toml:
+            Client(project=self.proj)
+        self.assertIsInstance(ctx_toml.exception.__cause__, tomllib.TOMLDecodeError)
+
+        # Simulated lakefile_error on pool raises ConfigurationError by default and closes the pool.
+        cause = LakefileError("lake translate-config failed")
+        fake_pool = MagicMock(
+            lakefile_error="hint: could not read the project's Lean options from lakefile.lean (boom)",
+            _lakefile_exc=cause,
+        )
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
+            with self.assertRaises(ConfigurationError) as ctx_lf:
+                Client(project=self.proj)
+        self.assertIs(ctx_lf.exception.__cause__, cause)
+        fake_pool.close.assert_called_once()
+
+        # Opting into fallback preserves `config_warning` instead of raising.
+        fake_pool2 = MagicMock(
+            lakefile_error="hint: could not read the project's Lean options from lakefile.lean (boom)",
+            _lakefile_exc=cause,
+        )
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool2):
+            with Client(project=self.proj, strict_config=False) as lean:
+                self.assertEqual(lean.config_warning, fake_pool2.lakefile_error)
+        fake_pool2.close.assert_called_once()
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
@@ -1026,7 +1329,27 @@ class TestClientWithLean(unittest.TestCase):
         script_copy.write_text(EXAMPLE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
 
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-        # Confirm import resolves from installed site-packages, not the source tree.
+        # Build a fresh wheel from the current working tree and confirm PEP 561 `py.typed` is packaged.
+        dist_dir = work / "dist"
+        build = subprocess.run(
+            ["uv", "build", "--wheel", "--offline", "--out-dir", str(dist_dir), str(REPO_ROOT)],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        wheels = list(dist_dir.glob("leanboost-*.whl"))
+        self.assertEqual(len(wheels), 1, wheels)
+        wheel = wheels[0]
+        with zipfile.ZipFile(wheel) as zf:
+            names = set(zf.namelist())
+        self.assertIn("leanboost/py.typed", names)
+        self.assertIn("leanboost/client.py", names)
+        self.assertIn("leanboost/results.py", names)
+
+        # Confirm import resolves from the installed wheel (not the source tree) with `py.typed` present.
         check_loc = subprocess.run(
             [
                 "uv",
@@ -1034,10 +1357,10 @@ class TestClientWithLean(unittest.TestCase):
                 "--offline",
                 "--no-project",
                 "--with",
-                str(REPO_ROOT),
+                str(wheel),
                 "python",
                 "-c",
-                "import leanboost; print(leanboost.__file__)",
+                "import leanboost; print(leanboost.__file__); assert 'ConfigurationError' in leanboost.__all__",
             ],
             cwd=work,
             env=env,
@@ -1048,8 +1371,9 @@ class TestClientWithLean(unittest.TestCase):
         self.assertEqual(check_loc.returncode, 0, check_loc.stdout + check_loc.stderr)
         imported_from = Path(check_loc.stdout.strip()).resolve()
         self.assertFalse(imported_from.is_relative_to(REPO_ROOT / "src"), imported_from)
+        self.assertTrue((imported_from.parent / "py.typed").is_file(), imported_from.parent)
 
-        # Run the example script itself from the installed package outside the source tree.
+        # Run the example script itself from the installed wheel outside the source tree.
         run_ex = subprocess.run(
             [
                 "uv",
@@ -1057,7 +1381,7 @@ class TestClientWithLean(unittest.TestCase):
                 "--offline",
                 "--no-project",
                 "--with",
-                str(REPO_ROOT),
+                str(wheel),
                 "python",
                 str(script_copy),
             ],
@@ -1070,6 +1394,53 @@ class TestClientWithLean(unittest.TestCase):
         self.assertEqual(run_ex.returncode, 0, run_ex.stdout + run_ex.stderr)
         self.assertIn("0 rfl proved", run_ex.stdout)
         self.assertIn("1 exact False error", run_ex.stdout)
+
+    def test_lakefile_error_prevents_silent_auto_implicit_fallback(self) -> None:
+        proj = Path(tempfile.mkdtemp(prefix="leanboost-client-lakefile-"))
+        self.addCleanup(shutil.rmtree, proj, True)
+        (proj / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (proj / "lakefile.lean").write_text(
+            "import Lake\nopen Lake DSL\n\n"
+            "package strictdemo where\n"
+            "  leanOptions := #[⟨`autoImplicit, false⟩]\n\n"
+            "@[default_target] lean_lib StrictDemo where\n",
+            encoding="utf-8",
+        )
+        target = proj / "StrictDemo" / "Basic.lean"
+        target.parent.mkdir()
+        target.write_text("theorem refl_any (x : α) : x = x := rfl\n", encoding="utf-8")
+
+        # 1. With valid lakefile.lean (`autoImplicit := false`), undeclared `α` is rejected.
+        with patch("leanboost.session.CACHE_ROOT", proj / "cache"):
+            with Client(project=proj) as lean:
+                self.assertIsNone(lean.config_warning)
+                res = lean.check("StrictDemo/Basic.lean")
+                self.assertFalse(res.ok, res)
+                self.assertTrue(any("Unknown identifier `α`" in d.message for d in res.diagnostics), res)
+                self.assertIsNotNone(res.parent_startup_s)
+
+        # 2. A simulated LakefileError must raise ConfigurationError by default, never silently return ok=True.
+        with patch("leanboost.session.read_lakefile", side_effect=LakefileError("simulated translate failure")):
+            with self.assertRaises(ConfigurationError) as ctx:
+                Client(project=proj)
+            self.assertIsInstance(ctx.exception.__cause__, LakefileError)
+
+            # 3. Opt-in `strict_config=False` exposes the configuration warning on both client and cold CheckResult.
+            with Client(project=proj, strict_config=False) as fallback_lean:
+                self.assertIn("simulated translate failure", fallback_lean.config_warning or "")
+                res_fb = fallback_lean.check("StrictDemo/Basic.lean")
+                self.assertTrue(res_fb.ok, res_fb)  # Lean default autoImplicit=true
+                self.assertIn("simulated translate failure", res_fb.hint or "")
+
+        # 4. An actually unreadable lakefile.lean on disk also raises ConfigurationError by default.
+        (proj / "lakefile.lean").write_text("import Lake\nthis is not valid lean\n", encoding="utf-8")
+        with patch("leanboost.session.CACHE_ROOT", proj / "cache2"):
+            with self.assertRaises(ConfigurationError) as ctx_broken:
+                Client(project=proj)
+            self.assertIsInstance(ctx_broken.exception.__cause__, LakefileError)
 
 
 if __name__ == "__main__":

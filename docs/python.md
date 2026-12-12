@@ -2,11 +2,33 @@
 
 `leanboost` exposes a small synchronous Python client over an owned in-process session pool. It
 needs no running daemon, CLI parsing, or external credentials, and never modifies Lean source
-files on disk (even when `LEANBOOST_CHECK_FIX=1` is set).
+files on disk (even when `LEANBOOST_CHECK_FIX=1` is set). The package ships a PEP 561
+`py.typed` marker.
 
 The public Python interface is experimental and may still change before 1.0. Existing callers of
 `leanboost.session.FileSessionPool` and the `leanboost-session` / `leanboost-lemmas` CLIs continue
 to work unchanged.
+
+## Install into a Python environment
+
+The Python `Client` API is **unreleased** and is not included in `v0.5.2`. Install it into your
+application's own Python environment from a checkout, branch, commit, or release newer than
+`v0.5.2` that includes the SDK:
+
+```sh
+# From a local checkout that includes the Python SDK:
+uv add --editable /path/to/leanboost
+# or into an existing virtualenv:
+uv pip install /path/to/leanboost
+# or:
+pip install /path/to/leanboost
+
+# Or from Git (replace <REF> with a branch, commit, or release > v0.5.2 containing the SDK):
+pip install "git+https://github.com/rudygt/leanboost@<REF>"
+```
+
+Do not use `uv tool install` for Python imports: `uv tool install` isolates the CLI commands in
+their own tool environment, so `import leanboost` is not visible to your application's interpreter.
 
 ## Quick start
 
@@ -60,6 +82,11 @@ with Client(project="path/to/project") as lean:
   nearest enclosing Lake checkout from the current working directory. Resolved once at
   construction; relative `path` arguments are resolved against that root even if the caller
   changes working directory later, and `Client` never mutates `os.getcwd()`.
+- **Project configuration (`strict_config=True`)**: if the project's `lakefile.lean` or
+  `lakefile.toml` cannot be read or evaluated, `Client` raises `ConfigurationError` by default
+  rather than silently falling back to Lean defaults (for example `autoImplicit=true`). Pass
+  `strict_config=False` to opt into fallback mode; the warning is then preserved on
+  `lean.config_warning` and on the cold check's `CheckResult.hint`.
 - **Lifecycle**: each `Client` owns one `FileSessionPool` and reuses its warm workers across
   calls. Use `with Client(...) as lean:` or call `lean.close()`. `close()` stops the owned
   workers once and is safe to call repeatedly. Any call on a closed client raises
@@ -69,6 +96,21 @@ with Client(project="path/to/project") as lean:
   (including `LEANBOOST_ENGINE` selection; see [Engines](engines.md)).
 - **No import side effects**: `import leanboost` does not start Lean, spawn a daemon, or import
   `leanboost.session`.
+
+### Concurrency guarantees
+
+`Client` is synchronous and designed for **sequential calls from a single thread**:
+
+- Do not share one `Client` instance concurrently across threads; use separate `Client` instances
+  if you need independent threads (shared concurrent/async clients are deferred to a later
+  milestone).
+- Parallelism happens **inside** `try_many(...)`, which evaluates up to `max_parallel` (1–8,
+  default 4) candidate tactics concurrently in forked sub-children against one shared goal
+  snapshot.
+- Calls block until the worker replies or `timeout` expires; cancelling a wrapper thread or task
+  does not interrupt an in-flight worker call.
+- `close()` is idempotent, but should only be called after in-flight requests on that client have
+  returned.
 
 ## Operations
 
@@ -89,8 +131,9 @@ Elaborates the file (or `text` overlay) and returns a frozen `CheckResult`:
 - `diagnostics: tuple[Diagnostic, ...]` — every Lean diagnostic (`severity`, `line`, `col`,
   `message`, `end_line`, `end_col`). Convenience properties `.errors` and `.warnings` filter by
   severity.
-- Timing and cache metadata when reported by the worker: `path`, `wall_ms`, `sync_ms`, `child_ms`,
-  `cold_parent`, `cached_cmds`, `added_cmds`, `reused_cmds`, `built_imports`, `build_s`.
+- Timing, cache, and warning metadata when reported by the worker: `path`, `wall_ms`, `sync_ms`,
+  `child_ms`, `cold_parent`, `parent_startup_s`, `cached_cmds`, `added_cmds`, `reused_cmds`,
+  `built_imports`, `build_s`, `hint`.
 
 ### `goals(path, line, *, col=None, text=None, timeout=60.0) -> GoalsResult`
 
@@ -100,8 +143,9 @@ Inspects the tactic state at 1-based `line` (and optional 0-based `col`) and ret
 - `goals: tuple[str, ...]` — focused open goals before the tactic at `(line, col)`, in worker
   order.
 - `goals_after: tuple[str, ...]` — goals remaining after the existing tactic on that line.
-- `line`, `col`, `end_line`, `end_col`, `tactic`, `is_sorry`, `path`, plus timing/cache fields
-  (`elab_ms`, `wall_ms`, `sync_ms`, `target_cached`, `cold_parent`).
+- `line`, `col`, `end_line`, `end_col`, `tactic`, `is_sorry`, `path`, plus timing, build, and
+  header metadata (`elab_ms`, `wall_ms`, `sync_ms`, `target_cached`, `cold_parent`,
+  `header_errors`, `built_imports`, `build_s`).
 
 When no command or tactic goal state exists at `(line, col)` (for example a term-mode proof, a
 line outside any command, or a header syntax error), `goals` raises `GoalNotFoundError` rather
@@ -116,13 +160,14 @@ editing the file, returning a frozen `TacticAttempt`:
 - `status: str` — worker status (`"proved"`, `"ok"`, `"error"`, `"timeout"`, `"cancelled"`,
   `"crash"`, or any unknown worker status preserved verbatim).
 - `ok: bool` — `True` when the tactic executed without error on the probed goal.
-- `proved: bool` — `True` only when `ok` is `True` and `status == "proved"`. **`proved` refers
-  only to the probed goal**, not to other declarations in the file; re-check the full candidate
-  with `check` to verify the whole file.
+- `proved: bool` — `True` only when `ok` is `True`, `status == "proved"`, `goals` is empty,
+  `proof_status == "Completed"`, and there are no error messages or error diagnostics. **`proved`
+  refers only to the probed goal**, not to other declarations in the file; re-check the full
+  candidate with `check` to verify the whole file.
 - `goals: tuple[str, ...]` — goals remaining after the tactic (`()` when `proved` is `True`).
 - `diagnostics: tuple[Diagnostic, ...]`, `error: str | None`, `proof_status: str | None`,
   `goals_before: tuple[str, ...]`, `line`, `col`, `elab_ms`, `wall_ms`, `sync_ms`,
-  `target_cached`, `cold_parent`.
+  `target_cached`, `cold_parent`, `header_errors`, `built_imports`, `build_s`.
 
 ### `try_many(path, line, tactics, *, col=None, max_parallel=4, stop_on_proved=True, text=None, timeout=10.0) -> tuple[TacticAttempt, ...]`
 
@@ -143,10 +188,13 @@ strings).
 ## Failure semantics and exceptions
 
 Lean rejections are returned as values (`CheckResult(ok=False, diagnostics=...)`,
-`TacticAttempt(status="error" | "timeout" | "cancelled" | "crash", proved=False)`). Request-level
-failures raise from a small public hierarchy, preserving underlying causes (`__cause__`):
+`TacticAttempt(status="error" | "timeout" | "cancelled" | "crash", proved=False)`). Configuration
+and request-level failures raise from a small public hierarchy, preserving underlying causes
+(`__cause__`):
 
 - `LeanboostError`
+  - `ConfigurationError` — project Lake configuration (`lakefile.lean` / `lakefile.toml`) could
+    not be read or parsed (raised by default unless `strict_config=False`).
   - `ClientClosedError` — operation called after `close()`.
   - `RequestError` — request could not complete normally (for example a missing source file when
     `text=None`).
@@ -157,6 +205,7 @@ failures raise from a small public hierarchy, preserving underlying causes (`__c
     - `WorkerError` — worker crash, startup or transport failure, `fork()` failure, or failed
       `lake build` of a stale local import.
     - `MalformedResponseError` — worker returned a non-dict, contradictory, or incomplete payload
-      (missing fields or empty results are never treated as success).
+      (including contradictory `proof_status`, error messages/diagnostics alongside `proved`,
+      missing completion evidence, or aggregate batch mismatches).
     - `GoalNotFoundError` — no command or tactic goal state exists at `(line, col)` (carries
       `.diagnostics` if Lean reported syntax/header diagnostics).

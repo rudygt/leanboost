@@ -367,10 +367,12 @@ class FileSessionPool:
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.lakefile_error: str | None = None
+        self._lakefile_exc: Exception | None = None
         try:
             self._lakefile = read_lakefile(self.root)
         except LakefileError as exc:
             self._lakefile = {}
+            self._lakefile_exc = exc
             self.lakefile_error = f"hint: could not read the project's Lean options from lakefile.lean ({exc}); " \
                 "checking with Lean's defaults"
         self.package_name = str(self._lakefile.get("name") or "")

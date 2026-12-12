@@ -68,7 +68,9 @@ uv tool install git+https://github.com/rudygt/leanboost@v0.5.2
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
-worker for your toolchain, once ([details](docs/sessions.md#the-first-run)).
+worker for your toolchain, once ([details](docs/sessions.md#the-first-run)). For Python imports
+(`from leanboost import Client`, unreleased after `v0.5.2`), install into your application
+environment instead of `uv tool install` ([Python API](docs/python.md#install-into-a-python-environment)).
 
 ## Quick start
 

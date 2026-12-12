@@ -10,6 +10,7 @@ from typing import Any
 __all__ = [
     "CheckResult",
     "ClientClosedError",
+    "ConfigurationError",
     "Diagnostic",
     "GoalNotFoundError",
     "GoalsResult",
@@ -28,6 +29,10 @@ _GOAL_NOT_FOUND_PREFIXES = ("No tactic goal state at line ", "No command found a
 
 class LeanboostError(Exception):
     """Base exception for leanboost Python client errors."""
+
+
+class ConfigurationError(LeanboostError):
+    """Raised when a project's Lake configuration cannot be read or parsed."""
 
 
 class ClientClosedError(LeanboostError):
@@ -81,11 +86,13 @@ class CheckResult:
     sync_ms: float | None = None
     child_ms: float | None = None
     cold_parent: bool | None = None
+    parent_startup_s: float | None = None
     cached_cmds: int | None = None
     added_cmds: int | None = None
     reused_cmds: int | None = None
     built_imports: tuple[str, ...] = ()
     build_s: float | None = None
+    hint: str | None = None
 
     @property
     def errors(self) -> tuple[Diagnostic, ...]:
@@ -114,6 +121,9 @@ class GoalsResult:
     sync_ms: float | None = None
     target_cached: bool | None = None
     cold_parent: bool | None = None
+    header_errors: tuple[str, ...] = ()
+    built_imports: tuple[str, ...] = ()
+    build_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +150,9 @@ class TacticAttempt:
     sync_ms: float | None = None
     target_cached: bool | None = None
     cold_parent: bool | None = None
+    header_errors: tuple[str, ...] = ()
+    built_imports: tuple[str, ...] = ()
+    build_s: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -263,25 +276,67 @@ def _raise_goal_not_found_if_applicable(raw: dict[str, Any], context: str) -> No
         raise GoalNotFoundError(detail, diagnostics=diags)
 
 
-def _validate_tactic_status_consistency(
-    *, ok: bool, status: str, goals_after: tuple[str, ...], context: str
+def _validate_tactic_attempt_invariants(
+    *,
+    ok: bool,
+    status: str,
+    has_goals_after: bool,
+    goals_after: tuple[str, ...],
+    diagnostics: tuple[Diagnostic, ...],
+    error: str | None,
+    proof_status: str | None,
+    context: str,
 ) -> bool:
-    """Validate `(ok, status, goals_after)` invariants and return whether the goal was proved."""
+    """Validate single-tactic response invariants against `Session.lean` and return `proved`."""
+    has_error_diag = any(d.severity == "error" for d in diagnostics)
+    has_error_msg = bool(error)
+
     if status == "proved":
         if not ok:
             raise MalformedResponseError(f"{context}: contradictory ok=False with status='proved'")
+        if not has_goals_after:
+            raise MalformedResponseError(f"{context}: status='proved' missing 'goals_after'")
         if goals_after:
             raise MalformedResponseError(f"{context}: status='proved' reported remaining goals")
+        if proof_status != "Completed":
+            raise MalformedResponseError(
+                f"{context}: status='proved' requires proof_status='Completed', got {proof_status!r}"
+            )
+        if has_error_msg:
+            raise MalformedResponseError(f"{context}: contradictory error={error!r} with status='proved'")
+        if has_error_diag:
+            raise MalformedResponseError(f"{context}: contradictory error diagnostic with status='proved'")
         return True
+
     if status == "ok":
         if not ok:
             raise MalformedResponseError(f"{context}: contradictory ok=False with status='ok'")
+        if not has_goals_after or not goals_after:
+            raise MalformedResponseError(f"{context}: status='ok' requires non-empty 'goals_after'")
+        if has_error_msg:
+            raise MalformedResponseError(f"{context}: contradictory error={error!r} with status='ok'")
+        if has_error_diag:
+            raise MalformedResponseError(f"{context}: contradictory error diagnostic with status='ok'")
+        if proof_status is not None and proof_status != "":
+            raise MalformedResponseError(
+                f"{context}: unexpected proof_status={proof_status!r} with status='ok'"
+            )
         return False
+
     if status in _FAILING_TACTIC_STATUSES:
         if ok:
             raise MalformedResponseError(f"{context}: contradictory ok=True with status={status!r}")
+        if proof_status == "Completed":
+            raise MalformedResponseError(
+                f"{context}: contradictory proof_status='Completed' with status={status!r}"
+            )
         return False
-    # Unknown status: preserve conservatively, never infer `proved=True`.
+
+    # Unknown status: preserve conservatively, never infer `proved=True`, still reject obvious contradictions.
+    if ok and (has_error_msg or has_error_diag or (proof_status is not None and proof_status != "Completed")):
+        raise MalformedResponseError(
+            f"{context}: contradictory ok=True with error/failure details for status={status!r}"
+        )
     return False
 
 
@@ -327,11 +382,13 @@ def parse_check_result(raw: Any) -> CheckResult:
         sync_ms=_optional_float(obj, "sync_ms", "check"),
         child_ms=_optional_float(obj, "child_ms", "check"),
         cold_parent=_optional_bool(obj, "cold_parent", "check"),
+        parent_startup_s=_optional_float(obj, "parent_startup_s", "check"),
         cached_cmds=_optional_int(obj, "cached_cmds", "check"),
         added_cmds=_optional_int(obj, "added_cmds", "check"),
         reused_cmds=_optional_int(obj, "reused_cmds", "check"),
         built_imports=_optional_str_tuple(obj, "built_imports", "check"),
         build_s=_optional_float(obj, "build_s", "check"),
+        hint=_optional_str(obj, "hint", "check"),
     )
 
 
@@ -375,6 +432,9 @@ def parse_goals_result(raw: Any) -> GoalsResult:
         sync_ms=_optional_float(obj, "sync_ms", "goals"),
         target_cached=_optional_bool(obj, "target_cached", "goals"),
         cold_parent=_optional_bool(obj, "cold_parent", "goals"),
+        header_errors=_optional_str_tuple(obj, "header_errors", "goals"),
+        built_imports=_optional_str_tuple(obj, "built_imports", "goals"),
+        build_s=_optional_float(obj, "build_s", "goals"),
     )
 
 
@@ -390,6 +450,10 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
         raise WorkerError("worker reported header_changed after restart")
 
     ok = _require_bool(obj, "ok", "try_tactic")
+    header_errors = _optional_str_tuple(obj, "header_errors", "try_tactic")
+    built_imports = _optional_str_tuple(obj, "built_imports", "try_tactic")
+    build_s = _optional_float(obj, "build_s", "try_tactic")
+
     if status == "timeout":
         if ok:
             raise MalformedResponseError("try_tactic: contradictory ok=True with status='timeout'")
@@ -405,6 +469,9 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
                 sync_ms=_optional_float(obj, "sync_ms", "try_tactic"),
                 target_cached=_optional_bool(obj, "target_cached", "try_tactic"),
                 cold_parent=_optional_bool(obj, "cold_parent", "try_tactic"),
+                header_errors=header_errors,
+                built_imports=built_imports,
+                build_s=build_s,
             )
         raise RequestTimeoutError(error or "try_tactic request timed out")
 
@@ -418,10 +485,19 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
         raise MalformedResponseError("try_tactic: missing or empty 'status'")
 
     goals_before = _require_str_tuple(obj, "goals_before", "try_tactic")
-    goals_after = _optional_str_tuple(obj, "goals_after", "try_tactic")
+    has_goals_after = "goals_after" in obj and obj["goals_after"] is not None
+    goals_after = _require_str_tuple(obj, "goals_after", "try_tactic") if has_goals_after else ()
     diags = _optional_diagnostics(obj, "try_tactic")
-    proved = _validate_tactic_status_consistency(
-        ok=ok, status=status, goals_after=goals_after, context="try_tactic"
+    proof_status = _optional_str(obj, "proof_status", "try_tactic")
+    proved = _validate_tactic_attempt_invariants(
+        ok=ok,
+        status=status,
+        has_goals_after=has_goals_after,
+        goals_after=goals_after,
+        diagnostics=diags,
+        error=error,
+        proof_status=proof_status,
+        context="try_tactic",
     )
     return TacticAttempt(
         tactic=tactic,
@@ -431,7 +507,7 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
         goals=goals_after,
         diagnostics=diags,
         error=error,
-        proof_status=_optional_str(obj, "proof_status", "try_tactic"),
+        proof_status=proof_status,
         index=None,
         goals_before=goals_before,
         line=_optional_int(obj, "line", "try_tactic"),
@@ -441,6 +517,9 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
         sync_ms=_optional_float(obj, "sync_ms", "try_tactic"),
         target_cached=_optional_bool(obj, "target_cached", "try_tactic"),
         cold_parent=_optional_bool(obj, "cold_parent", "try_tactic"),
+        header_errors=header_errors,
+        built_imports=built_imports,
+        build_s=build_s,
     )
 
 
@@ -479,14 +558,22 @@ def parse_try_many_result(
             raise WorkerError(error)
         raise MalformedResponseError("try_many: empty 'results' list")
 
-    _require_bool(obj, "ok", "try_many")
-    _require_str(obj, "status", "try_many", non_empty=True)
-    goals_before = _optional_str_tuple(obj, "goals_before", "try_many")
+    if error:
+        raise MalformedResponseError(f"try_many: contradictory top-level error={error!r} with non-empty 'results'")
+
+    top_ok = _require_bool(obj, "ok", "try_many")
+    top_status = _require_str(obj, "status", "try_many", non_empty=True)
+    goals_before = _require_str_tuple(obj, "goals_before", "try_many")
+    proved_index = _optional_int(obj, "proved_index", "try_many")
+    proved_tactic = _optional_str(obj, "proved_tactic", "try_many")
     line = _optional_int(obj, "line", "try_many")
     col = _optional_int(obj, "col", "try_many")
     sync_ms = _optional_float(obj, "sync_ms", "try_many")
     target_cached = _optional_bool(obj, "target_cached", "try_many")
     cold_parent = _optional_bool(obj, "cold_parent", "try_many")
+    header_errors = _optional_str_tuple(obj, "header_errors", "try_many")
+    built_imports = _optional_str_tuple(obj, "built_imports", "try_many")
+    build_s = _optional_float(obj, "build_s", "try_many")
 
     n = len(tactics)
     by_index: dict[int, TacticAttempt] = {}
@@ -505,12 +592,20 @@ def parse_try_many_result(
             )
         item_ok = _require_bool(item, "ok", ctx)
         item_status = _require_str(item, "status", ctx, non_empty=True)
-        item_goals = _optional_str_tuple(item, "goals_after", ctx)
+        has_goals_after = "goals_after" in item and item["goals_after"] is not None
+        item_goals = _require_str_tuple(item, "goals_after", ctx) if has_goals_after else ()
         item_diags = _optional_diagnostics(item, ctx)
         item_error = _optional_str(item, "error", ctx)
         item_proof_status = _optional_str(item, "proof_status", ctx)
-        proved = _validate_tactic_status_consistency(
-            ok=item_ok, status=item_status, goals_after=item_goals, context=ctx
+        proved = _validate_tactic_attempt_invariants(
+            ok=item_ok,
+            status=item_status,
+            has_goals_after=has_goals_after,
+            goals_after=item_goals,
+            diagnostics=item_diags,
+            error=item_error,
+            proof_status=item_proof_status,
+            context=ctx,
         )
         by_index[idx] = TacticAttempt(
             tactic=item_tactic,
@@ -530,10 +625,49 @@ def parse_try_many_result(
             sync_ms=sync_ms,
             target_cached=target_cached,
             cold_parent=cold_parent,
+            header_errors=header_errors,
+            built_imports=built_imports,
+            build_s=build_s,
         )
 
     attempts = tuple(by_index[i] for i in sorted(by_index))
-    if len(attempts) < n and not (stop_on_proved and any(a.proved for a in attempts)):
+    any_proved = any(a.proved for a in attempts)
+    if len(attempts) < n and not (stop_on_proved and any_proved):
         missing = [i for i in range(n) if i not in by_index]
         raise MalformedResponseError(f"try_many: incomplete results, missing indices {missing}")
+
+    # Validate aggregate batch fields against `Session.lean`'s `runTryManyChild` protocol.
+    any_ok = any(a.ok for a in attempts)
+    all_timeout = all(a.status == "timeout" for a in attempts)
+    if top_ok != any_ok:
+        raise MalformedResponseError(
+            f"try_many: top-level ok={top_ok} contradicts item outcomes (any_ok={any_ok})"
+        )
+    expected_status = (
+        "proved" if any_proved else "ok" if any_ok else "timeout" if all_timeout else "error"
+    )
+    if top_status != expected_status:
+        raise MalformedResponseError(
+            f"try_many: top-level status={top_status!r} contradicts item outcomes (expected {expected_status!r})"
+        )
+    if any_proved:
+        if proved_index is None or proved_tactic is None:
+            raise MalformedResponseError(
+                "try_many: proved batch must report both 'proved_index' and 'proved_tactic'"
+            )
+        winner = by_index.get(proved_index)
+        if winner is None or not winner.proved:
+            raise MalformedResponseError(
+                f"try_many: proved_index={proved_index} does not refer to a proved attempt"
+            )
+        if proved_tactic != winner.tactic:
+            raise MalformedResponseError(
+                f"try_many: proved_tactic={proved_tactic!r} does not match results[{proved_index}]={winner.tactic!r}"
+            )
+    else:
+        if proved_index is not None or proved_tactic is not None:
+            raise MalformedResponseError(
+                f"try_many: unproved batch reported proved_index={proved_index!r}, proved_tactic={proved_tactic!r}"
+            )
+
     return attempts

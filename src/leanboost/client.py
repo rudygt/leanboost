@@ -7,11 +7,13 @@ import math
 import os
 from pathlib import Path
 import threading
+import tomllib
 from typing import TYPE_CHECKING, Any
 
 from .results import (
     CheckResult,
     ClientClosedError,
+    ConfigurationError,
     GoalsResult,
     LeanboostError,
     RequestError,
@@ -91,6 +93,7 @@ class Client:
         self,
         project: str | os.PathLike[str] | None = None,
         *,
+        strict_config: bool = True,
         max_open: int | None = None,
         replicas: int | None = None,
         lean_options: dict[str, str] | None = None,
@@ -98,7 +101,7 @@ class Client:
         engine: Engine | None = None,
     ) -> None:
         # Lazy imports keep `import leanboost` fast and free of `runpy` warnings for `python -m leanboost.session`.
-        from .session import FileSessionPool
+        from .session import FileSessionPool, LakefileError
         from .toolchain import find_checkout
 
         if project is not None:
@@ -125,7 +128,22 @@ class Client:
         if replicas is not None:
             pool_kwargs["replicas"] = replicas
 
-        self._pool: FileSessionPool = FileSessionPool(**pool_kwargs)
+        try:
+            pool = FileSessionPool(**pool_kwargs)
+        except (LakefileError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigurationError(f"could not read project Lake configuration: {exc}") from exc
+
+        raw_warning = getattr(pool, "lakefile_error", None)
+        config_warning = raw_warning if isinstance(raw_warning, str) and raw_warning else None
+        if config_warning is not None and strict_config:
+            cause = getattr(pool, "_lakefile_exc", None)
+            pool.close()
+            if isinstance(cause, BaseException):
+                raise ConfigurationError(config_warning) from cause
+            raise ConfigurationError(config_warning)
+
+        self._pool: FileSessionPool = pool
+        self._config_warning: str | None = config_warning
         self._lock = threading.Lock()
         self._closed = False
 
@@ -133,6 +151,11 @@ class Client:
     def project(self) -> Path | None:
         """Resolved project root directory, or `None` if no enclosing Lake checkout was found."""
         return self._project
+
+    @property
+    def config_warning(self) -> str | None:
+        """Lake configuration warning when constructed with `strict_config=False`, else `None`."""
+        return self._config_warning
 
     @property
     def closed(self) -> bool:
