@@ -1,0 +1,1076 @@
+"""Tests for the synchronous Python `Client`, result converters, and runnable example."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import leanboost
+from leanboost import (
+    CheckResult,
+    Client,
+    ClientClosedError,
+    Diagnostic,
+    GoalNotFoundError,
+    GoalsResult,
+    LeanboostError,
+    MalformedResponseError,
+    RequestError,
+    RequestTimeoutError,
+    TacticAttempt,
+    WorkerError,
+)
+from leanboost.results import (
+    parse_check_result,
+    parse_diagnostic,
+    parse_goals_result,
+    parse_try_many_result,
+    parse_try_result,
+)
+from leanboost.session import FileSessionPool
+from leanboost.toolchain import find_lean_sysroot, lean_version
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE_SCRIPT = REPO_ROOT / "examples" / "quickstart.py"
+EXAMPLE_LEAN = REPO_ROOT / "examples" / "Example.lean"
+
+
+def _has_lean() -> bool:
+    try:
+        find_lean_sysroot()
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _run_fresh_lean(project: Path, file_path: Path) -> tuple[bool, list[tuple[int, int, str, str]]]:
+    """Run fresh `lake env lean --json` (or `lean --json` if no lakefile) and return `(ok, diags)`."""
+    sysroot = find_lean_sysroot(project)
+    env = os.environ.copy()
+    env["PATH"] = f"{sysroot / 'bin'}:{env.get('PATH', '')}"
+    has_lake = (project / "lakefile.toml").is_file() or (project / "lakefile.lean").is_file()
+    cmd = (
+        [str(sysroot / "bin" / "lake"), "env", "lean", "--json", str(file_path)]
+        if has_lake
+        else [str(sysroot / "bin" / "lean"), "--json", str(file_path)]
+    )
+    proc = subprocess.run(cmd, cwd=project, env=env, capture_output=True, text=True, check=False)
+    diags: list[tuple[int, int, str, str]] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("{"):
+            msg = json.loads(line)
+            diags.append((msg["pos"]["line"], msg["pos"]["column"], msg["severity"], msg["data"].strip()))
+    diags.sort()
+    ok = proc.returncode == 0 and not any(sev == "error" for _, _, sev, _ in diags)
+    return ok, diags
+
+
+def _diag_tuples(diags: tuple[Diagnostic, ...] | list[dict[str, Any]]) -> list[tuple[int, int, str, str]]:
+    out: list[tuple[int, int, str, str]] = []
+    for d in diags:
+        if isinstance(d, Diagnostic):
+            out.append((d.line, d.col, d.severity, d.message))
+        else:
+            out.append((d["line"], d["col"], d["severity"], d["message"]))
+    return sorted(out)
+
+
+# ---------------------------------------------------------------------------
+# Captured real-worker response fixtures (offline contract tests)
+# ---------------------------------------------------------------------------
+
+FIXTURE_CHECK_VALID: dict[str, Any] = {
+    "added_cmds": 0,
+    "cached_cmds": 0,
+    "child_ms": 2.21,
+    "child_steps": 2,
+    "cold_parent": False,
+    "diagnostics": [],
+    "has_errors": False,
+    "native_preloaded": False,
+    "ok": True,
+    "parent_startup_s": 0.0,
+    "rel_path": "Example.lean",
+    "reused_cmds": 0,
+    "sync_ms": 0.2,
+    "wall_ms": 8.5,
+}
+
+FIXTURE_CHECK_WARNING: dict[str, Any] = {
+    **FIXTURE_CHECK_VALID,
+    "cold_parent": True,
+    "diagnostics": [
+        {
+            "col": 0,
+            "end_col": 7,
+            "end_line": 1,
+            "line": 1,
+            "message": "declaration uses `sorry`",
+            "severity": "warning",
+        }
+    ],
+}
+
+FIXTURE_CHECK_INVALID: dict[str, Any] = {
+    **FIXTURE_CHECK_VALID,
+    "ok": False,
+    "has_errors": True,
+    "diagnostics": [
+        {
+            "col": 2,
+            "end_col": 5,
+            "end_line": 2,
+            "line": 2,
+            "message": "Tactic `rfl` failed",
+            "severity": "error",
+        }
+    ],
+}
+
+FIXTURE_CHECK_HEADER_ERR: dict[str, Any] = {
+    "cold_parent": False,
+    "diagnostics": [
+        {
+            "col": 0,
+            "end_col": 0,
+            "end_line": 2,
+            "line": 2,
+            "message": "unexpected end of input; expected identifier",
+            "severity": "error",
+        }
+    ],
+    "has_errors": True,
+    "native_preloaded": False,
+    "ok": False,
+    "parent_startup_s": 0.0,
+    "rel_path": "Example.lean",
+    "wall_ms": 2.1,
+}
+
+FIXTURE_GOALS_OK: dict[str, Any] = {
+    "added_cmds": 0,
+    "cached_cmds": 1,
+    "col": 2,
+    "cold_parent": False,
+    "elab_ms": 0.91,
+    "end_col": 7,
+    "end_line": 2,
+    "goals_after": [],
+    "goals_before": ["n : Nat\n⊢ n = n"],
+    "is_sorry": True,
+    "line": 2,
+    "ok": True,
+    "rel_path": "Example.lean",
+    "reused_cmds": 0,
+    "sync_ms": 0.02,
+    "tactic": "sorry",
+    "target_cached": False,
+    "wall_ms": 8.1,
+}
+
+FIXTURE_TRY_PROVED: dict[str, Any] = {
+    "added_cmds": 0,
+    "cached_cmds": 1,
+    "col": 2,
+    "cold_parent": False,
+    "diagnostics": [],
+    "elab_ms": 0.86,
+    "goals_after": [],
+    "goals_before": ["n : Nat\n⊢ n = n"],
+    "line": 2,
+    "ok": True,
+    "proof_status": "Completed",
+    "rel_path": "Example.lean",
+    "reused_cmds": 0,
+    "status": "proved",
+    "sync_ms": 0.01,
+    "target_cached": True,
+    "wall_ms": 6.1,
+}
+
+FIXTURE_TRY_MANY_MIXED: dict[str, Any] = {
+    "added_cmds": 0,
+    "cached_cmds": 1,
+    "col": 2,
+    "cold_parent": False,
+    "elab_ms": 310.0,
+    "goals_before": ["n : Nat\n⊢ n = n"],
+    "line": 2,
+    "ok": True,
+    "proved_index": 0,
+    "proved_tactic": "rfl",
+    "rel_path": "Example.lean",
+    "results": [
+        {"diagnostics": [], "elab_ms": 1.0, "goals_after": [], "index": 0, "ok": True, "proof_status": "Completed", "status": "proved", "tactic": "rfl"},
+        {
+            "diagnostics": [{"col": 2, "end_col": 13, "end_line": 2, "line": 2, "message": "Type mismatch", "severity": "error"}],
+            "elab_ms": 1.5,
+            "index": 1,
+            "ok": False,
+            "status": "error",
+            "tactic": "exact False",
+        },
+        {"diagnostics": [], "elab_ms": 1.7, "goals_after": ["n : Nat\nh : n = n\n⊢ n = n"], "index": 2, "ok": True, "status": "ok", "tactic": "have h : n = n := rfl"},
+        {"diagnostics": [], "elab_ms": 1.1, "goals_after": [], "index": 3, "ok": True, "proof_status": "Completed", "status": "proved", "tactic": "rfl"},
+        {"elab_ms": 300.4, "error": "Tactic timed out after 300 ms", "index": 4, "ok": False, "status": "timeout", "tactic": "sleep 5000"},
+    ],
+    "reused_cmds": 0,
+    "status": "proved",
+    "sync_ms": 0.01,
+    "target_cached": True,
+    "wall_ms": 314.0,
+}
+
+
+class TestResultsConversion(unittest.TestCase):
+    """Offline contract tests for worker response parsing (no Lean required)."""
+
+    def test_check_valid_warning_invalid_and_header_error(self) -> None:
+        self.assertIs(leanboost.Client, Client)
+        self.assertTrue(issubclass(ClientClosedError, LeanboostError))
+        self.assertTrue(issubclass(RequestError, LeanboostError))
+        self.assertTrue(issubclass(RequestTimeoutError, (RequestError, TimeoutError)))
+        self.assertTrue(issubclass(WorkerError, RequestError))
+        self.assertTrue(issubclass(MalformedResponseError, RequestError))
+        self.assertTrue(issubclass(GoalNotFoundError, RequestError))
+
+        r_ok = parse_check_result(FIXTURE_CHECK_VALID)
+        self.assertIsInstance(r_ok, CheckResult)
+        self.assertEqual(r_ok.ok, True)
+        self.assertEqual(r_ok.diagnostics, ())
+        self.assertEqual(r_ok.errors, ())
+        self.assertEqual(r_ok.warnings, ())
+        self.assertEqual(r_ok.path, "Example.lean")
+        self.assertEqual(r_ok.wall_ms, 8.5)
+        self.assertEqual(r_ok.child_ms, 2.21)
+        self.assertEqual(r_ok.sync_ms, 0.2)
+
+        r_warn = parse_check_result(FIXTURE_CHECK_WARNING)
+        self.assertTrue(r_warn.ok)
+        self.assertEqual(len(r_warn.warnings), 1)
+        self.assertEqual(r_warn.errors, ())
+        self.assertEqual(r_warn.diagnostics[0].line, 1)
+        self.assertEqual(r_warn.diagnostics[0].col, 0)
+        self.assertEqual(r_warn.diagnostics[0].end_col, 7)
+
+        r_err = parse_check_result(FIXTURE_CHECK_INVALID)
+        self.assertFalse(r_err.ok)
+        self.assertEqual(len(r_err.errors), 1)
+        self.assertEqual(r_err.errors[0].line, 2)
+        self.assertEqual(r_err.errors[0].col, 2)
+
+        r_hdr = parse_check_result(FIXTURE_CHECK_HEADER_ERR)
+        self.assertFalse(r_hdr.ok)
+        self.assertEqual(len(r_hdr.errors), 1)
+
+    def test_check_failures_and_malformed_payloads(self) -> None:
+        with self.assertRaises(RequestTimeoutError):
+            parse_check_result({"ok": False, "status": "timeout", "error": "Timed out after 0.3s", "wall_ms": 300.0})
+
+        with self.assertRaises(WorkerError):
+            parse_check_result({"ok": False, "status": "crash", "error": "Worker child exited without response"})
+
+        with self.assertRaises(WorkerError):
+            parse_check_result({"ok": False, "header_changed": True})
+
+        # Lake import build failure carries both `error` and a synthetic `diagnostics` list.
+        with self.assertRaisesRegex(WorkerError, "lake build"):
+            parse_check_result(
+                {
+                    "ok": False,
+                    "error": "imported module Dep was edited, and `lake build Dep` failed:\nboom",
+                    "diagnostics": [{"severity": "error", "message": "boom", "line": 1, "col": 0}],
+                }
+            )
+
+        for bad in (
+            "not a dict",
+            {},
+            {"ok": True},  # missing diagnostics
+            {"diagnostics": []},  # missing ok
+            {"ok": "yes", "diagnostics": []},
+            {"ok": True, "has_errors": True, "diagnostics": []},
+            {"ok": True, "diagnostics": [{"severity": "error", "line": 1, "col": 0, "message": "boom"}]},
+            {"ok": False, "diagnostics": []},  # ok=False without error diagnostic or error
+            {"ok": True, "diagnostics": [{"severity": "warning", "line": True, "col": 0, "message": "x"}]},
+            {"ok": True, "diagnostics": [], "wall_ms": float("nan")},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MalformedResponseError):
+                    parse_check_result(bad)
+
+    def test_goals_valid_empty_unavailable_and_failures(self) -> None:
+        g = parse_goals_result(FIXTURE_GOALS_OK)
+        self.assertIsInstance(g, GoalsResult)
+        self.assertEqual(g.goals, ("n : Nat\n⊢ n = n",))
+        self.assertEqual(g.goals_after, ())
+        self.assertEqual((g.line, g.col, g.end_line, g.end_col), (2, 2, 2, 7))
+        self.assertEqual(g.tactic, "sorry")
+        self.assertTrue(g.is_sorry)
+        self.assertEqual(g.elab_ms, 0.91)
+
+        # Empty successful goal list is distinct from unavailable goal.
+        g_empty = parse_goals_result({**FIXTURE_GOALS_OK, "goals_before": []})
+        self.assertEqual(g_empty.goals, ())
+
+        with self.assertRaises(GoalNotFoundError) as ctx1:
+            parse_goals_result(
+                {
+                    "ok": False,
+                    "cmd_start_line": 1,
+                    "cmd_end_line": 2,
+                    "error": "No tactic goal state at line 1 (command spans lines 1-2)",
+                    "diagnostics": [{"severity": "warning", "line": 1, "col": 0, "message": "note"}],
+                }
+            )
+        self.assertEqual(len(ctx1.exception.diagnostics), 1)
+
+        with self.assertRaises(GoalNotFoundError):
+            parse_goals_result({"ok": False, "status": "error", "error": "No command found at line 99"})
+
+        with self.assertRaises(GoalNotFoundError) as ctx_hdr:
+            parse_goals_result(FIXTURE_CHECK_HEADER_ERR)
+        self.assertEqual(len(ctx_hdr.exception.diagnostics), 1)
+
+        with self.assertRaises(RequestTimeoutError):
+            parse_goals_result({"ok": False, "status": "timeout", "error": "session worker parent did not answer within 0.3s"})
+
+        with self.assertRaises(WorkerError):
+            parse_goals_result({"ok": False, "error": "fork() failed"})
+
+        with self.assertRaises(MalformedResponseError):
+            parse_goals_result({"ok": True})  # missing goals_before
+
+        with self.assertRaises(MalformedResponseError):
+            parse_goals_result({"ok": False})  # missing error
+
+    def test_try_tactic_outcomes_timeouts_and_invariants(self) -> None:
+        proved = parse_try_result(FIXTURE_TRY_PROVED, "rfl")
+        self.assertIsInstance(proved, TacticAttempt)
+        self.assertTrue(proved.ok)
+        self.assertTrue(proved.proved)
+        self.assertEqual(proved.status, "proved")
+        self.assertEqual(proved.tactic, "rfl")
+        self.assertEqual(proved.goals, ())
+        self.assertIsNone(proved.index)
+        self.assertEqual(proved.proof_status, "Completed")
+
+        partial = parse_try_result(
+            {**FIXTURE_TRY_PROVED, "status": "ok", "goals_after": ["⊢ True"], "proof_status": None},
+            "have h : True := trivial",
+        )
+        self.assertTrue(partial.ok)
+        self.assertFalse(partial.proved)
+        self.assertEqual(partial.status, "ok")
+        self.assertEqual(partial.goals, ("⊢ True",))
+
+        sorry_rej = parse_try_result(
+            {
+                "ok": False,
+                "status": "error",
+                "proof_status": "proof contains sorry",
+                "goals_after": [],
+                "goals_before": ["⊢ n = n"],
+                "diagnostics": [],
+                "line": 2,
+                "col": 2,
+                "elab_ms": 0.35,
+            },
+            "sorry",
+        )
+        self.assertFalse(sorry_rej.ok)
+        self.assertFalse(sorry_rej.proved)
+        self.assertEqual(sorry_rej.status, "error")
+        self.assertEqual(sorry_rej.proof_status, "proof contains sorry")
+
+        parse_err = parse_try_result(
+            {"ok": False, "status": "error", "error": "<try>:1:7: unexpected end of input", "goals_before": ["⊢ True"], "line": 2},
+            "exact (",
+        )
+        self.assertFalse(parse_err.ok)
+        self.assertEqual(parse_err.status, "error")
+        self.assertIn("unexpected end of input", parse_err.error or "")
+
+        # Forked tactic child timeout -> attempt outcome with status="timeout".
+        tac_to = parse_try_result(
+            {"ok": False, "status": "timeout", "error": "Timed out after 0.3s", "wall_ms": 305.0},
+            "sleep 5000",
+        )
+        self.assertFalse(tac_to.ok)
+        self.assertFalse(tac_to.proved)
+        self.assertEqual(tac_to.status, "timeout")
+        self.assertEqual(tac_to.wall_ms, 305.0)
+
+        # Parent / socket / VM timeout -> RequestTimeoutError (whole-request timeout).
+        for msg in (
+            "session worker parent did not answer within 0.3s",
+            "Socket worker did not answer within 0.3s",
+            "Firecracker clone timed out after 0.3s",
+        ):
+            with self.subTest(msg=msg):
+                with self.assertRaises(RequestTimeoutError):
+                    parse_try_result({"ok": False, "status": "timeout", "error": msg, "wall_ms": 310.0}, "rfl")
+
+        # Unknown status preserved conservatively without inferring proved.
+        unknown = parse_try_result(
+            {"ok": True, "status": "experimental_hint", "goals_before": ["⊢ True"], "line": 2},
+            "rfl",
+        )
+        self.assertEqual(unknown.status, "experimental_hint")
+        self.assertTrue(unknown.ok)
+        self.assertFalse(unknown.proved)
+
+        with self.assertRaises(GoalNotFoundError):
+            parse_try_result({"ok": False, "status": "error", "error": "No tactic goal state at line 1"}, "rfl")
+
+        with self.assertRaises(WorkerError):
+            parse_try_result({"ok": False, "status": "crash", "error": "crashed"}, "rfl")
+
+        # Contradictory responses raise MalformedResponseError.
+        for bad in (
+            {**FIXTURE_TRY_PROVED, "ok": False},
+            {**FIXTURE_TRY_PROVED, "goals_after": ["⊢ False"]},
+            {"ok": True, "status": "error", "goals_before": ["⊢ True"], "line": 2},
+            {"ok": True, "status": "timeout", "error": "Timed out after 0.3s"},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MalformedResponseError):
+                    parse_try_result(bad, "rfl")
+
+    def test_try_many_ordering_duplicates_timeouts_early_stop_and_incomplete(self) -> None:
+        tactics = ["rfl", "exact False", "have h : n = n := rfl", "rfl", "sleep 5000"]
+        # Reverse raw order to verify correlation & sorting by original `index`.
+        shuffled = dict(FIXTURE_TRY_MANY_MIXED, results=list(reversed(FIXTURE_TRY_MANY_MIXED["results"])))
+        attempts = parse_try_many_result(shuffled, tactics, stop_on_proved=False)
+        self.assertEqual([a.index for a in attempts], [0, 1, 2, 3, 4])
+        self.assertEqual([a.tactic for a in attempts], tactics)
+        self.assertEqual([a.status for a in attempts], ["proved", "error", "ok", "proved", "timeout"])
+        self.assertEqual([a.proved for a in attempts], [True, False, False, True, False])
+        self.assertEqual(attempts[2].goals, ("n : Nat\nh : n = n\n⊢ n = n",))
+        self.assertEqual(len(attempts[1].diagnostics), 1)
+        self.assertEqual(attempts[4].error, "Tactic timed out after 300 ms")
+
+        # All tactics timed out (top-level status="timeout" WITH results) -> per-tactic timeout outcomes.
+        all_to = parse_try_many_result(
+            {
+                "ok": False,
+                "status": "timeout",
+                "goals_before": ["⊢ True"],
+                "results": [{"index": 0, "tactic": "sleep 5000", "ok": False, "status": "timeout", "error": "Tactic timed out after 300 ms"}],
+            },
+            ["sleep 5000"],
+            stop_on_proved=False,
+        )
+        self.assertEqual(len(all_to), 1)
+        self.assertEqual(all_to[0].status, "timeout")
+
+        # Whole-request outer timeout (status="timeout" WITHOUT results) -> RequestTimeoutError.
+        with self.assertRaises(RequestTimeoutError):
+            parse_try_many_result({"ok": False, "status": "timeout", "error": "Timed out after 10.0s"}, ["rfl"], stop_on_proved=True)
+
+        with self.assertRaises(RequestTimeoutError):
+            parse_try_many_result({"ok": False, "status": "timeout", "results": [], "error": "Timed out after 10.0s"}, ["rfl"], stop_on_proved=True)
+
+        # Early stop: if a worker omits skipped indices after a proved attempt, preserve actual results without fabricating.
+        partial_stop = parse_try_many_result(
+            {
+                "ok": True,
+                "status": "proved",
+                "goals_before": ["⊢ True"],
+                "results": [{"index": 0, "tactic": "trivial", "ok": True, "status": "proved", "goals_after": []}],
+            },
+            ["trivial", "simp"],
+            stop_on_proved=True,
+        )
+        self.assertEqual(len(partial_stop), 1)
+        self.assertEqual(partial_stop[0].index, 0)
+        self.assertTrue(partial_stop[0].proved)
+
+        # Missing index when stop_on_proved=False (or when nothing proved) -> MalformedResponseError.
+        with self.assertRaisesRegex(MalformedResponseError, "missing indices"):
+            parse_try_many_result(
+                {
+                    "ok": True,
+                    "status": "proved",
+                    "goals_before": ["⊢ True"],
+                    "results": [{"index": 0, "tactic": "trivial", "ok": True, "status": "proved", "goals_after": []}],
+                },
+                ["trivial", "simp"],
+                stop_on_proved=False,
+            )
+
+        with self.assertRaisesRegex(MalformedResponseError, "missing indices"):
+            parse_try_many_result(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "goals_before": ["⊢ True"],
+                    "results": [{"index": 0, "tactic": "rfl", "ok": False, "status": "error"}],
+                },
+                ["rfl", "simp"],
+                stop_on_proved=True,
+            )
+
+        # Empty results, duplicate index, out-of-range index, tactic mismatch -> MalformedResponseError.
+        for bad in (
+            {"ok": True, "status": "proved", "results": []},
+            {"ok": False, "status": "error", "results": [{"index": 0, "tactic": "rfl", "ok": False, "status": "error"}, {"index": 0, "tactic": "rfl", "ok": False, "status": "error"}]},
+            {"ok": False, "status": "error", "results": [{"index": 5, "tactic": "rfl", "ok": False, "status": "error"}]},
+            {"ok": False, "status": "error", "results": [{"index": 0, "tactic": "wrong", "ok": False, "status": "error"}]},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(MalformedResponseError):
+                    parse_try_many_result(bad, ["rfl"], stop_on_proved=False)
+
+        with self.assertRaises(GoalNotFoundError):
+            parse_try_many_result(
+                {"ok": False, "status": "error", "error": "No tactic goal state at line 1", "results": []},
+                ["rfl"],
+                stop_on_proved=True,
+            )
+
+    def test_parse_diagnostic_rejects_bad_types(self) -> None:
+        with self.assertRaises(MalformedResponseError):
+            parse_diagnostic({"severity": "", "line": 1, "col": 0, "message": "x"})
+        with self.assertRaises(MalformedResponseError):
+            parse_diagnostic({"severity": "error", "line": 1, "col": False, "message": "x"})
+
+
+class TestClientUnitAndLifecycle(unittest.TestCase):
+    """Offline tests for Client imports, path resolution, lifecycle, and error wrapping."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leanboost-client-unit-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.proj = self.tmp / "proj"
+        self.proj.mkdir()
+        self.other = self.tmp / "other"
+        self.other.mkdir()
+
+    def test_package_import_has_no_session_side_effects_or_runpy_warnings(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+        p1 = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error",
+                "-c",
+                "import sys, leanboost; assert 'leanboost.session' not in sys.modules; assert 'Client' in leanboost.__all__",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+
+        for mod in ("leanboost.session", "leanboost.lemmas"):
+            p = subprocess.run(
+                [sys.executable, "-W", "error", "-m", mod, "--help"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(p.returncode, 0, (mod, p.stderr))
+
+    def test_project_resolution_relative_paths_and_unchanged_cwd(self) -> None:
+        fake_pool = MagicMock()
+        fake_pool.check.return_value = FIXTURE_CHECK_VALID
+        old_cwd = Path.cwd()
+        os.chdir(self.other)
+        try:
+            with patch("leanboost.session.FileSessionPool", return_value=fake_pool) as pool_cls:
+                with Client(project=str(self.proj)) as lean:
+                    self.assertEqual(lean.project, self.proj.resolve())
+                    self.assertEqual(Path.cwd(), self.other.resolve())
+                    lean.check("Sub/Foo.lean", text="")
+                    # Changing cwd after Client creation still resolves against `project`.
+                    os.chdir(self.tmp)
+                    lean.check(Path("Bar.lean"), text="")
+                    self.assertEqual(Path.cwd(), self.tmp.resolve())
+        finally:
+            os.chdir(old_cwd)
+
+        pool_cls.assert_called_once()
+        self.assertEqual(pool_cls.call_args.kwargs["root"], self.proj.resolve())
+        first_call, second_call = fake_pool.check.call_args_list
+        self.assertEqual(first_call.args[0], (self.proj / "Sub" / "Foo.lean").resolve())
+        self.assertEqual(first_call.kwargs, {"timeout": 300.0, "text": ""})
+        self.assertEqual(second_call.args[0], (self.proj / "Bar.lean").resolve())
+        self.assertEqual(second_call.kwargs, {"timeout": 300.0, "text": ""})
+
+    def test_default_project_discovers_enclosing_checkout(self) -> None:
+        (self.proj / "lean-toolchain").write_text("leanprover/lean4:v4.0.0\n", encoding="utf-8")
+        (self.proj / ".lake").mkdir()
+        sub = self.proj / "Sub"
+        sub.mkdir()
+        fake_pool = MagicMock()
+        fake_pool.check.return_value = FIXTURE_CHECK_VALID
+        old_cwd = Path.cwd()
+        os.chdir(sub)
+        try:
+            with patch("leanboost.session.FileSessionPool", return_value=fake_pool) as pool_cls:
+                with Client() as lean:
+                    self.assertEqual(lean.project, self.proj.resolve())
+                    lean.check("Sub/Foo.lean", text="")
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(pool_cls.call_args.kwargs["root"], self.proj.resolve())
+        self.assertEqual(fake_pool.check.call_args.args[0], (self.proj / "Sub" / "Foo.lean").resolve())
+
+    def test_invalid_project_and_argument_validation(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            Client(project=self.tmp / "nonexistent")
+        file_as_proj = self.tmp / "not_a_dir.lean"
+        file_as_proj.write_text("", encoding="utf-8")
+        with self.assertRaises(NotADirectoryError):
+            Client(project=file_as_proj)
+
+        fake_pool = MagicMock()
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
+            with Client(project=self.proj) as lean:
+                with self.assertRaises(ValueError):
+                    lean.check("A.lean", timeout=0)
+                with self.assertRaises(TypeError):
+                    lean.check("A.lean", timeout=True)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    lean.check("A.lean", text=123)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    lean.goals("A.lean", line=0)
+                with self.assertRaises(ValueError):
+                    lean.goals("A.lean", line=1, col=-1)
+                with self.assertRaises(TypeError):
+                    lean.try_tactic("A.lean", line=1, tactic=123)  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    lean.try_many("A.lean", line=1, tactics="rfl")
+                with self.assertRaises(ValueError):
+                    lean.try_many("A.lean", line=1, tactics=[])
+                with self.assertRaises(ValueError):
+                    lean.try_many("A.lean", line=1, tactics=["rfl"], max_parallel=0)
+
+    def test_lifecycle_close_once_exception_cleanup_and_use_after_close(self) -> None:
+        fake_pool = MagicMock()
+        fake_pool.check.return_value = FIXTURE_CHECK_VALID
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
+            lean = Client(project=self.proj)
+            lean.check("A.lean")
+            lean.check("A.lean")
+            self.assertFalse(lean.closed)
+            lean.close()
+            self.assertTrue(lean.closed)
+            lean.close()  # harmless repeat
+            fake_pool.close.assert_called_once()
+
+            with self.assertRaises(ClientClosedError):
+                lean.check("A.lean")
+            with self.assertRaises(ClientClosedError):
+                lean.goals("A.lean", 1)
+            with self.assertRaises(ClientClosedError):
+                lean.try_tactic("A.lean", 1, "rfl")
+            with self.assertRaises(ClientClosedError):
+                lean.try_many("A.lean", 1, ["rfl"])
+            with self.assertRaises(ClientClosedError):
+                with lean:
+                    pass
+
+        # Exception inside `with` still closes pool exactly once and propagates original error.
+        fake_pool2 = MagicMock()
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool2):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with Client(project=self.proj) as lean2:
+                    raise RuntimeError("boom")
+            self.assertTrue(lean2.closed)
+            fake_pool2.close.assert_called_once()
+
+    def test_pool_exception_wrapping_preserves_causes(self) -> None:
+        fake_pool = MagicMock()
+        with patch("leanboost.session.FileSessionPool", return_value=fake_pool):
+            with Client(project=self.proj) as lean:
+                fake_pool.check.side_effect = TimeoutError("inner timeout")
+                with self.assertRaises(RequestTimeoutError) as ctx_to:
+                    lean.check("A.lean")
+                self.assertIsInstance(ctx_to.exception.__cause__, TimeoutError)
+
+                fake_pool.check.side_effect = FileNotFoundError("no file")
+                with self.assertRaises(RequestError) as ctx_fnf:
+                    lean.check("A.lean")
+                self.assertIsInstance(ctx_fnf.exception.__cause__, FileNotFoundError)
+
+                fake_pool.check.side_effect = RuntimeError("worker died")
+                with self.assertRaises(WorkerError) as ctx_rt:
+                    lean.check("A.lean")
+                self.assertIsInstance(ctx_rt.exception.__cause__, RuntimeError)
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestClientWithLean(unittest.TestCase):
+    """Real-worker integration tests covering parity, overlays, tactics, timeouts, and example."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="leanboost-client-lean-"))
+        cls.project = cls.tmp / "proj"
+        (cls.project / ".lake").mkdir(parents=True)
+        (cls.project / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        cls.other_cwd = cls.tmp / "elsewhere"
+        cls.other_cwd.mkdir()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_verdict_and_diagnostic_parity_with_pool_and_fresh_lean(self) -> None:
+        cases = {
+            "Valid.lean": "theorem ok_thm (n : Nat) : n + 0 = n := Nat.add_zero n\n",
+            "WarnOnly.lean": "example (n : Nat) : n = n := by\n  sorry\n\n#check Nat\n",
+            "Invalid.lean": "theorem bad_thm (n : Nat) : n = n + 1 := by\n  rfl\n",
+        }
+        pool = FileSessionPool(root=self.project, max_open=2, lean_options={})
+        self.addCleanup(pool.close)
+        with Client(project=self.project, lean_options={}) as lean:
+            for name, src in cases.items():
+                with self.subTest(name=name):
+                    f = self.project / name
+                    f.write_text(src, encoding="utf-8")
+                    res = lean.check(name)
+                    pool_res = pool.check(f)
+                    fresh_ok, fresh_diags = _run_fresh_lean(self.project, f)
+
+                    self.assertEqual(res.ok, pool_res["ok"])
+                    self.assertEqual(res.ok, fresh_ok)
+                    self.assertEqual(_diag_tuples(res.diagnostics), _diag_tuples(pool_res["diagnostics"]))
+                    self.assertEqual(_diag_tuples(res.diagnostics), fresh_diags)
+
+            # Warm reuse on repeated check.
+            warm = lean.check("Valid.lean")
+            self.assertTrue(warm.ok)
+            self.assertFalse(warm.cold_parent)
+
+    def test_proved_refers_only_to_probed_goal_when_later_decl_is_broken(self) -> None:
+        f = self.project / "TwoDecls.lean"
+        src = (
+            "theorem first (n : Nat) : n = n := by\n"
+            "  sorry\n\n"
+            "theorem broken_after : (1 : Nat) = 2 := by\n"
+            "  rfl\n"
+        )
+        f.write_text(src, encoding="utf-8")
+        with Client(project=self.project, lean_options={}) as lean:
+            attempt = lean.try_tactic("TwoDecls.lean", line=2, tactic="rfl")
+            self.assertTrue(attempt.proved)
+            self.assertEqual(attempt.status, "proved")
+
+            candidate = src.replace("  sorry", "  rfl", 1)
+            checked = lean.check("TwoDecls.lean", text=candidate)
+            self.assertFalse(checked.ok)
+            self.assertTrue(any(d.line == 5 and d.severity == "error" for d in checked.diagnostics), checked)
+
+    def test_overlay_cycle_empty_text_other_cwd_and_autofix_env_never_write_disk(self) -> None:
+        f = self.project / "OverlayCycle.lean"
+        # Contains an autofixable warning (`unused simp arg`) plus a `sorry`.
+        saved = (
+            "theorem uses (n : Nat) : n + 0 = n := by\n"
+            "  simp only [Nat.add_zero, Nat.mul_one]\n\n"
+            "example (n : Nat) : n = n := by\n"
+            "  sorry\n"
+        )
+        f.write_text(saved, encoding="utf-8")
+        raw_bytes = f.read_bytes()
+        mtime_before = f.stat().st_mtime_ns
+
+        old_cwd = Path.cwd()
+        os.chdir(self.other_cwd)
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "LEANBOOST_CHECK_FIX": "1",
+                    "LEANBOOST_SESSION_NO_START": "1",
+                    "LEANBOOST_SESSION_DIR": str(self.tmp / "no-daemon-here"),
+                },
+            ):
+                with Client(project=self.project, lean_options={}) as lean:
+                    # 1. Saved text (passes with warnings, never autofixed on disk)
+                    r_saved1 = lean.check("OverlayCycle.lean")
+                    self.assertTrue(r_saved1.ok)
+                    self.assertTrue(r_saved1.warnings)
+
+                    # 2. Good overlay
+                    r_good = lean.check("OverlayCycle.lean", text="theorem clean (n : Nat) : n = n := rfl\n")
+                    self.assertTrue(r_good.ok)
+                    self.assertEqual(r_good.diagnostics, ())
+
+                    # 3. Bad overlay
+                    r_bad = lean.check("OverlayCycle.lean", text="theorem bad : 1 = 2 := rfl\n")
+                    self.assertFalse(r_bad.ok)
+                    self.assertTrue(r_bad.errors)
+
+                    # 4. Empty overlay `""` (must override disk, not fall back to disk)
+                    r_empty = lean.check("OverlayCycle.lean", text="")
+                    self.assertTrue(r_empty.ok)
+                    self.assertEqual(r_empty.diagnostics, ())
+
+                    # 5. Saved text again
+                    r_saved2 = lean.check("OverlayCycle.lean")
+                    self.assertTrue(r_saved2.ok)
+                    self.assertEqual(_diag_tuples(r_saved2.diagnostics), _diag_tuples(r_saved1.diagnostics))
+
+                    self.assertEqual(Path.cwd(), self.other_cwd.resolve())
+        finally:
+            os.chdir(old_cwd)
+
+        self.assertEqual(f.read_bytes(), raw_bytes)
+        self.assertEqual(f.stat().st_mtime_ns, mtime_before)
+
+    def test_goals_tactics_duplicates_early_stop_timeouts_and_recovery(self) -> None:
+        f = self.project / "Tactics.lean"
+        src = (
+            "theorem term_only : True := trivial\n\n"
+            "example (n : Nat) : n = n := by\n"
+            "  sorry\n"
+        )
+        f.write_text(src, encoding="utf-8")
+
+        with Client(project=self.project, lean_options={}) as lean:
+            # Unavailable goals raise GoalNotFoundError.
+            with self.assertRaises(GoalNotFoundError):
+                lean.goals("Tactics.lean", line=1)
+            with self.assertRaises(GoalNotFoundError):
+                lean.goals("Tactics.lean", line=99)
+
+            g = lean.goals("Tactics.lean", line=4)
+            self.assertEqual(g.goals, ("n : Nat\n⊢ n = n",))
+            self.assertEqual(g.line, 4)
+            self.assertEqual(g.col, 2)
+            self.assertTrue(g.is_sorry)
+
+            # Successful, partial, failing, parse-error, sorry, and timed-out single tactics.
+            a_ok = lean.try_tactic("Tactics.lean", line=4, tactic="rfl")
+            self.assertTrue(a_ok.proved)
+            self.assertEqual(a_ok.status, "proved")
+            self.assertEqual(a_ok.goals, ())
+
+            a_part = lean.try_tactic("Tactics.lean", line=4, tactic="have h : n = n := rfl")
+            self.assertTrue(a_part.ok)
+            self.assertFalse(a_part.proved)
+            self.assertEqual(a_part.status, "ok")
+            self.assertEqual(len(a_part.goals), 1)
+            self.assertIn("h : n = n", a_part.goals[0])
+
+            a_fail = lean.try_tactic("Tactics.lean", line=4, tactic="exact False")
+            self.assertFalse(a_fail.ok)
+            self.assertFalse(a_fail.proved)
+            self.assertEqual(a_fail.status, "error")
+            self.assertTrue(a_fail.diagnostics)
+
+            a_parse = lean.try_tactic("Tactics.lean", line=4, tactic="exact (")
+            self.assertFalse(a_parse.ok)
+            self.assertEqual(a_parse.status, "error")
+            self.assertTrue(a_parse.error)
+
+            a_sorry = lean.try_tactic("Tactics.lean", line=4, tactic="sorry")
+            self.assertFalse(a_sorry.ok)
+            self.assertFalse(a_sorry.proved)
+            self.assertEqual(a_sorry.status, "error")
+            self.assertIn("sorry", a_sorry.proof_status or "")
+
+            a_to = lean.try_tactic("Tactics.lean", line=4, tactic="sleep 5000", timeout=0.3)
+            self.assertFalse(a_to.ok)
+            self.assertFalse(a_to.proved)
+            self.assertEqual(a_to.status, "timeout")
+
+            # Duplicates + mixed outcomes + per-tactic timeout in try_many.
+            proposals = ["exact False", "rfl", "have h : n = n := rfl", "rfl", "sleep 5000"]
+            attempts = lean.try_many(
+                "Tactics.lean",
+                line=4,
+                tactics=proposals,
+                timeout=0.3,
+                stop_on_proved=False,
+                max_parallel=4,
+            )
+            self.assertEqual([a.index for a in attempts], [0, 1, 2, 3, 4])
+            self.assertEqual([a.tactic for a in attempts], proposals)
+            self.assertEqual([a.status for a in attempts], ["error", "proved", "ok", "proved", "timeout"])
+
+            # Early stop cancels remaining work once a proof succeeds.
+            stopped = lean.try_many(
+                "Tactics.lean",
+                line=4,
+                tactics=["rfl", "sleep 5000", "exact False"],
+                timeout=1.0,
+                stop_on_proved=True,
+                max_parallel=1,
+            )
+            self.assertEqual(stopped[0].index, 0)
+            self.assertTrue(stopped[0].proved)
+            self.assertTrue(all(a.status == "cancelled" for a in stopped[1:]), stopped)
+
+            # Whole-request check timeout raises RequestTimeoutError, and client recovers cleanly afterwards.
+            with self.assertRaises(RequestTimeoutError):
+                lean.check(
+                    "Tactics.lean",
+                    text="theorem slow : True := by\n  sleep 5000\n  trivial\n",
+                    timeout=0.3,
+                )
+
+            # Whole-request parent timeout in try_tactic raises RequestTimeoutError, and client recovers cleanly.
+            slow_prefix = "theorem slow : True := by\n  sleep 5000\n  trivial\n\nexample : True := by\n  sorry\n"
+            with self.assertRaises(RequestTimeoutError):
+                lean.try_tactic("Tactics.lean", line=6, tactic="trivial", text=slow_prefix, timeout=0.3)
+
+            # Subsequent request after timeouts still works on the same client.
+            recovered = lean.check("Tactics.lean")
+            self.assertTrue(recovered.ok)
+
+    def test_overlay_changing_imports_uses_built_local_module(self) -> None:
+        proj = Path(tempfile.mkdtemp(prefix="leanboost-client-imports-"))
+        self.addCleanup(shutil.rmtree, proj, True)
+        (proj / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (proj / "lakefile.toml").write_text('name = "clientdemo"\n\n[[lean_lib]]\nname = "Dep"\n', encoding="utf-8")
+        (proj / "Dep.lean").write_text("def depVal : Nat := 7\n", encoding="utf-8")
+        main_file = proj / "Main.lean"
+        disk_src = "theorem plain : True := trivial\n"
+        main_file.write_text(disk_src, encoding="utf-8")
+
+        with Client(project=proj, lean_options={}) as lean:
+            self.assertTrue(lean.check("Main.lean").ok)
+            res = lean.check("Main.lean", text="import Dep\n\ntheorem usesDep : depVal = 7 := rfl\n")
+            self.assertTrue(res.ok, res)
+        self.assertEqual(main_file.read_text(encoding="utf-8"), disk_src)
+
+    def test_runnable_example_and_fresh_lake_env_lean_comparison(self) -> None:
+        work = Path(tempfile.mkdtemp(prefix="leanboost-example-run-"))
+        self.addCleanup(shutil.rmtree, work, True)
+        (work / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (work / "lakefile.toml").write_text('name = "exdemo"\n', encoding="utf-8")
+        (work / ".lake").mkdir()
+        ex_lean = work / "Example.lean"
+        original = EXAMPLE_LEAN.read_text(encoding="utf-8")
+        self.assertEqual(original, "example (n : Nat) : n = n := by\n  sorry\n")
+        ex_lean.write_text(original, encoding="utf-8")
+
+        # Run examples/quickstart.py as written against the real worker.
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+        proc = subprocess.run(
+            [sys.executable, str(EXAMPLE_SCRIPT)],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("0 rfl proved", proc.stdout)
+        self.assertIn("1 exact False error", proc.stdout)
+        self.assertEqual(ex_lean.read_text(encoding="utf-8"), original)
+
+        # Separate temporary copy for fresh `lake env lean` comparison (good + deliberately broken replacement).
+        verify_dir = Path(tempfile.mkdtemp(prefix="leanboost-example-verify-"))
+        self.addCleanup(shutil.rmtree, verify_dir, True)
+        (verify_dir / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (verify_dir / "lakefile.toml").write_text('name = "exverify"\n', encoding="utf-8")
+        good_copy = verify_dir / "Good.lean"
+        good_copy.write_text(original.replace("  sorry", "  rfl", 1), encoding="utf-8")
+        bad_copy = verify_dir / "Bad.lean"
+        bad_copy.write_text(original.replace("  sorry", "  exact False", 1), encoding="utf-8")
+
+        good_ok, good_diags = _run_fresh_lean(verify_dir, good_copy)
+        bad_ok, bad_diags = _run_fresh_lean(verify_dir, bad_copy)
+        self.assertTrue(good_ok, good_diags)
+        self.assertEqual(good_diags, [])
+        self.assertFalse(bad_ok)
+        self.assertTrue(any(sev == "error" for _, _, sev, _ in bad_diags), bad_diags)
+
+        with Client(project=work, lean_options={}) as lean:
+            sdk_good = lean.check("Example.lean", text=good_copy.read_text(encoding="utf-8"))
+            sdk_bad = lean.check("Example.lean", text=bad_copy.read_text(encoding="utf-8"))
+            self.assertEqual(sdk_good.ok, good_ok)
+            self.assertEqual(_diag_tuples(sdk_good.diagnostics), good_diags)
+            self.assertEqual(sdk_bad.ok, bad_ok)
+            self.assertEqual(_diag_tuples(sdk_bad.diagnostics), bad_diags)
+
+    @unittest.skipUnless(shutil.which("uv"), "uv is required to test installed package outside source tree")
+    def test_example_runs_from_installed_package_outside_source_tree(self) -> None:
+        work = Path(tempfile.mkdtemp(prefix="leanboost-installed-example-"))
+        self.addCleanup(shutil.rmtree, work, True)
+        (work / "lean-toolchain").write_text(
+            f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n",
+            encoding="utf-8",
+        )
+        (work / "lakefile.toml").write_text('name = "pkgdemo"\n', encoding="utf-8")
+        (work / ".lake").mkdir()
+        (work / "Example.lean").write_text(EXAMPLE_LEAN.read_text(encoding="utf-8"), encoding="utf-8")
+        script_copy = work / "quickstart.py"
+        script_copy.write_text(EXAMPLE_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        # Confirm import resolves from installed site-packages, not the source tree.
+        check_loc = subprocess.run(
+            [
+                "uv",
+                "run",
+                "--offline",
+                "--no-project",
+                "--with",
+                str(REPO_ROOT),
+                "python",
+                "-c",
+                "import leanboost; print(leanboost.__file__)",
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(check_loc.returncode, 0, check_loc.stdout + check_loc.stderr)
+        imported_from = Path(check_loc.stdout.strip()).resolve()
+        self.assertFalse(imported_from.is_relative_to(REPO_ROOT / "src"), imported_from)
+
+        # Run the example script itself from the installed package outside the source tree.
+        run_ex = subprocess.run(
+            [
+                "uv",
+                "run",
+                "--offline",
+                "--no-project",
+                "--with",
+                str(REPO_ROOT),
+                "python",
+                str(script_copy),
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_ex.returncode, 0, run_ex.stdout + run_ex.stderr)
+        self.assertIn("0 rfl proved", run_ex.stdout)
+        self.assertIn("1 exact False error", run_ex.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

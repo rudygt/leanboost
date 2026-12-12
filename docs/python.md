@@ -1,0 +1,162 @@
+# Python API (experimental)
+
+`leanboost` exposes a small synchronous Python client over an owned in-process session pool. It
+needs no running daemon, CLI parsing, or external credentials, and never modifies Lean source
+files on disk (even when `LEANBOOST_CHECK_FIX=1` is set).
+
+The public Python interface is experimental and may still change before 1.0. Existing callers of
+`leanboost.session.FileSessionPool` and the `leanboost-session` / `leanboost-lemmas` CLIs continue
+to work unchanged.
+
+## Quick start
+
+With a file `Example.lean` in your project:
+
+```lean
+example (n : Nat) : n = n := by
+  sorry
+```
+
+Run [examples/quickstart.py](../examples/quickstart.py):
+
+```python
+from pathlib import Path
+from leanboost import Client
+
+project = Path(".")
+path = Path("Example.lean")
+original = (project / path).read_text(encoding="utf-8")
+
+with Client(project=project) as lean:
+    print(lean.goals(path, line=2).goals)
+    attempts = lean.try_many(
+        path, line=2, tactics=["rfl", "exact False"], stop_on_proved=False
+    )
+    for attempt in attempts:
+        print(attempt.index, attempt.tactic, attempt.status)
+
+    winner = next(a for a in attempts if a.proved)
+    candidate = original.replace("  sorry", "  " + winner.tactic, 1)
+    result = lean.check(path, text=candidate)
+    for diagnostic in result.diagnostics:
+        print(diagnostic.line, diagnostic.col, diagnostic.message)
+    assert result.ok
+
+assert (project / path).read_text(encoding="utf-8") == original
+```
+
+`examples/quickstart.py` and `examples/Example.lean` are included in the repository.
+
+## `Client`
+
+```python
+from leanboost import Client
+
+with Client(project="path/to/project") as lean:
+    ...
+```
+
+- **`project`**: path (`str` or `Path`) to a Lake project directory, or `None` to locate the
+  nearest enclosing Lake checkout from the current working directory. Resolved once at
+  construction; relative `path` arguments are resolved against that root even if the caller
+  changes working directory later, and `Client` never mutates `os.getcwd()`.
+- **Lifecycle**: each `Client` owns one `FileSessionPool` and reuses its warm workers across
+  calls. Use `with Client(...) as lean:` or call `lean.close()`. `close()` stops the owned
+  workers once and is safe to call repeatedly. Any call on a closed client raises
+  `ClientClosedError`.
+- **Optional pool settings**: keyword-only `max_open`, `replicas`, `lean_options`,
+  `memory_percent`, and `engine` forward to `FileSessionPool` with the existing defaults
+  (including `LEANBOOST_ENGINE` selection; see [Engines](engines.md)).
+- **No import side effects**: `import leanboost` does not start Lean, spawn a daemon, or import
+  `leanboost.session`.
+
+## Operations
+
+All four operations accept `text: str | None = None` (an in-memory overlay; `text=""` checks an
+empty overlay rather than reading disk) and `timeout: float` in seconds (matching
+`FileSessionPool` defaults). Changed imports in `text` may select or start a worker with those
+imports, and local imported modules still require built `.olean` artifacts on disk (Lake restores
+or rebuilds stale local imports automatically).
+
+Positions follow Lean's conventions everywhere: **1-based lines** and **0-based columns**.
+
+### `check(path, *, text=None, timeout=300.0) -> CheckResult`
+
+Elaborates the file (or `text` overlay) and returns a frozen `CheckResult`:
+
+- `ok: bool` — `True` when Lean produced no error diagnostics. Note that a passing check can still
+  carry warnings (such as `declaration uses \`sorry\``) or `information` diagnostics.
+- `diagnostics: tuple[Diagnostic, ...]` — every Lean diagnostic (`severity`, `line`, `col`,
+  `message`, `end_line`, `end_col`). Convenience properties `.errors` and `.warnings` filter by
+  severity.
+- Timing and cache metadata when reported by the worker: `path`, `wall_ms`, `sync_ms`, `child_ms`,
+  `cold_parent`, `cached_cmds`, `added_cmds`, `reused_cmds`, `built_imports`, `build_s`.
+
+### `goals(path, line, *, col=None, text=None, timeout=60.0) -> GoalsResult`
+
+Inspects the tactic state at 1-based `line` (and optional 0-based `col`) and returns a frozen
+`GoalsResult`:
+
+- `goals: tuple[str, ...]` — focused open goals before the tactic at `(line, col)`, in worker
+  order.
+- `goals_after: tuple[str, ...]` — goals remaining after the existing tactic on that line.
+- `line`, `col`, `end_line`, `end_col`, `tactic`, `is_sorry`, `path`, plus timing/cache fields
+  (`elab_ms`, `wall_ms`, `sync_ms`, `target_cached`, `cold_parent`).
+
+When no command or tactic goal state exists at `(line, col)` (for example a term-mode proof, a
+line outside any command, or a header syntax error), `goals` raises `GoalNotFoundError` rather
+than returning an empty `GoalsResult(goals=())`.
+
+### `try_tactic(path, line, tactic, *, col=None, text=None, timeout=10.0) -> TacticAttempt`
+
+Runs one candidate tactic against the goal snapshot at `(line, col)` in a forked child without
+editing the file, returning a frozen `TacticAttempt`:
+
+- `tactic: str` — the candidate tactic string.
+- `status: str` — worker status (`"proved"`, `"ok"`, `"error"`, `"timeout"`, `"cancelled"`,
+  `"crash"`, or any unknown worker status preserved verbatim).
+- `ok: bool` — `True` when the tactic executed without error on the probed goal.
+- `proved: bool` — `True` only when `ok` is `True` and `status == "proved"`. **`proved` refers
+  only to the probed goal**, not to other declarations in the file; re-check the full candidate
+  with `check` to verify the whole file.
+- `goals: tuple[str, ...]` — goals remaining after the tactic (`()` when `proved` is `True`).
+- `diagnostics: tuple[Diagnostic, ...]`, `error: str | None`, `proof_status: str | None`,
+  `goals_before: tuple[str, ...]`, `line`, `col`, `elab_ms`, `wall_ms`, `sync_ms`,
+  `target_cached`, `cold_parent`.
+
+### `try_many(path, line, tactics, *, col=None, max_parallel=4, stop_on_proved=True, text=None, timeout=10.0) -> tuple[TacticAttempt, ...]`
+
+Runs multiple candidate tactics in parallel against the same goal snapshot and returns a tuple of
+`TacticAttempt`s ordered by original 0-based `attempt.index` (preserving duplicate tactic
+strings).
+
+- `timeout` is the **per-tactic** limit in seconds; individual tactics that exceed it return an
+  attempt with `status="timeout"`, while exceeding the whole-request outer deadline raises
+  `RequestTimeoutError`.
+- With `stop_on_proved=True` (the default), once one candidate closes the probed goal the worker
+  kills running siblings and marks remaining/unstarted tactics `status="cancelled"` (if a worker
+  omits unstarted entries after a proof, only the actual returned attempts are included, each
+  carrying its original `index`). Pass `stop_on_proved=False` to evaluate every candidate.
+- `tactics` must be a non-empty iterable of strings (`ValueError` if empty, `TypeError` if given a
+  bare `str`).
+
+## Failure semantics and exceptions
+
+Lean rejections are returned as values (`CheckResult(ok=False, diagnostics=...)`,
+`TacticAttempt(status="error" | "timeout" | "cancelled" | "crash", proved=False)`). Request-level
+failures raise from a small public hierarchy, preserving underlying causes (`__cause__`):
+
+- `LeanboostError`
+  - `ClientClosedError` — operation called after `close()`.
+  - `RequestError` — request could not complete normally (for example a missing source file when
+    `text=None`).
+    - `RequestTimeoutError` (also a `TimeoutError`) — whole-request timeout: `check` or `goals`
+      timed out, `try_many` exceeded its outer deadline, or the worker parent stopped answering
+      before running a tactic. Distinct from a per-tactic timeout returned as
+      `TacticAttempt(status="timeout")`.
+    - `WorkerError` — worker crash, startup or transport failure, `fork()` failure, or failed
+      `lake build` of a stale local import.
+    - `MalformedResponseError` — worker returned a non-dict, contradictory, or incomplete payload
+      (missing fields or empty results are never treated as success).
+    - `GoalNotFoundError` — no command or tactic goal state exists at `(line, col)` (carries
+      `.diagnostics` if Lean reported syntax/header diagnostics).

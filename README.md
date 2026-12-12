@@ -148,6 +148,8 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Documentation
 
+- [Python API](docs/python.md): experimental synchronous `Client` for checking overlays,
+  inspecting goals and comparing tactics from Python ([example](examples/quickstart.py)).
 - [Checking files](docs/sessions.md): every `leanboost-session` command, the daemon, the first
   run, and applying Lean's fixes from Python.
 - [Scoped builds](docs/scoped-builds.md): detecting when a change can't affect importers, so a build
