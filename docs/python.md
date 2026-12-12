@@ -11,20 +11,16 @@ to work unchanged.
 
 ## Install into a Python environment
 
-The Python `Client` API is **unreleased** and is not included in `v0.5.2`. Install it into your
-application's own Python environment from a checkout, branch, commit, or release newer than
-`v0.5.2` that includes the SDK:
+The Python `Client` API is new in 0.6.0. Install it into your application's own Python
+environment:
 
 ```sh
-# From a local checkout that includes the Python SDK:
-uv add --editable /path/to/leanboost
-# or into an existing virtualenv:
-uv pip install /path/to/leanboost
-# or:
-pip install /path/to/leanboost
+uv add "leanboost @ git+https://github.com/rudygt/leanboost@v0.6.0"
+# or: pip install "git+https://github.com/rudygt/leanboost@v0.6.0"
 
-# Or from Git (replace <REF> with a branch, commit, or release > v0.5.2 containing the SDK):
-pip install "git+https://github.com/rudygt/leanboost@<REF>"
+# From a local checkout:
+uv add --editable /path/to/leanboost
+# or: pip install /path/to/leanboost
 ```
 
 Do not use `uv tool install` for Python imports: `uv tool install` isolates the CLI commands in

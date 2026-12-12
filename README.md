@@ -63,13 +63,13 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.5.2
-# or: pip install git+https://github.com/rudygt/leanboost@v0.5.2
+uv tool install git+https://github.com/rudygt/leanboost@v0.6.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.6.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
 worker for your toolchain, once ([details](docs/sessions.md#the-first-run)). For Python imports
-(`from leanboost import Client`, unreleased after `v0.5.2`), install into your application
+(`from leanboost import Client`, new in 0.6.0), install into your application
 environment instead of `uv tool install` ([Python API](docs/python.md#install-into-a-python-environment)).
 
 ## Quick start
@@ -167,15 +167,17 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.5.2 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.6.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
 `text` over RPC) and check it without writing the file. 0.5.1 made `fidelity` after a proof edit
 faster and stricter: it catches `abbrev` to `def`, `instance` to `def`, a changed instance
-priority and a changed private definition. 0.5.2 fixes two ways the `fidelity` and `profile`
+priority and a changed private definition. 0.5.2 fixed two ways the `fidelity` and `profile`
 checks could pass falsely: against a baseline that failed to elaborate, and with `--save` and
-`--baseline` naming the same file.
+`--baseline` naming the same file. 0.6.0 adds an experimental Python API: a synchronous
+[`Client`](docs/python.md) that checks a candidate's text, reads goals and compares tactics
+without writing the file, with typed results and its own exceptions for requests that could not run.
 The commands and options may still change before 1.0.
 
 ## Development
