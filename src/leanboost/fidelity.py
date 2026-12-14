@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -179,6 +180,21 @@ def _decl_key(cmd: dict[str, Any]) -> str:
     return f"line:{cmd.get('start_line', 0)} {cmd.get('preview', '')[:40]}"
 
 
+def _warnings(prof: dict[str, Any]) -> Counter[tuple[str, str]]:
+    """A profile's warnings as `(declaration, message)`, without positions: an edit moves lines, so a warning
+    that stays in its declaration stays the same warning. One outside any declaration counts under `""`."""
+    spans = [(int(c.get("start_line") or 0), int(c.get("end_line") or 0), ", ".join(sorted(c.get("decls") or [])))
+             for c in prof.get("commands") or []]
+    out: Counter[tuple[str, str]] = Counter()
+    for d in prof.get("diagnostics") or []:
+        if d.get("severity") != "warning":
+            continue
+        line = int(d.get("line") or 0)
+        decl = next((name for start, end, name in spans if start <= line <= end), "")
+        out[(decl, str(d.get("message", "")).strip())] += 1
+    return out
+
+
 def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
     """Compare total and per-declaration elaboration time, heartbeats, and proof complexity."""
     b_ms = float(baseline.get("total_elab_ms") or 0.0)
@@ -191,8 +207,11 @@ def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
     c_tok = int(candidate.get("total_tokens") or 0)
     b_lines = int(baseline.get("total_lines") or 0)
     c_lines = int(candidate.get("total_lines") or 0)
-    b_warn = sum(1 for d in baseline.get("diagnostics") or [] if d.get("severity") == "warning")
-    c_warn = sum(1 for d in candidate.get("diagnostics") or [] if d.get("severity") == "warning")
+    b_warns, c_warns = _warnings(baseline), _warnings(candidate)
+    b_warn, c_warn = b_warns.total(), c_warns.total()
+    # Every candidate warning must be one the baseline has: trading a warning for another is not simpler.
+    new_warnings = [{"decl": decl, "message": msg} for (decl, msg), n in sorted((c_warns - b_warns).items())
+                    for _ in range(n)]
 
     def by_decl(prof: dict[str, Any]) -> dict[str, tuple[float, int, int, int]]:
         out: dict[str, tuple[float, int, int, int]] = {}
@@ -238,7 +257,7 @@ def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
     hb_ok = b_hb == 0 or c_hb <= int(b_hb * 1.05)
     simpler = (c_tac < b_tac or c_tok < b_tok) and c_tac <= b_tac and c_tok <= b_tok
     # Against a baseline that failed to elaborate, "simpler" means nothing.
-    pareto_simpler = bool(baseline.get("ok")) and bool(candidate.get("ok")) and simpler and hb_ok and c_warn <= b_warn
+    pareto_simpler = bool(baseline.get("ok")) and bool(candidate.get("ok")) and simpler and hb_ok and not new_warnings
     return {
         "baseline_ms": round(b_ms, 2),
         "candidate_ms": round(c_ms, 2),
@@ -259,6 +278,7 @@ def compare_profile(baseline: dict[str, Any], candidate: dict[str, Any]) -> dict
         "delta_lines": c_lines - b_lines,
         "baseline_warnings": b_warn,
         "candidate_warnings": c_warn,
+        "new_warnings": new_warnings,
         "baseline_ok": bool(baseline.get("ok")),
         "pareto_simpler": pareto_simpler,
         "decl_deltas": deltas,
@@ -352,6 +372,9 @@ def cli_profile(args: argparse.Namespace) -> int:
             f"{diff['delta_tactics']:+} tactics, {diff['delta_tokens']:+} tokens, "
             f"{diff['delta_lines']:+} lines"
         )
+        for w in diff["new_warnings"][:10]:
+            first = w["message"].splitlines()[0] if w["message"] else ""
+            print(f"  new warning in {w['decl'] or '(no declaration)'}: {first}")
         for d in diff["decl_deltas"][:10]:
             print(
                 f"  {d['delta_tokens']:+6} tok  {d['delta_tactics']:+4} tac  "
