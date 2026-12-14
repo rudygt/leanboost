@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -249,6 +250,7 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
 
     def test_a_daemon_that_refuses_the_token_is_not_replaced(self) -> None:
         from leanboost.remote_server import RemoteAuthError, ensure_remote_daemon
+        from leanboost.remote_server import main as remote_server_main
 
         with tempfile.TemporaryDirectory(prefix="leanboost-auth-") as td:
             root = Path(td)
@@ -261,6 +263,12 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
                     with self.assertRaises(RemoteAuthError) as ctx:
                         ensure_remote_daemon(root, sock_path=sock)
                     self.assertIn("LEANBOOST_REMOTE_TOKEN", str(ctx.exception))
+                    # The daemon CLI says so in one line, without a traceback.
+                    with patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(remote_server_main(["ensure", "--state-dir", str(root),
+                                                             "--sock", str(sock)]), 1)
+                    self.assertTrue(err.getvalue().startswith("leanboost-remote: "), err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
                     popen.assert_not_called()
                 self.assertTrue(sock.is_socket(), "the live daemon's socket must stay")
 

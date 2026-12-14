@@ -1569,6 +1569,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _cli(args)
+    except RemoteAuthError as exc:
+        print(f"leanboost-remote: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cli(args: argparse.Namespace) -> int:
     sdir = Path(args.state_dir).expanduser().resolve()
     sock = Path(args.sock).expanduser().resolve() if args.sock else None
 
