@@ -85,11 +85,16 @@ curl -s --unix-socket ~/.leanboost/kimina.sock http://localhost/api/check -H 'Co
 The server's socket lives in a directory only your user on the server can open, so anyone who
 can use it can already run commands as you there.
 
-A tunnel on TCP `127.0.0.1` is different: every local user can reach it. `remote tunnel`
-therefore refuses to open one unless `LEANBOOST_REMOTE_TOKEN` (or `LEAN_SERVER_API_KEY`) is set
+A tunnel on TCP `127.0.0.1` is different: every local user can reach it. The server requires a
+bearer token (`Authorization: Bearer ...`) only when `LEANBOOST_REMOTE_TOKEN` (or
+`LEAN_SERVER_API_KEY`) is set in its own environment, and reports whether it does as
+`auth_required` in `/health`. `remote tunnel` therefore opens a TCP tunnel only when the token is
+set locally and the server reports `auth_required: true`, so set it on both sides
 (`--allow-unauthenticated` overrides this); `--sock` forwards to a Unix socket that only you
-can open instead. The server requires the token as a bearer token (`Authorization: Bearer ...`)
-only when the same variable is set in the server's own environment, so set it on both sides.
+can open instead.
+
+A daemon that refuses your token is left running: starting or reaching it fails with an error
+that says so, instead of a second daemon replacing its socket.
 
 ## `firecracker`: workers in microVMs
 

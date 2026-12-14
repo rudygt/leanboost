@@ -158,8 +158,12 @@ if not ready.is_file():
 sys.path.insert(0, str(pkg_root))
 from leanboost.remote_server import _remote_http, ensure_remote_daemon, DEFAULT_REMOTE_DIR
 
-sock = ensure_remote_daemon(DEFAULT_REMOTE_DIR, engine_mode=engine_mode)
-health = _remote_http(sock, "GET", "/health", timeout=5.0)
+try:
+    sock = ensure_remote_daemon(DEFAULT_REMOTE_DIR, engine_mode=engine_mode)
+    health = _remote_http(sock, "GET", "/health", timeout=5.0)
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+    sys.exit(0)
 print(json.dumps({"ok": True, "sock": str(sock), "build": build_id, "health": health}))
 """
 
@@ -183,6 +187,7 @@ class RemoteTransport:
         self._tunnel_dir: Path | None = None
         self._ssh_proc: subprocess.Popen[bytes] | None = None
         self._closed = False
+        self.remote_health: dict[str, Any] = {}  # the daemon's `/health`, as the last bootstrap read it
 
     @property
     def is_direct_unix(self) -> bool:
@@ -239,7 +244,8 @@ class RemoteTransport:
             if info.get("need_pkg") and not send_tar:
                 continue
             if not info.get("ok"):
-                raise RuntimeError(f"remote daemon bootstrap failed on {host!r}: {info}")
+                raise RuntimeError(f"remote daemon bootstrap failed on {host!r}: {info.get('error') or info}")
+            self.remote_health = info.get("health") if isinstance(info.get("health"), dict) else {}
             return str(info["sock"])
         raise RuntimeError(f"failed to deploy leanboost {BUILD_ID} to {host!r}")
 
@@ -936,6 +942,17 @@ def cli_remote(args: argparse.Namespace) -> int:
                 )
                 return 2
             remote_sock = transport._ensure_remote_deployed()
+            # The client's token says nothing about the server's: a server started without one accepts anybody.
+            if (not local_sock_arg and not getattr(args, "allow_unauthenticated", False)
+                    and transport.remote_health.get("auth_required") is not True):
+                print(
+                    "leanboost-remote tunnel: refusing to bind TCP 127.0.0.1: the remote server does not require a "
+                    "token (start it with LEANBOOST_REMOTE_TOKEN set in its environment), so any local user could "
+                    "reach it. Forward to a private Unix socket with --sock /path/to/remote.sock, or pass "
+                    "--allow-unauthenticated.",
+                    file=sys.stderr,
+                )
+                return 2
             base = transport._ssh_cmd_prefix()
             if local_sock_arg:
                 lp = Path(local_sock_arg).expanduser().resolve()
