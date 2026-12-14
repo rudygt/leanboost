@@ -41,7 +41,8 @@ from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
-from .session import BUILD_ID, _IMPORT_RE, _cgroup_dirs, machine_memory_kib
+from .header import scan_header
+from .session import BUILD_ID, _cgroup_dirs, machine_memory_kib
 from .toolchain import (
     CACHE_ROOT,
     dependency_dirs,
@@ -152,30 +153,8 @@ class RemoteMetrics:
 
 def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
     """Extract `(header_src, is_module, imports)` from a raw Lean code string."""
-    lines = code.splitlines(keepends=True)
-    imports: list[str] = []
-    last_idx = -1
-    is_module = False
-    block_depth = 0
-    for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
-            block_depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--"):
-            continue
-        if s in ("module", "prelude"):
-            if s == "module":
-                is_module = True
-            last_idx = idx
-            continue
-        if m := _IMPORT_RE.match(s):
-            imports.append(m["name"])
-            last_idx = idx
-            continue
-        break
-    header_src = "".join(lines[: last_idx + 1]) if last_idx >= 0 else ""
-    return header_src, is_module, tuple(imports)
+    hdr = scan_header(code)
+    return code[: hdr.end], hdr.is_module, hdr.names
 
 
 class CASStore:

@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from .engine import Engine, Worker, WorkerSpec, default_engine
+from .header import scan_header
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
@@ -102,7 +103,6 @@ def machine_memory_kib() -> int:
                 total = min(total, lim_kib) if total else lim_kib
     return total
 
-_IMPORT_RE = re.compile(r"^(?P<public>public\s+)?(?P<meta>meta\s+)?import\s+(?P<all>all\s+)?(?P<name>[^\s-]+)")
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
 _MISSING_OLEAN_RE = re.compile(r"object file '([^']+)' of module (\S+) does not exist")
 _UNKNOWN_PREFIX_RE = re.compile(r"unknown module prefix '([^']+)'")
@@ -231,36 +231,12 @@ def extract_header_info(
     """Extract exact header source through the last `import` line, module name, and header key."""
     if text is None:
         text = file_path.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    imports: list[str] = []
-    import_specs: list[tuple[str, bool, bool, bool]] = []
-    last_header_idx = -1
-    is_module = prelude = False
-    block_depth = 0
-
-    for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
-            block_depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--"):
-            continue
-        if s in ("module", "prelude"):
-            if s == "module":
-                is_module = True
-            else:
-                prelude = True
-            last_header_idx = idx
-            continue
-        if m := _IMPORT_RE.match(s):
-            imports.append(m["name"])
-            import_specs.append(import_spec(m["name"], is_module, public=bool(m["public"]), meta=bool(m["meta"]),
-                                            all_=bool(m["all"])))
-            last_header_idx = idx
-            continue
-        break
-
-    header_src = "".join(lines[: last_header_idx + 1]) if last_header_idx >= 0 else ""
+    hdr = scan_header(text)
+    imports = list(hdr.names)
+    import_specs = [import_spec(i.name, hdr.is_module, public=i.public, meta=i.meta, all_=i.all)
+                    for i in hdr.imports]
+    is_module, prelude = hdr.is_module, hdr.prelude
+    header_src = text[: hdr.end]
     rel_path = file_path.name
     mod_name = file_path.stem
     if root is not None:

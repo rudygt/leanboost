@@ -28,7 +28,6 @@ import http.client
 import json
 import os
 import queue
-import re
 import shutil
 import socket
 import struct
@@ -43,6 +42,7 @@ from typing import Any, NamedTuple
 
 from .engine import WorkerSpec
 from .local_engine import _anon_kib, ensure_session_binary
+from .header import scan_header
 from .toolchain import CACHE_ROOT, discover_native_preload, file_imports, lean_version
 
 DEFAULT_VSOCK_PORT = 5001
@@ -52,7 +52,6 @@ DEFAULT_MAX_CTX_SNAPS = int(os.environ.get("LEANBOOST_FC_MAX_SNAPS", "20"))
 DEFAULT_MAX_IMAGES = int(os.environ.get("LEANBOOST_FC_MAX_IMAGES", "3"))
 DEFAULT_FC_MAX_BUILDS = int(os.environ.get("LEANBOOST_FC_MAX_BUILDS", "2"))
 DEFAULT_FC_WORK = Path(os.environ.get("LEANBOOST_FC_DIR") or CACHE_ROOT / "firecracker")
-_IMPORT_LINE_RE = re.compile(r"^(?:public\s+|private\s+)?import\s+(?:all\s+)?([A-Za-z0-9_.']+)")
 
 try:
     _LIBC = ctypes.CDLL(None)
@@ -103,19 +102,7 @@ def _spawn_pinned(cmd: list[str], **popen_kwargs: Any) -> subprocess.Popen[Any]:
 
 def _collect_local_cone(root_build: Path, project_dir: Path | None, header_src: str) -> list[tuple[str, Path]]:
     """Collect only the transitive `.olean*`/`.ir*` artifacts under `root_build` reachable from `header_src`."""
-    root_imports: list[str] = []
-    block_depth = 0
-    for raw in header_src.splitlines():
-        s = raw.strip()
-        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
-            block_depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--") or s in ("module", "prelude"):
-            continue
-        if m := _IMPORT_LINE_RE.match(s):
-            root_imports.append(m.group(1))
-        else:
-            break
+    root_imports = list(scan_header(header_src).names)
 
     src_roots: list[Path] = []
     if project_dir is not None and project_dir.is_dir():

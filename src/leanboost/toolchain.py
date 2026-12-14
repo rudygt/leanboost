@@ -12,6 +12,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .header import scan_header
+
 # The login user's home, also when `HOME` points elsewhere (a sandbox): caches are per user, not per sandbox.
 LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CACHE_ROOT = Path(os.environ.get("LEANBOOST_CACHE") or LOGIN_HOME / ".cache" / "leanboost")
@@ -248,21 +250,6 @@ def checkout_context(checkout: Path, imports: tuple[str, ...]) -> LeanContext:
     return LeanContext(toolchain_sysroot(checkout), tuple(str(p) for p in path if p.is_dir()), imports)
 
 
-_IMPORT = re.compile(r"^(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([^\s-]+)")
-
-
 def file_imports(path: Path) -> tuple[str, ...]:
     """The modules a Lean file's header imports."""
-    imports, depth = [], 0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        s = line.strip()
-        if depth or s.startswith("/-"):
-            depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--") or s in ("module", "prelude"):
-            continue
-        if m := _IMPORT.match(s):
-            imports.append(m.group(1))
-            continue
-        break
-    return tuple(imports) or ("Init",)
+    return scan_header(path.read_text(encoding="utf-8")).names or ("Init",)

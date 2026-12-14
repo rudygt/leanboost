@@ -31,6 +31,7 @@ from typing import Any
 
 from .engine import WorkerSpec
 from .firecracker_engine import UnixHTTPConnection
+from .header import scan_header
 from .remote_server import OVERLAY_EXECUTE_PATH, extract_snippet_header
 from .session import BUILD_ID, _resolve_root, read_lakefile
 from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, lean_version
@@ -541,7 +542,7 @@ class RemoteWorker:
         self._dirty_kib = 0
         self.startup_s = 0.0
         self.native = False
-        self.ready_info: dict[str, Any] = {"pid": 0, "is_module": spec.header_src.lstrip().startswith("module")}
+        self.ready_info: dict[str, Any] = {"pid": 0, "is_module": scan_header(spec.header_src).is_module}
 
         t0 = time.monotonic()
         self._sync_missing_cas([sha for _, _, sha in cone])
