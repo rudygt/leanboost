@@ -319,6 +319,17 @@ LEAN_EXPORT lean_obj_res leanboost_reset_task_manager(lean_obj_arg w) {
    Threads that already exist keep the old heap. */
 static mi_heap_t *leanboost_post_heap = NULL;
 
+/* Sealing needs mimalloc 3 (Lean 4.34 and later), where each thread allocates through a `theap` view of a heap. With
+   mimalloc 2 (Lean 4.33), switching the default heap this way crashes the worker, so the heap is not sealed there:
+   leanboost_seal_heap only returns freed memory and answers false. */
+#if MI_MALLOC_VERSION >= 30000
+#define LEANBOOST_CAN_SEAL 1
+static void leanboost_use_heap(mi_heap_t *h) { mi_theap_set_default(mi_heap_theap(h)); }
+#else
+#define LEANBOOST_CAN_SEAL 0
+static void leanboost_use_heap(mi_heap_t *h) { (void)h; }
+#endif
+
 /* Exported by the Lean runtime, not declared in lean.h. */
 void lean_initialize_thread(void);
 
@@ -331,7 +342,7 @@ static void *leanboost_thread_trampoline(void *p) {
     struct leanboost_thread_start s = *(struct leanboost_thread_start *)p;
     free(p);
     if (leanboost_post_heap != NULL) {
-        mi_theap_set_default(mi_heap_theap(leanboost_post_heap));
+        leanboost_use_heap(leanboost_post_heap);
     }
     return s.fn(s.arg);
 }
@@ -356,14 +367,21 @@ int pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), v
 LEAN_EXPORT lean_obj_res leanboost_seal_heap(lean_obj_arg w) {
     (void)w;
     mi_collect(true);
+#if !LEANBOOST_CAN_SEAL
+    return lean_io_result_mk_ok(lean_box(0));
+#endif
     leanboost_post_heap = mi_heap_new();
-    mi_theap_set_default(mi_heap_theap(leanboost_post_heap));
+    leanboost_use_heap(leanboost_post_heap);
     /* Lean's allocation fast path reads its own per-thread copy of mimalloc's default; this refreshes it. Lean's
        thread entry does the same for new threads, after the trampoline above. */
     lean_initialize_thread();
     lean_object *o = lean_alloc_ctor(0, 1, 0);
     lean_ctor_set(o, 0, lean_box(0));
+#if LEANBOOST_CAN_SEAL
     uint8_t ok = mi_heap_contains(leanboost_post_heap, o);
+#else
+    uint8_t ok = 0;
+#endif
     lean_dec_ref(o);
     return lean_io_result_mk_ok(lean_box(ok));
 }
