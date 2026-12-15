@@ -1,9 +1,11 @@
 """`leanboost-session check`: diagnostics for an agent, with what Lean already knows how to fix taken care of.
 
-For each file it prints `file:line:col: severity: message` and a summary line. It exits 1 when a file has an
-error or its check timed out, and 3 when the session could not check a file at all (a caller can fall back to
-`lake build`). It starts the project's session daemon if none runs; with `--no-start` it uses only a running
-one and exits 3 without it. On top of the session's diagnostics:
+For each file it prints `file:line:col: severity: message` (information too, such as `#print axioms` output) and a
+summary line. It exits 1 when a file has an error (or, with `--warning-as-error`, a warning) or its check timed
+out, and 3 when the session could not check a file at all (a caller can fall back to `lake build`). It starts the
+project's session daemon if none runs; with `--no-start` it uses only a running one and exits 3 without it. A
+check that takes more than a few seconds (a new worker starting, a remote's first request) prints what it is
+waiting on to stderr. On top of the session's diagnostics:
 
 - With `--fix` (or `LEANBOOST_CHECK_FIX=1`), the edits Lean's diagnostics spell out (`autofix.plan`) are applied
   to the file and it is checked again. They are kept only when the re-check shows no new problem, and each one
@@ -21,6 +23,7 @@ import os
 import sqlite3
 import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,9 @@ from . import autofix
 from .session import _resolve_root, _rpc, default_session_dir, ensure_daemon, load_overlay_text
 
 MAX_SUGGESTED = 4  # unknown names per run that get suggestions
+PROGRESS_AFTER_S = 3.0  # a check still running after this long shows the daemon's progress notes
+PROGRESS_POLL_S = 2.0
+HEARTBEAT_S = 15.0  # with no new note for this long, say the check is still running
 
 
 def _relative(root: Path | None, file: Path) -> str:
@@ -40,10 +46,38 @@ def _check(sock: Path, file: Path, timeout: float, *, text: str | None = None) -
     req: dict[str, Any] = {"op": "check", "file_path": str(file), "timeout": timeout}
     if text is not None:
         req["text"] = text
-    try:
-        return _rpc(sock, req, timeout=timeout + 30.0)
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "error": f"session unavailable ({exc})"}
+    since = time.time()
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        fut = ex.submit(_rpc, sock, req, timeout + 30.0)
+        _show_progress(sock, fut, since, file.name)
+        try:
+            return fut.result()
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"session unavailable ({exc})"}
+
+
+def _show_progress(sock: Path, fut: Future[Any], since: float, label: str) -> None:
+    """While `fut` runs past `PROGRESS_AFTER_S`, print the daemon's new progress notes to stderr (stdout stays the
+    result's), and a line every `HEARTBEAT_S` without one. A daemon without the `progress` op gets heartbeats only."""
+    if wait([fut], timeout=PROGRESS_AFTER_S).done:
+        return
+    t0 = time.monotonic() - PROGRESS_AFTER_S
+    last = time.monotonic()
+    shown: set[int] = set()
+    while not fut.done():
+        notes: list[dict[str, Any]] = []
+        with contextlib.suppress(OSError, ValueError):
+            notes = _rpc(sock, {"op": "progress", "since": since}, timeout=5.0).get("notes") or []
+        for n in notes:
+            if n.get("seq") not in shown:
+                shown.add(n.get("seq"))
+                print(f"leanboost-check: {label}: {n.get('message')}", file=sys.stderr, flush=True)
+                last = time.monotonic()
+        if time.monotonic() - last >= HEARTBEAT_S:
+            print(f"leanboost-check: {label}: still checking ({time.monotonic() - t0:.0f}s)", file=sys.stderr,
+                  flush=True)
+            last = time.monotonic()
+        wait([fut], timeout=PROGRESS_POLL_S)
 
 
 def autofixed(sock: Path, file: Path, res: dict[str, Any], timeout: float) -> tuple[dict[str, Any], list[str], bool]:
@@ -183,5 +217,10 @@ def cli_check(args: argparse.Namespace) -> int:
             else:
                 print(f"leanboost-check: {rel}: not checked ({elapsed:.2f}s)")
         failed |= not res.get("ok")
+        if args.warning_as_error and any(d.get("severity") == "warning" for d in diags):
+            failed = True
+            if not args.json:
+                sys.stdout.flush()
+                print(f"leanboost-check: {rel}: warnings fail the check (--warning-as-error)", file=sys.stderr)
         unchecked |= "diagnostics" not in res and res.get("status") != "timeout"
     return 3 if unchecked else 1 if failed else 0

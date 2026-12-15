@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -15,7 +17,7 @@ from unittest.mock import patch
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
 from leanboost.lemmas import store_path
 from leanboost.session import main as session_main
-from leanboost.session import stop_daemon
+from leanboost.session import _rpc, stop_daemon
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 SOURCE = (
@@ -108,6 +110,13 @@ class TestCheckCommand(unittest.TestCase):
         self.assertIn("Fix.lean: 1 error(s), 2 warning(s)", out)
 
 
+    def test_the_daemon_notes_a_worker_start_for_progress(self) -> None:
+        since = time.time()
+        self.check()
+        notes = _rpc(self.sessions / "session.sock", {"op": "progress", "since": since}, 5.0)["notes"]
+        self.assertTrue(any(n["message"].startswith("starting a local worker for ") for n in notes), notes)
+
+
 class TestUncheckedExitStatus(unittest.TestCase):
     """A file the session could not check at all exits 3, apart from Lean errors (1), so callers can fall back."""
 
@@ -118,15 +127,15 @@ class TestUncheckedExitStatus(unittest.TestCase):
         self.file = self.tmp / "A.lean"
         self.file.write_text("theorem t : True := trivial\n")
 
-    def run_check(self, answer: Any) -> tuple[int, str]:
+    def run_check(self, answer: Any, *flags: str, err: io.StringIO | None = None) -> tuple[int, str]:
         out = io.StringIO()
         with (
             patch("leanboost.check.ensure_daemon", return_value=self.tmp / "session.sock"),
             patch("leanboost.check._rpc", side_effect=answer),
             redirect_stdout(out),
-            redirect_stderr(out),
+            redirect_stderr(err or out),
         ):
-            rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--no-fix"])
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--no-fix", *flags])
         return rc, out.getvalue()
 
     def test_a_dead_session_exits_3(self) -> None:
@@ -156,6 +165,48 @@ class TestUncheckedExitStatus(unittest.TestCase):
         rc, out = self.run_check(lambda *a, **k: {"ok": False, "diagnostics": [diag]})
         self.assertEqual(rc, 1, out)
         self.assertIn("A.lean:1:0: error: boom", out)
+
+    def test_warning_as_error_fails_on_a_warning_and_prints_information(self) -> None:
+        diags = [{"line": 1, "col": 0, "severity": "warning", "message": "unused variable `h`"},
+                 {"line": 3, "col": 0, "severity": "information", "message": "'t' depends on axioms: [propext]"}]
+        answer = lambda *a, **k: {"ok": True, "diagnostics": diags}  # noqa: E731
+        rc, out = self.run_check(answer)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("A.lean:3:0: information: 't' depends on axioms: [propext]", out)
+        rc, out = self.run_check(answer, "--warning-as-error")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("warnings fail the check (--warning-as-error)", out)
+        err = io.StringIO()
+        rc, out = self.run_check(answer, "--warning-as-error", "--json", err=err)
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out)["diagnostics"], diags)  # stdout stays one JSON document
+        self.assertEqual(err.getvalue(), "")
+
+    def test_a_slow_check_prints_the_daemons_progress_to_stderr_only(self) -> None:
+        def answer(sock: Any, req: dict[str, Any], timeout: float) -> dict[str, Any]:
+            if req["op"] == "progress":
+                return {"ok": True, "notes": [{"seq": 1, "time": req["since"], "message": "starting a remote worker"}]}
+            time.sleep(0.6)
+            return {"ok": True, "diagnostics": []}
+
+        err = io.StringIO()
+        with patch.multiple("leanboost.check", PROGRESS_AFTER_S=0.05, PROGRESS_POLL_S=0.05, HEARTBEAT_S=0.2):
+            rc, out = self.run_check(answer, "--json", err=err)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out)["diagnostics"], [])
+        self.assertEqual(err.getvalue().count("A.lean: starting a remote worker"), 1, err.getvalue())
+        self.assertIn("A.lean: still checking (", err.getvalue())
+
+    def test_a_fast_check_prints_no_progress(self) -> None:
+        calls: list[str] = []
+
+        def answer(sock: Any, req: dict[str, Any], timeout: float) -> dict[str, Any]:
+            calls.append(req["op"])
+            return {"ok": True, "diagnostics": []}
+
+        rc, out = self.run_check(answer)
+        self.assertEqual((rc, calls), (0, ["check"]), out)
+        self.assertNotIn("still checking", out)
 
 
 if __name__ == "__main__":

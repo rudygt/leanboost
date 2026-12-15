@@ -31,6 +31,8 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from . import progress
+from .config import setting
 from .engine import Engine, Worker, WorkerSpec, default_engine
 from .header import scan_header
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
@@ -479,7 +481,12 @@ class FileSessionPool:
             imports_sig=self._imports_sig(sysroot, lean_path, imports),
         )
         key = self._header_key(sysroot, lean_path, header_spec, imports, options)
-        return self._pool.lease(key, rel_path, lambda: self.engine.start(spec), restart=restart)
+
+        def start() -> Worker:
+            progress.note(f"starting a {self.engine.name} worker for {progress.imports_summary(imports)}")
+            return self.engine.start(spec)
+
+        return self._pool.lease(key, rel_path, start, restart=restart)
 
     def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[Lease]:
         return self._lease(header_src=info["header_src"], header_spec=info["header_spec"], imports=info["imports"],
@@ -1057,7 +1064,7 @@ def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
         return False
     if no_start:
         return True
-    req_engine = (os.environ.get("LEANBOOST_ENGINE") or "").strip().lower()
+    req_engine = (setting("LEANBOOST_ENGINE") or "").lower()
     if req_engine and info.get("engine") != req_engine:
         return False
     return str(info.get("build", "")) == BUILD_ID
@@ -1184,6 +1191,8 @@ def serve_daemon(
                     }
                 elif op == "status":
                     res = pool.status()
+                elif op == "progress":
+                    res = {"ok": True, "notes": progress.since(float(req.get("since", 0.0)))}
                 elif op == "quit":
                     res = {"ok": True, "stopped": True}
                     conn.sendall(json.dumps(res).encode("utf-8") + b"\n")
@@ -1636,6 +1645,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--no-fix", dest="fix", action="store_false")
     p_check.add_argument("--no-start", action="store_true",
                          help="use only a running session daemon; exit 3 if there is none")
+    p_check.add_argument("--warning-as-error", action="store_true",
+                         help="exit 1 when a file has a warning, as `lean -DwarningAsError=true` does")
     _add_overlay_args(p_check)
 
     p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
@@ -1701,11 +1712,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fidelity.add_argument("--json", action="store_true")
     _add_overlay_args(p_fidelity)
 
-    p_remote = sub.add_parser("remote", help="Manage an SSH-forwarded remote execution server (setup, status, stop, tunnel)")
-    p_remote.add_argument("remote_cmd", choices=("setup", "status", "stop", "tunnel"))
-    p_remote.add_argument("target", nargs="?", default=None, help="SSH target (or LEANBOOST_REMOTE)")
+    p_remote = sub.add_parser(
+        "remote", help="Manage an SSH-forwarded remote execution server (use, setup, status, stop, tunnel)"
+    )
+    p_remote.add_argument("remote_cmd", choices=("use", "setup", "status", "stop", "tunnel"))
+    p_remote.add_argument("target", nargs="?", default=None,
+                          help="SSH target (or LEANBOOST_REMOTE, or the one `remote use` saved)")
     p_remote.add_argument("--ssh", default=None, help="SSH command/flags override (or LEANBOOST_REMOTE_SSH)")
-    p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
+    p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default=None,
+                          help="How the server runs workers (or LEANBOOST_REMOTE_BACKEND; default auto)")
+    p_remote.add_argument("--off", action="store_true",
+                          help="`remote use --off`: check locally again, keeping the saved remote for `remote` commands")
     p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
     p_remote.add_argument("--sock", default=None, help="Local Unix socket path for `remote tunnel` (0600, safer than TCP)")
     p_remote.add_argument(
@@ -1723,7 +1740,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .config import ConfigError
+
     args = build_parser().parse_args(argv)
+    try:
+        return _main(args)
+    except ConfigError as exc:
+        print(f"leanboost-session: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     if args.cmd == "serve":
         return serve_daemon(
             Path(args.session_dir),

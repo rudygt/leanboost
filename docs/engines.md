@@ -1,7 +1,7 @@
 # Engines: where workers run
 
-A worker is the process that keeps a file's imports loaded. `LEANBOOST_ENGINE` chooses where
-workers run:
+A worker is the process that keeps a file's imports loaded. `LEANBOOST_ENGINE` (or the
+[config file](#config-file)) chooses where workers run:
 
 | Engine | Where | Needs |
 |---|---|---|
@@ -40,16 +40,29 @@ leanboost to it and starts its server, fetches the project's dependencies from
 `import Mathlib` worker (`--no-warm` skips this). The first setup of a Mathlib project can take
 a while; later ones reuse what is there.
 
-Then check files as usual, with the engine set:
+Then save the server as your remote, and check files as usual:
 
 ```sh
-export LEANBOOST_ENGINE=remote LEANBOOST_REMOTE=my-server
+leanboost-session remote use my-server              # once: checks now run on my-server
 leanboost-session check MyProject/Foo.lean
+leanboost-session remote use --off                  # back to local checks
 ```
 
-`my-server` is anything `ssh` accepts as a target. `LEANBOOST_REMOTE_SSH` (or `--ssh`) replaces
-the SSH command, for example `ssh -i /path/to/key`. `LEANBOOST_REMOTE` can also be
-`unix:///path/to/server.sock`, for a socket that is already forwarded or local. For dry-run
+`my-server` is anything `ssh` accepts as a target; a `Host` alias in `~/.ssh/config` keeps the
+key and user there. `--ssh` replaces the SSH command, for example `ssh -i /path/to/key`, and
+`--engine` sets how the server runs workers (below). `remote use` writes these to
+[`~/.config/leanboost/config.toml`](#config-file), so every new shell, an agent's included,
+picks them up; `remote use` alone shows what is in effect. The `remote` commands below then
+default to the saved server.
+
+Setup is optional: when the server is not running, because it was never set up or stopped
+after an idle hour, the first check starts it, installing the toolchain and fetching
+dependencies as it goes. `check` prints what it is waiting on to stderr while it does.
+
+The same settings can come from the environment instead, which wins over the file:
+`LEANBOOST_ENGINE=remote`, `LEANBOOST_REMOTE=my-server` and `LEANBOOST_REMOTE_SSH`.
+`LEANBOOST_REMOTE` can also be `unix:///path/to/server.sock`, for a socket that is already
+forwarded or local. For dry-run
 overlays on an existing socket, run a server version that supports overlays. Older servers
 reject overlay requests and can still serve regular disk checks.
 
@@ -134,9 +147,27 @@ Each microVM gets 5 GiB of memory (`LEANBOOST_FC_MEM_MIB`) and 2 to 4 vCPUs
 `LEANBOOST_ENGINE=unix_socket` runs the same worker protocol over a Unix socket without KVM.
 The tests use it, and it works on hosts without KVM.
 
+## Config file
+
+`leanboost-session remote use` writes `~/.config/leanboost/config.toml` (under
+`$XDG_CONFIG_HOME` when that is set; `LEANBOOST_CONFIG` names another file), readable only by
+you. You can also edit it:
+
+```toml
+engine = "remote"
+
+[remote]
+target = "my-server"              # LEANBOOST_REMOTE
+ssh = "ssh -i ~/.ssh/my-key"      # LEANBOOST_REMOTE_SSH
+backend = "auto"                  # LEANBOOST_REMOTE_BACKEND
+```
+
+Each key stands in for the variable next to it; a variable that is set and not empty wins.
+Tokens are never read from the file: keep `LEANBOOST_REMOTE_TOKEN` in the environment.
+
 ## Variables
 
-Client:
+Client (each of the first four can also come from the [config file](#config-file)):
 
 | Variable | Effect |
 |---|---|
