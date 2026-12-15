@@ -63,8 +63,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.6.1
-# or: pip install git+https://github.com/rudygt/leanboost@v0.6.1
+uv tool install git+https://github.com/rudygt/leanboost@v0.6.2
+# or: pip install git+https://github.com/rudygt/leanboost@v0.6.2
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
@@ -167,7 +167,7 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.6.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.6.2 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
@@ -182,6 +182,8 @@ without writing the file, with typed results and its own exceptions for requests
 or with each other is no longer refused; `profile`'s pareto-simpler verdict refuses a candidate
 that trades a warning for a different one; and a `remote tunnel` on TCP now requires the server,
 not only the client, to enforce a token.
+0.6.2 runs on Lean 4.33, whose older memory allocator the worker now supports, so projects
+pinned to 4.33.1 can use it.
 The commands and options may still change before 1.0.
 
 ## Development
