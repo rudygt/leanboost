@@ -55,7 +55,7 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 
 - Linux. The worker uses `fork()`.
 - Python 3.11 or later.
-- Lean 4.33 to 4.37. The tests run on 4.33.1, 4.34.1, 4.36.0 and 4.37.0-rc1.
+- Lean 4.33 to 4.37. The tests run on 4.33.1, 4.34.1, 4.36.0 and 4.37.0.
 - [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
 - git and a C compiler (`cc`), to build the worker the first time.
 - A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
