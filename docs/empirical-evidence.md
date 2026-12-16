@@ -2,11 +2,14 @@
 
 This addendum records a measurement made on 11 December 2026: three Claude models, in four runs,
 simplified proofs in six files of a real research library, and every rewrite they proposed was
-checked twice, once with plain Lean and once with leanboost. The data and scripts are in
-[`experiments/discover-pilot/`](../experiments/discover-pilot/). Every number below comes from
-[`evidence.py`](../experiments/discover-pilot/evidence.py) run on that data, except those in
-[The gate](#the-gate), which come from
-[`recheck_interface.py`](../experiments/discover-pilot/recheck_interface.py).
+checked twice, once with plain Lean and once with leanboost.
+
+The loop that drove the models, `leanboost-discover`, is an experiment on the
+[`feat/discover-pilot`][branch] branch and is not part of a release. It is the workload here, not
+the subject: what this page measures is leanboost's checks against plain Lean's on the same edits.
+The data and scripts are on that branch, in [`experiments/discover-pilot/`][data] (links here are to
+commit `1896af8`). Every number below comes from [`evidence.py`][evidence] run on that data, except
+those in [The gate](#the-gate), which come from [`recheck_interface.py`][recheck].
 
 ## Summary
 
@@ -46,15 +49,15 @@ produced them:
 
 ## How the checks were compared
 
-Each run saved every candidate file it checked, in order. Afterwards the same sequence was
-checked again in two ways on the same machine, with no other job running. The one exception is
-the last minute of the Haiku run's leanboost replay, which overlapped the start of the gate
-recheck below (three single-threaded jobs on the 16-thread machine).
+Each run saved every candidate file it checked, in order. Afterwards the same sequence was checked
+again in two ways on the same machine, with no other job running. The one exception is the last
+minute of the Haiku run's leanboost replay, which overlapped the start of the gate recheck below
+(three single-threaded jobs on the 16-thread machine).
 
-- **Plain Lean** (`replay_plain_lean.py`): each candidate is a cold `lake env lean` run with
-  the project's `leanOptions`, as an agent without leanboost would check it.
-- **leanboost** (`replay_leanboost.py`): one new leanboost daemon per file. The original file
-  is checked first, then each candidate in the order the model produced them.
+- **Plain Lean** ([`replay_plain_lean.py`][replay-plain]): each candidate is a cold `lake env lean`
+  run with the project's `leanOptions`, as an agent without leanboost would check it.
+- **leanboost** ([`replay_leanboost.py`][replay-leanboost]): one new leanboost daemon per file. The
+  original file is checked first, then each candidate in the order the model produced them.
 
 Both record wall time, the CPU time of the whole process tree, and peak memory. Plain Lean and
 leanboost agreed on whether every candidate compiled (0 disagreements).
@@ -72,9 +75,9 @@ leanboost agreed on whether every candidate compiled (0 disagreements).
 | Median wall time per rewrite, by run | 9.3 s, 9.5 s, 7.5 s, 9.2 s | 4.6 s, 1.1 s, 2.8 s, 3.0 s | |
 | Peak memory, by run | 2,058, 2,052, 2,047, 2,047 MiB | 1,742, 1,871, 2,033, 2,016 MiB | |
 
-Plain `lean` elaborates on several threads, so its CPU time is about 2.5× its wall time.
-leanboost checks on one thread and reuses every command the edit did not touch, so its CPU time
-and wall time are about equal, and small.
+Plain `lean` elaborates on several threads, so its CPU time is about 2.5× its wall time. leanboost
+checks on one thread and reuses every command the edit did not touch, so its CPU time and wall time
+are about equal, and small.
 
 ### The first check of each file
 
@@ -131,24 +134,31 @@ proposer's `--price-*` options hold.
 ## The gate
 
 The runs kept an edit only if `leanboost-session fidelity` found no change to any statement,
-definition, attribute or axiom. Reviewing that gate afterwards found a bug in the version used
-for the second and third runs: after a proof edit that adds internal constants (an `omega` or
-`grind` proof's `_proof_N` lemmas, a `native_decide` axiom), the reused later states lack them,
-and axioms reached through them went missing. It was fixed in leanboost 0.5.1, together with
-four changes the gate did not see (`abbrev` to `def`, `instance` to `def`, an instance's
-priority, a private definition's value).
+definition, attribute or axiom. Reviewing that gate afterwards found a bug in the version used for
+the second and third runs: after a proof edit that adds internal constants (an `omega` or `grind`
+proof's `_proof_N` lemmas, a `native_decide` axiom), the reused later states lack them, and axioms
+reached through them went missing. It was fixed in leanboost 0.5.1, together with four changes the
+gate did not see (`abbrev` to `def`, `instance` to `def`, an instance's priority, a private
+definition's value).
 
 All 47 accepted rewrites were then checked again (`recheck_interface.py`): once with code that
 re-elaborates the whole file after every edit, and once with 0.5.1. No rewrite fails the gate, and
 the two interfaces are identical on all 47. With 0.5.1, the 29 rewrites that keep their internal
-constants took 0.5–1 s each instead of 5–13 s; the 18 that change them take as long as before.
-In total the interface checks took 159 s instead of 338 s. The recheck ran its three runs in
-parallel, each code version under the same load.
+constants took 0.5–1 s each instead of 5–13 s; the 18 that change them take as long as before. In
+total the interface checks took 159 s instead of 338 s. The recheck ran its three runs in parallel,
+each code version under the same load.
+
+A later review of the loop found that the gate allowed a private theorem's statement to change, or a
+private declaration to be removed: `fidelity` guards the public interface, and a private theorem
+cannot change what a public statement means. The loop now also requires every private declaration to
+stay with its statement. That rule was not in place for these runs. Checked afterwards, none of the
+47 accepted rewrites of the first three runs removed or changed any of the 156 private declarations
+in the six files, and the fourth run's accepted diffs change only proof lines.
 
 ## Limits
 
-- One machine and one trial per check. Each file's first check was repeated in all three runs:
-  plain `lean` took 52.9–53.3 s in total, leanboost 109.2–112.8 s, so run-to-run variation is
+- One machine and one trial per check. Each file's first check was repeated in all four runs:
+  plain `lean` took 52.0–53.3 s in total, leanboost 109.2–112.8 s, so run-to-run variation is
   a few percent, far below the ratios above.
 - Every candidate edits one proof. That is leanboost's best case: it reuses every command
   before the edit and every command after it whose statement did not change. An edit to a
@@ -162,8 +172,10 @@ parallel, each code version under the same load.
 
 ## Reproducing
 
-The runs need a built formal-papers checkout and AWS credentials with Bedrock access; the
-replays need only the checkout and the saved candidates.
+The scripts and the loop are on the [`feat/discover-pilot`][branch] branch; run these from a
+checkout of it. The runs need a built formal-papers checkout and AWS credentials with Bedrock
+access; the replays need only the checkout and the saved candidates, which are in
+[`experiments/discover-pilot/`][data].
 
 ```sh
 # a run (calls the model; the budget is in US dollars). --proposer-args picks the model, for
@@ -182,5 +194,12 @@ python3 experiments/discover-pilot/evidence.py runs/pilot-1 runs/pilot-2 runs/pi
 python3 experiments/discover-pilot/recheck_interface.py compare runs/pilot-1 runs/pilot-2 runs/pilot-3
 ```
 
-The candidate files in the run folders are copies of formal-papers files changed by the
-models; formal-papers is licensed under the Apache License 2.0.
+The candidate files in the run folders are copies of formal-papers files changed by the models;
+formal-papers is licensed under the Apache License 2.0.
+
+[data]: https://github.com/rudygt/leanboost/tree/1896af8/experiments/discover-pilot
+[evidence]: https://github.com/rudygt/leanboost/blob/1896af8/experiments/discover-pilot/evidence.py
+[recheck]: https://github.com/rudygt/leanboost/blob/1896af8/experiments/discover-pilot/recheck_interface.py
+[replay-plain]: https://github.com/rudygt/leanboost/blob/1896af8/experiments/discover-pilot/replay_plain_lean.py
+[replay-leanboost]: https://github.com/rudygt/leanboost/blob/1896af8/experiments/discover-pilot/replay_leanboost.py
+[branch]: https://github.com/rudygt/leanboost/tree/feat/discover-pilot

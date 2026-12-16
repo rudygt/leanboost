@@ -20,6 +20,7 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 import os
 import posixpath
 import re
@@ -41,7 +42,8 @@ from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
-from .session import BUILD_ID, _IMPORT_RE, _cgroup_dirs, machine_memory_kib
+from .header import scan_header
+from .session import BUILD_ID, _cgroup_dirs, machine_memory_kib
 from .toolchain import (
     CACHE_ROOT,
     dependency_dirs,
@@ -57,6 +59,7 @@ DEFAULT_REMOTE_MEM_PCT = float(os.environ.get("LEANBOOST_REMOTE_MEMORY_PERCENT",
 DEFAULT_REMOTE_CAS_MAX_MIB = int(os.environ.get("LEANBOOST_REMOTE_CAS_MAX_MIB", "4096"))
 DEFAULT_REMOTE_MAX_ENVS = int(os.environ.get("LEANBOOST_REMOTE_MAX_ENVS", "32"))
 MAX_JSON_BODY_BYTES = 16 << 20
+MAX_REQUEST_TIMEOUT_S = 86400.0
 MAX_CAS_UPLOAD_BYTES = 128 << 20
 MAX_CAS_ENTRY_BYTES = 64 << 20
 MAX_CAS_TOTAL_DECOMPRESSED_BYTES = 256 << 20
@@ -152,30 +155,8 @@ class RemoteMetrics:
 
 def extract_snippet_header(code: str) -> tuple[str, bool, tuple[str, ...]]:
     """Extract `(header_src, is_module, imports)` from a raw Lean code string."""
-    lines = code.splitlines(keepends=True)
-    imports: list[str] = []
-    last_idx = -1
-    is_module = False
-    block_depth = 0
-    for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
-            block_depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--"):
-            continue
-        if s in ("module", "prelude"):
-            if s == "module":
-                is_module = True
-            last_idx = idx
-            continue
-        if m := _IMPORT_RE.match(s):
-            imports.append(m["name"])
-            last_idx = idx
-            continue
-        break
-    header_src = "".join(lines[: last_idx + 1]) if last_idx >= 0 else ""
-    return header_src, is_module, tuple(imports)
+    hdr = scan_header(code)
+    return code[: hdr.end], hdr.is_module, hdr.names
 
 
 class CASStore:
@@ -807,7 +788,10 @@ class RemoteSessionHub:
         package_name = str(req.get("package_name") or "")
         lean_options = {str(k): str(v) for k, v in (req.get("lean_options") or {}).items()}
         header_src = str(req.get("header_src") or "")
-        timeout = float(req.get("timeout", 60.0))
+        try:
+            timeout = _request_timeout(req.get("timeout"))
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
 
         # Resolve inline or cached file text (except bare-imports lookup)
         file_text: str | None = req.get("file_text")
@@ -1056,7 +1040,9 @@ class RemoteSessionHub:
         return {id_field: item_id, "time": elapsed, "error": err_msg, "response": None}
 
     def execute_kimina_batch(self, body: dict[str, Any], *, legacy_verify: bool = False) -> dict[str, Any]:
-        timeout = float(body.get("timeout") or 60.0)
+        raw_timeout = body.get("timeout")
+        # Kimina clients send 0 for the default.
+        timeout = _request_timeout(None if type(raw_timeout) in (int, float) and raw_timeout == 0 else raw_timeout)
         infotree = str(body.get("infotree_type" if legacy_verify else "infotree") or "")
         raw_items = body.get("codes" if legacy_verify else "snippets")
         if raw_items is None:
@@ -1157,6 +1143,25 @@ def _expected_token() -> str | None:
     return tok.strip() if tok and tok.strip() else None
 
 
+def _request_timeout(value: Any, default: float = 60.0) -> float:
+    """A request's `timeout` in seconds: positive and finite (a day at most), or `default` when it is absent."""
+    if value is None:
+        return default
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise TypeError
+        t = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"timeout must be a number of seconds, not {value!r}") from None
+    if not (math.isfinite(t) and 0 < t <= MAX_REQUEST_TIMEOUT_S):
+        raise ValueError(f"timeout must be more than 0 and at most {MAX_REQUEST_TIMEOUT_S:g} seconds, not {value!r}")
+    return t
+
+
+class RemoteAuthError(RuntimeError):
+    """A daemon answers on the socket but refuses this process's token: it is running, so it is not replaced."""
+
+
 def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: threading.Event) -> type:
     expected_tok = _expected_token()
 
@@ -1225,7 +1230,8 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                     return
                 path = self._norm_path()
                 if path in ("/health", "/api/health", "/api/v1/health"):
-                    self._send_json(200, hub.health())
+                    # Clients check `auth_required` before exposing the server on a TCP port.
+                    self._send_json(200, {**hub.health(), "auth_required": expected_tok is not None})
                     return
                 self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
             finally:
@@ -1326,14 +1332,22 @@ def _remote_http(sock_path: Path, method: str, path: str, body: dict[str, Any] |
     try:
         conn.request(method, path, body=raw, headers=headers)
         resp = conn.getresponse()
-        return json.loads(resp.read().decode("utf-8"))
+        data = resp.read()
+        if resp.status == 401:
+            raise RemoteAuthError(
+                f"the leanboost remote daemon on {sock_path} refused "
+                + ("this process's token" if tok else "a request without a token")
+                + ": set LEANBOOST_REMOTE_TOKEN to the token it was started with, or stop it"
+            )
+        return json.loads(data.decode("utf-8"))
     finally:
         conn.close()
 
 
 def _remote_daemon_build(sock_path: Path, engine_mode: str = "auto") -> str | None:
     """The build of the daemon answering on `sock_path`, or None. A daemon running another backend engine than
-    the one asked for (`auto` accepts any) reports a build that matches nothing, so it is replaced."""
+    the one asked for (`auto` accepts any) reports a build that matches nothing, so it is replaced. A daemon that
+    refuses this process's token raises `RemoteAuthError`: it is running, and replacing it would orphan it."""
     with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
         res = _remote_http(sock_path, "GET", "/health", timeout=3.0)
         if res.get("ok"):
@@ -1426,7 +1440,7 @@ def stop_remote_daemon(state_dir: Path, *, sock_path: Path | None = None, timeou
         else:
             pid_file.unlink(missing_ok=True)
 
-    with contextlib.suppress(OSError, ValueError, http.client.HTTPException):
+    with contextlib.suppress(OSError, ValueError, http.client.HTTPException, RemoteAuthError):
         _remote_http(sock, "POST", "/api/v1/quit", {}, timeout=4.0)
 
     if pid is not None:
@@ -1555,6 +1569,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    try:
+        return _cli(args)
+    except RemoteAuthError as exc:
+        print(f"leanboost-remote: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cli(args: argparse.Namespace) -> int:
     sdir = Path(args.state_dir).expanduser().resolve()
     sock = Path(args.sock).expanduser().resolve() if args.sock else None
 

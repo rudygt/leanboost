@@ -12,7 +12,7 @@ leanboost-session profile MyProject/Foo.lean        # per-command time, heartbea
 leanboost-session fidelity MyProject/Foo.lean --save base.json
 leanboost-session fidelity MyProject/Foo.lean --baseline base.json
 leanboost-session native                            # once: Mathlib's tactics as native code
-leanboost-session remote setup my-server            # run workers on another machine (see engines.md)
+leanboost-session remote use my-server              # run workers on another machine (see engines.md)
 leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
@@ -25,7 +25,15 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
 
 - Exit status: 0 when the file has no errors, 1 when it has an error or its check timed out,
   and 3 when the session could not check the file at all, so a script can fall back to
-  `lake build`.
+  `lake build`. That includes a session daemon that could not start, for example in a sandbox
+  that forbids Unix sockets; with `--json` such a file prints `"status": "unchecked"` and no
+  `diagnostics`. With `--warning-as-error` a warning also exits 1, as
+  `lean -DwarningAsError=true` does, so `check` can stand in for `lean` in a Makefile or CI.
+- Information messages print too, such as the output of `#print axioms`.
+- A check still running after 3 seconds prints what it is waiting on to stderr: a worker
+  starting for new imports, a remote server being deployed or installing a toolchain, and a
+  `still checking` line every 15 seconds without news. Standard output keeps only the result,
+  so `--json` stays parseable.
 - After an unknown identifier or constant, it suggests the closest names in the project's lemma
   index ([`leanboost-lemmas index`](lemmas.md)), or, if the name exists but is not imported, the
   module that declares it:

@@ -31,7 +31,10 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from . import progress
+from .config import setting
 from .engine import Engine, Worker, WorkerSpec, default_engine
+from .header import scan_header
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
@@ -102,7 +105,6 @@ def machine_memory_kib() -> int:
                 total = min(total, lim_kib) if total else lim_kib
     return total
 
-_IMPORT_RE = re.compile(r"^(?P<public>public\s+)?(?P<meta>meta\s+)?import\s+(?P<all>all\s+)?(?P<name>[^\s-]+)")
 # Lean's header error for an import whose `.olean` is missing (`importModules`).
 _MISSING_OLEAN_RE = re.compile(r"object file '([^']+)' of module (\S+) does not exist")
 _UNKNOWN_PREFIX_RE = re.compile(r"unknown module prefix '([^']+)'")
@@ -126,7 +128,20 @@ def _flatten_options(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
 
 
 class LakefileError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, source: str = "lakefile.lean") -> None:
+        super().__init__(message)
+        self.source = source
+
+
+def _config_entry_present(path: Path) -> bool:
+    """Return True if `path` exists as a directory entry (including dangling symlinks); False only when absent."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise LakefileError(str(exc), source=path.name) from exc
+    return True
 
 
 def read_lakefile(root: Path | None) -> dict[str, Any]:
@@ -137,30 +152,50 @@ def read_lakefile(root: Path | None) -> dict[str, Any]:
     """
     if root is None:
         return {}
-    if (root / "lakefile.toml").is_file():
-        return tomllib.loads((root / "lakefile.toml").read_text(encoding="utf-8"))
+    toml = root / "lakefile.toml"
+    if _config_entry_present(toml):
+        try:
+            return tomllib.loads(toml.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise LakefileError(str(exc), source=toml.name) from exc
     lean = root / "lakefile.lean"
-    if not lean.is_file():
+    if not _config_entry_present(lean):
         return {}
-    raw = lean.read_bytes()
+    try:
+        raw = lean.read_bytes()
+        raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LakefileError(str(exc), source=lean.name) from exc
     key = hashlib.sha256(str(root).encode() + b"\0" + raw).hexdigest()[:16]
     cached = CACHE_ROOT / "lakefiles" / f"{key}.toml"
     if not cached.is_file():
-        lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+        try:
+            lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+        except RuntimeError as exc:
+            raise LakefileError(str(exc), source=lean.name) from exc
         with tempfile.TemporaryDirectory(prefix="leanboost-lakefile-") as tmp:
             out = Path(tmp) / "lakefile.toml"
             try:
                 done = subprocess.run([lake, "translate-config", "toml", str(out)], cwd=root, capture_output=True,
                                       text=True, timeout=600, check=False)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                raise LakefileError(str(exc)) from exc
+                raise LakefileError(str(exc), source=lean.name) from exc
             if done.returncode != 0 or not out.is_file():
-                raise LakefileError((done.stderr or done.stdout).strip()[-600:] or f"exit {done.returncode}")
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            tmp_cached = cached.with_suffix(f".tmp{os.getpid()}")
-            shutil.copyfile(out, tmp_cached)
-            os.replace(tmp_cached, cached)
-    return tomllib.loads(cached.read_text(encoding="utf-8"))
+                raise LakefileError(
+                    (done.stderr or done.stdout).strip()[-600:] or f"exit {done.returncode}",
+                    source=lean.name,
+                )
+            try:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                tmp_cached = cached.with_suffix(f".tmp{os.getpid()}")
+                shutil.copyfile(out, tmp_cached)
+                os.replace(tmp_cached, cached)
+            except OSError as exc:
+                raise LakefileError(str(exc), source=lean.name) from exc
+    try:
+        return tomllib.loads(cached.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise LakefileError(str(exc), source=lean.name) from exc
 
 
 def lean_options_for(lakefile: dict[str, Any], module_name: str) -> dict[str, str]:
@@ -198,36 +233,12 @@ def extract_header_info(
     """Extract exact header source through the last `import` line, module name, and header key."""
     if text is None:
         text = file_path.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    imports: list[str] = []
-    import_specs: list[tuple[str, bool, bool, bool]] = []
-    last_header_idx = -1
-    is_module = prelude = False
-    block_depth = 0
-
-    for idx, raw in enumerate(lines):
-        s = raw.strip()
-        if block_depth > 0 or (s.startswith("/-") and not s.startswith("/-!")):
-            block_depth += s.count("/-") - s.count("-/")
-            continue
-        if not s or s.startswith("--"):
-            continue
-        if s in ("module", "prelude"):
-            if s == "module":
-                is_module = True
-            else:
-                prelude = True
-            last_header_idx = idx
-            continue
-        if m := _IMPORT_RE.match(s):
-            imports.append(m["name"])
-            import_specs.append(import_spec(m["name"], is_module, public=bool(m["public"]), meta=bool(m["meta"]),
-                                            all_=bool(m["all"])))
-            last_header_idx = idx
-            continue
-        break
-
-    header_src = "".join(lines[: last_header_idx + 1]) if last_header_idx >= 0 else ""
+    hdr = scan_header(text)
+    imports = list(hdr.names)
+    import_specs = [import_spec(i.name, hdr.is_module, public=i.public, meta=i.meta, all_=i.all)
+                    for i in hdr.imports]
+    is_module, prelude = hdr.is_module, hdr.prelude
+    header_src = text[: hdr.end]
     rel_path = file_path.name
     mod_name = file_path.stem
     if root is not None:
@@ -364,15 +375,25 @@ class FileSessionPool:
         engine: Engine | None = None,
         memory_percent: float | None = None,
         replicas: int = DEFAULT_REPLICAS,
+        allow_toml_fallback: bool = False,
     ) -> None:
         self.root = root.resolve() if root is not None else find_checkout(Path.cwd())
         self.lakefile_error: str | None = None
+        self._lakefile_exc: Exception | None = None
         try:
             self._lakefile = read_lakefile(self.root)
         except LakefileError as exc:
+            source = getattr(exc, "source", "lakefile.lean")
+            if source == "lakefile.toml" and not allow_toml_fallback:
+                if isinstance(exc.__cause__, BaseException):
+                    raise exc.__cause__ from None
+                raise
             self._lakefile = {}
-            self.lakefile_error = f"hint: could not read the project's Lean options from lakefile.lean ({exc}); " \
+            self._lakefile_exc = exc
+            self.lakefile_error = (
+                f"hint: could not read the project's Lean options from {source} ({exc}); "
                 "checking with Lean's defaults"
+            )
         self.package_name = str(self._lakefile.get("name") or "")
         self._lean_options_override = lean_options
         self._sysroot: Path | None = None
@@ -392,8 +413,10 @@ class FileSessionPool:
         if self.root is not None and (self.root / "lean-toolchain").is_file() and (self.root / ".lake").is_dir():
             ctx = checkout_context(self.root, imports)
             return ctx.sysroot, ctx.lean_path
-        has_lake = self.root is not None and (
-            (self.root / "lakefile.toml").is_file() or (self.root / "lakefile.lean").is_file()
+        has_lake = (
+            self.root is not None
+            and self.lakefile_error is None
+            and ((self.root / "lakefile.toml").is_file() or (self.root / "lakefile.lean").is_file())
         )
         sysroot, env = resolve_project_env(project_dir=self.root if has_lake else None, sysroot=self._sysroot)
         lp = tuple(p for p in env.get("LEAN_PATH", "").split(":") if p and p != str(sysroot / "lib" / "lean"))
@@ -458,7 +481,12 @@ class FileSessionPool:
             imports_sig=self._imports_sig(sysroot, lean_path, imports),
         )
         key = self._header_key(sysroot, lean_path, header_spec, imports, options)
-        return self._pool.lease(key, rel_path, lambda: self.engine.start(spec), restart=restart)
+
+        def start() -> Worker:
+            progress.note(f"starting a {self.engine.name} worker for {progress.imports_summary(imports)}")
+            return self.engine.start(spec)
+
+        return self._pool.lease(key, rel_path, start, restart=restart)
 
     def _lease_file(self, info: dict[str, Any], *, restart: bool) -> contextlib.AbstractContextManager[Lease]:
         return self._lease(header_src=info["header_src"], header_spec=info["header_spec"], imports=info["imports"],
@@ -1016,6 +1044,20 @@ def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[
     return _rpc(sock, req, timeout)
 
 
+class DaemonStartError(ConnectionError):
+    """The session daemon could not be started, so nothing was checked: the CLIs exit 3, as with no daemon."""
+
+
+def _start_failure(log_path: Path, offset: int) -> str:
+    """The last line the daemon logged in this start attempt (its error, when it says one), or ''."""
+    with contextlib.suppress(OSError):
+        with log_path.open("rb") as fp:
+            fp.seek(offset)
+            lines = fp.read().decode("utf-8", errors="replace").strip().splitlines()
+        return lines[-1].strip() if lines else ""
+    return ""
+
+
 def _daemon_ping(sock_path: Path) -> dict[str, Any] | None:
     """Reply of `{"op": "ping"}` from the daemon answering on `sock_path`, or None."""
     with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError, ValueError):
@@ -1036,7 +1078,7 @@ def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
         return False
     if no_start:
         return True
-    req_engine = (os.environ.get("LEANBOOST_ENGINE") or "").strip().lower()
+    req_engine = (setting("LEANBOOST_ENGINE") or "").lower()
     if req_engine and info.get("engine") != req_engine:
         return False
     return str(info.get("build", "")) == BUILD_ID
@@ -1090,6 +1132,7 @@ def ensure_daemon(
             cmd += ["--root", str(root)]
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         with log_path.open("ab") as log_fp:
+            log_start = log_fp.tell()
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -1102,8 +1145,9 @@ def ensure_daemon(
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
-                raise RuntimeError(f"leanboost session daemon exited ({proc.returncode}):\n{tail}")
+                why = _start_failure(log_path, log_start)
+                raise DaemonStartError(f"the session daemon exited ({proc.returncode}) before it was ready"
+                                       f"{': ' + why if why else ''}; see {log_path}")
             with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
                 if _rpc(sock_path, {"op": "ping"}, 2.0).get("ok"):
                     proc.returncode = 0  # detached daemon; prevent Popen.__del__ ResourceWarning
@@ -1112,7 +1156,7 @@ def ensure_daemon(
         proc.kill()
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=2.0)
-        raise RuntimeError(f"leanboost session daemon failed to start within 300s; see {log_path}")
+        raise DaemonStartError(f"the session daemon was not ready within 300s; see {log_path}")
 
 
 def serve_daemon(
@@ -1129,10 +1173,22 @@ def serve_daemon(
     staging = session_dir / f".session.sock.{os.getpid()}"
     staging.unlink(missing_ok=True)
 
-    pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent, replicas=replicas)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(staging))
-    srv.listen(64)
+    try:
+        srv.bind(str(staging))
+        srv.listen(64)
+    except OSError as exc:
+        srv.close()
+        staging.unlink(missing_ok=True)
+        print(f"cannot listen on a Unix socket in {session_dir} ({exc}); a sandbox may forbid binding sockets: "
+              "run outside it, or allow Unix sockets there", file=sys.stderr, flush=True)
+        return 1
+    try:
+        pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent, replicas=replicas)
+    except BaseException:
+        srv.close()
+        staging.unlink(missing_ok=True)
+        raise
     os.replace(staging, sock_path)
     inode = sock_path.stat().st_ino
     pid_file = session_dir / "daemon.pid"
@@ -1163,6 +1219,8 @@ def serve_daemon(
                     }
                 elif op == "status":
                     res = pool.status()
+                elif op == "progress":
+                    res = {"ok": True, "notes": progress.since(float(req.get("since", 0.0)))}
                 elif op == "quit":
                     res = {"ok": True, "stopped": True}
                     conn.sendall(json.dumps(res).encode("utf-8") + b"\n")
@@ -1615,6 +1673,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--no-fix", dest="fix", action="store_false")
     p_check.add_argument("--no-start", action="store_true",
                          help="use only a running session daemon; exit 3 if there is none")
+    p_check.add_argument("--warning-as-error", action="store_true",
+                         help="exit 1 when a file has a warning, as `lean -DwarningAsError=true` does")
     _add_overlay_args(p_check)
 
     p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
@@ -1680,11 +1740,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fidelity.add_argument("--json", action="store_true")
     _add_overlay_args(p_fidelity)
 
-    p_remote = sub.add_parser("remote", help="Manage an SSH-forwarded remote execution server (setup, status, stop, tunnel)")
-    p_remote.add_argument("remote_cmd", choices=("setup", "status", "stop", "tunnel"))
-    p_remote.add_argument("target", nargs="?", default=None, help="SSH target (or LEANBOOST_REMOTE)")
+    p_remote = sub.add_parser(
+        "remote", help="Manage an SSH-forwarded remote execution server (use, setup, status, stop, tunnel)"
+    )
+    p_remote.add_argument("remote_cmd", choices=("use", "setup", "status", "stop", "tunnel"))
+    p_remote.add_argument("target", nargs="?", default=None,
+                          help="SSH target (or LEANBOOST_REMOTE, or the one `remote use` saved)")
     p_remote.add_argument("--ssh", default=None, help="SSH command/flags override (or LEANBOOST_REMOTE_SSH)")
-    p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default="auto")
+    p_remote.add_argument("--engine", choices=("auto", "firecracker", "local", "unix_socket"), default=None,
+                          help="How the server runs workers (or LEANBOOST_REMOTE_BACKEND; default auto)")
+    p_remote.add_argument("--off", action="store_true",
+                          help="`remote use --off`: check locally again, keeping the saved remote for `remote` commands")
     p_remote.add_argument("--port", type=int, default=8000, help="Local 127.0.0.1 port for `remote tunnel` (Kimina API)")
     p_remote.add_argument("--sock", default=None, help="Local Unix socket path for `remote tunnel` (0600, safer than TCP)")
     p_remote.add_argument(
@@ -1702,7 +1768,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .config import ConfigError
+
     args = build_parser().parse_args(argv)
+    try:
+        return _main(args)
+    except ConfigError as exc:
+        print(f"leanboost-session: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     if args.cmd == "serve":
         return serve_daemon(
             Path(args.session_dir),

@@ -56,7 +56,7 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 
 - Linux. The worker uses `fork()`.
 - Python 3.11 or later.
-- Lean 4.34 to 4.37. The tests run on 4.34.1, 4.36.0 and 4.37.0-rc1.
+- Lean 4.33 to 4.37. The tests run on 4.33.1, 4.34.1, 4.36.0 and 4.37.0.
 - [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
 - git and a C compiler (`cc`), to build the worker the first time.
 - A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
@@ -64,12 +64,14 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.5.1
-# or: pip install git+https://github.com/rudygt/leanboost@v0.5.1
+uv tool install git+https://github.com/rudygt/leanboost@v0.7.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.7.0
 ```
 
 This installs three commands: `leanboost-session`, `leanboost-lemmas` and `leanboost-discover`.
-The first run builds the worker for your toolchain, once ([details](docs/sessions.md#the-first-run)).
+The first run builds the worker for your toolchain, once ([details](docs/sessions.md#the-first-run)). For
+Python imports (`from leanboost import Client`, new in 0.6.0), install into your application
+environment instead of `uv tool install` ([Python API](docs/python.md#install-into-a-python-environment)).
 
 ## Quick start
 
@@ -149,6 +151,8 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Documentation
 
+- [Python API](docs/python.md): experimental synchronous `Client` for checking overlays,
+  inspecting goals and comparing tactics from Python ([example](examples/quickstart.py)).
 - [Checking files](docs/sessions.md): every `leanboost-session` command, the daemon, the first
   run, and applying Lean's fixes from Python.
 - [Scoped builds](docs/scoped-builds.md): detecting when a change can't affect importers, so a build
@@ -165,13 +169,26 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.5.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.7.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
-`text` over RPC) and check it without writing the file. 0.5.1 makes `fidelity` after a proof edit
-faster and stricter: it now catches `abbrev` to `def`, `instance` to `def`, a changed instance
-priority and a changed private definition.
+`text` over RPC) and check it without writing the file. 0.5.1 made `fidelity` after a proof edit
+faster and stricter: it catches `abbrev` to `def`, `instance` to `def`, a changed instance
+priority and a changed private definition. 0.5.2 fixed two ways the `fidelity` and `profile`
+checks could pass falsely: against a baseline that failed to elaborate, and with `--save` and
+`--baseline` naming the same file. 0.6.0 added an experimental Python API: a synchronous
+[`Client`](docs/python.md) that checks a candidate's text, reads goals and compares tactics
+without writing the file, with typed results and its own exceptions for requests that could not run.
+0.6.1 reads a file's header as Lean does, so a file whose imports share a line with a comment
+or with each other is no longer refused; `profile`'s pareto-simpler verdict refuses a candidate
+that trades a warning for a different one; and a `remote tunnel` on TCP now requires the server,
+not only the client, to enforce a token.
+0.6.2 runs on Lean 4.33, whose older memory allocator the worker now supports, so projects
+pinned to 4.33.1 can use it.
+0.7.0 saves the remote in a config file (`leanboost-session remote use`), so an agent's
+fresh shells need no variables; adds `check --warning-as-error`; prints progress to stderr
+while a slow check starts a worker or deploys a remote; and is tested on Lean 4.37.0.
 The commands and options may still change before 1.0.
 
 ## Development

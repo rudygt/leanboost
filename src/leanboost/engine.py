@@ -17,7 +17,6 @@ there, as it does the toolchain and the `.olean` files on `spec.lean_path`.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -72,8 +71,10 @@ class Engine(Protocol):
 
 
 def default_engine() -> Engine:
-    """The engine `LEANBOOST_ENGINE` names (default `local`)."""
-    name = os.environ.get("LEANBOOST_ENGINE", "local")
+    """The engine `LEANBOOST_ENGINE` (or the config file's `engine`) names (default `local`)."""
+    from .config import setting
+
+    name = setting("LEANBOOST_ENGINE", "local") or "local"
     if name == "local":
         from .local_engine import LocalForkEngine
 

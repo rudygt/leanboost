@@ -54,6 +54,14 @@ class TestFileSession(unittest.TestCase):
     def _diags(res: dict) -> list[tuple[int, str, str]]:
         return sorted((d["line"], d["severity"], d["message"]) for d in res["diagnostics"])
 
+    def test_header_after_a_comment_on_the_same_line(self) -> None:
+        f = self.tmp / "Inline.lean"
+        f.write_text("/- c -/ import Init import Init.Core\n\ntheorem t : True := trivial\n", encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertFalse(res.get("header_changed"), res)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self._diags(res), self._lean(f))
+
     def test_incremental_check_goals_try_and_lookup(self) -> None:
         mod_file = self.tmp / "Sample.lean"
         mod_file.write_text(
@@ -1030,6 +1038,29 @@ class TestHeaderInfo(unittest.TestCase):
                          self._spec("module\nimport A\nimport B"))
         # Every import of a file that is not a `module` is exported, with `public` or without.
         self.assertEqual(self._spec("public import A"), self._spec("import A"))
+
+    def test_header_tokens_can_share_lines_with_comments_and_each_other(self) -> None:
+        two = self._spec("import A\nimport B")
+        for header in (
+            "/- c -/ import A\nimport B",
+            "/- Copyright\n   c -/ import A import B",
+            "/- a /- nested -/ b -/\nimport A /- spans\nlines -/ import B",
+            "import\n  A\nimport B",
+        ):
+            self.assertEqual(self._spec(header), two, header)
+
+    def test_header_src_ends_with_the_header(self) -> None:
+        def src(text: str) -> str:
+            return extract_header_info(Path("H.lean"), text=text)["header_src"]
+
+        self.assertEqual(src("/- c -/ import A\n\ndef x := 1\n"), "/- c -/ import A\n")
+        self.assertEqual(src("import A /- x\n y -/\ndef x := 1\n"), "import A /- x\n y -/\n")
+        self.assertEqual(src("import A def x := 1\n"), "import A ")
+        # `public` and `meta` start commands too: they are header tokens only before `import`.
+        self.assertEqual(src("module\npublic import A\n\npublic section\n"), "module\npublic import A\n")
+        self.assertEqual(src("meta def x := 1\n"), "")
+        # A doc comment is a command, so it ends the header.
+        self.assertEqual(src("/-! doc -/\nimport A\n"), "")
 
 
 class TestLeanOptions(unittest.TestCase):

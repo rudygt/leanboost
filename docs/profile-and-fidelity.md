@@ -19,7 +19,9 @@ Each command reports elaboration time (`elab_ms`), deterministic `heartbeats`
 - `--fresh` re-elaborates every command from a clean state with warm imports; without it,
   unchanged prefix commands are reused from the warm session.
 - With `--baseline base.json`, `profile` reports total and per-declaration deltas plus an
-  anti-golf **`pareto-simpler`** verdict: the candidate must compile with no new warnings,
+  anti-golf **`pareto-simpler`** verdict: the candidate must compile with no new warnings
+  (each of its warnings must be one the baseline has in the same declaration; `new_warnings`
+  lists any that are not),
   use strictly fewer tactics or syntax tokens (with neither increasing), and stay within
   `+5%` of baseline heartbeats. Packing tactics onto one line with `;` does not reduce
   `tactics` or `tokens`, and replacing explicit proofs with slow search tactics fails the

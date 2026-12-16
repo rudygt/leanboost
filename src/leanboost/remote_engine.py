@@ -29,8 +29,11 @@ import zlib
 from pathlib import Path
 from typing import Any
 
+from . import progress
+from .config import config_path, setting
 from .engine import WorkerSpec
 from .firecracker_engine import UnixHTTPConnection
+from .header import scan_header
 from .remote_server import OVERLAY_EXECUTE_PATH, extract_snippet_header
 from .session import BUILD_ID, _resolve_root, read_lakefile
 from .toolchain import CACHE_ROOT, dependency_dirs, file_imports, lean_version
@@ -122,7 +125,7 @@ def _package_tar_gz() -> bytes:
 
 
 def _ssh_base_cmd(ssh_override: str | None = None) -> list[str]:
-    raw = ssh_override or os.environ.get("LEANBOOST_REMOTE_SSH") or "ssh"
+    raw = ssh_override or setting("LEANBOOST_REMOTE_SSH") or "ssh"
     return shlex.split(raw)
 
 
@@ -157,8 +160,12 @@ if not ready.is_file():
 sys.path.insert(0, str(pkg_root))
 from leanboost.remote_server import _remote_http, ensure_remote_daemon, DEFAULT_REMOTE_DIR
 
-sock = ensure_remote_daemon(DEFAULT_REMOTE_DIR, engine_mode=engine_mode)
-health = _remote_http(sock, "GET", "/health", timeout=5.0)
+try:
+    sock = ensure_remote_daemon(DEFAULT_REMOTE_DIR, engine_mode=engine_mode)
+    health = _remote_http(sock, "GET", "/health", timeout=5.0)
+except Exception as exc:
+    print(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}))
+    sys.exit(0)
 print(json.dumps({"ok": True, "sock": str(sock), "build": build_id, "health": health}))
 """
 
@@ -182,6 +189,7 @@ class RemoteTransport:
         self._tunnel_dir: Path | None = None
         self._ssh_proc: subprocess.Popen[bytes] | None = None
         self._closed = False
+        self.remote_health: dict[str, Any] = {}  # the daemon's `/health`, as the last bootstrap read it
 
     @property
     def is_direct_unix(self) -> bool:
@@ -218,7 +226,10 @@ class RemoteTransport:
         script_b64 = base64.b64encode(_REMOTE_BOOTSTRAP_PY.encode("utf-8")).decode("ascii")
         loader = "import sys,base64;exec(base64.b64decode(sys.argv[3]))"
         remote_cmd = shlex.join(["python3", "-c", loader, BUILD_ID, self.remote_engine_mode, script_b64])
+        progress.note(f"remote {host}: connecting over SSH")
         for send_tar in (False, True):
+            if send_tar:
+                progress.note(f"remote {host}: deploying leanboost {BUILD_ID} and starting its server")
             payload = base64.b64encode(_package_tar_gz()).decode("ascii") if send_tar else ""
             proc = subprocess.run(
                 [*base, "-o", "BatchMode=yes", host, remote_cmd],
@@ -238,7 +249,8 @@ class RemoteTransport:
             if info.get("need_pkg") and not send_tar:
                 continue
             if not info.get("ok"):
-                raise RuntimeError(f"remote daemon bootstrap failed on {host!r}: {info}")
+                raise RuntimeError(f"remote daemon bootstrap failed on {host!r}: {info.get('error') or info}")
+            self.remote_health = info.get("health") if isinstance(info.get("health"), dict) else {}
             return str(info["sock"])
         raise RuntimeError(f"failed to deploy leanboost {BUILD_ID} to {host!r}")
 
@@ -541,7 +553,8 @@ class RemoteWorker:
         self._dirty_kib = 0
         self.startup_s = 0.0
         self.native = False
-        self.ready_info: dict[str, Any] = {"pid": 0, "is_module": spec.header_src.lstrip().startswith("module")}
+        self.ready_info: dict[str, Any] = {"pid": 0, "is_module": scan_header(spec.header_src).is_module}
+        self._first_request = True
 
         t0 = time.monotonic()
         self._sync_missing_cas([sha for _, _, sha in cone])
@@ -557,6 +570,8 @@ class RemoteWorker:
         if not missing:
             return
         to_send = [(d, self._cone_by_sha[d]) for d in missing if d in self._cone_by_sha]
+        if to_send:
+            progress.note(f"remote {getattr(self.transport, 'target', 'server')}: uploading {len(to_send)} built file(s) of this project")
         # Upload in bounded batches of up to 64 files so frames stay crisp
         for i in range(0, len(to_send), 64):
             batch = _pack_cas_upload(to_send[i : i + 64])
@@ -624,6 +639,14 @@ class RemoteWorker:
             if file_sha not in self._sent_shas:
                 req["file_text"] = file_text
 
+        if self._first_request:
+            self._first_request = False
+            imports = progress.imports_summary(scan_header(self.spec.header_src).names)
+            progress.note(
+                f"remote {getattr(self.transport, 'target', 'server')}: first request for {imports}; the server may "
+                f"be installing {self.toolchain or 'the toolchain'}, fetching dependencies and starting a worker, "
+                "which can take a minute or more the first time"
+            )
         t0 = time.monotonic()
         try:
             for _ in range(3):
@@ -672,13 +695,14 @@ class RemoteEngine:
     concurrent = True  # the server queues requests
 
     def __init__(self, target: str | None = None, *, ssh_cmd: str | None = None) -> None:
-        resolved = (target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
+        resolved = (target or setting("LEANBOOST_REMOTE") or "").strip()
         if not resolved:
-            raise RuntimeError("LEANBOOST_ENGINE=remote requires LEANBOOST_REMOTE=<ssh-host> (or unix:///path/to/sock)")
+            raise RuntimeError("the remote engine needs a target: set LEANBOOST_REMOTE=<ssh-host> (or "
+                               "unix:///path/to/sock), or run `leanboost-session remote use <ssh-host>`")
         self.transport = RemoteTransport(
             resolved,
             ssh_cmd=ssh_cmd,
-            remote_engine_mode=os.environ.get("LEANBOOST_REMOTE_BACKEND", "auto"),
+            remote_engine_mode=setting("LEANBOOST_REMOTE_BACKEND", "auto") or "auto",
         )
 
     def start(self, spec: WorkerSpec) -> RemoteWorker:
@@ -777,15 +801,51 @@ def format_remote_stats(health: dict[str, Any], target: str) -> str:
     return "\n".join(lines)
 
 
+def cli_use(args: argparse.Namespace) -> int:
+    """`remote use`: save a remote (and the remote engine) to the config file, show what is saved, or `--off`."""
+    from .config import load, save
+
+    data = load()
+    path = config_path()
+    if args.off:
+        data.pop("engine", None)
+        save(data, path)
+        print(f"checks run locally again ({path}); `remote` commands still default to the saved remote")
+        return 0
+    if args.target:
+        remote = {"target": args.target.strip()}
+        if args.ssh:
+            remote["ssh"] = args.ssh
+        if args.engine:
+            remote["backend"] = args.engine
+        data["engine"] = "remote"
+        data["remote"] = remote
+        save(data, path)
+    shown = {name: (setting(name), "environment" if (os.environ.get(name) or "").strip() else str(path))
+             for name in ("LEANBOOST_ENGINE", "LEANBOOST_REMOTE", "LEANBOOST_REMOTE_SSH", "LEANBOOST_REMOTE_BACKEND")}
+    if args.json:
+        print(json.dumps({"config": str(path), **{k: v for k, (v, _) in shown.items()}}))
+        return 0
+    if args.target:
+        print(f"saved to {path}: checks now run on {args.target.strip()}")
+    for name, (value, source) in shown.items():
+        print(f"{name}={value if value is not None else ''}" + (f"  (from {source})" if value is not None else ""))
+    return 0
+
+
 def cli_remote(args: argparse.Namespace) -> int:
-    target = (args.target or os.environ.get("LEANBOOST_REMOTE") or "").strip()
+    if args.remote_cmd == "use":
+        return cli_use(args)
+    target = (args.target or setting("LEANBOOST_REMOTE") or "").strip()
     if not target:
-        print("leanboost-remote: specify an SSH target or set LEANBOOST_REMOTE", file=sys.stderr)
+        print("leanboost-remote: specify an SSH target, set LEANBOOST_REMOTE, or save one with "
+              "`leanboost-session remote use <ssh-host>`", file=sys.stderr)
         return 2
 
     root = _resolve_root(args.root)
     cmd = args.remote_cmd
-    transport = RemoteTransport(target, ssh_cmd=args.ssh, remote_engine_mode=args.engine)
+    backend = args.engine or setting("LEANBOOST_REMOTE_BACKEND", "auto") or "auto"
+    transport = RemoteTransport(target, ssh_cmd=args.ssh, remote_engine_mode=backend)
     try:
         if cmd == "setup":
             toolchain = ""
@@ -935,6 +995,17 @@ def cli_remote(args: argparse.Namespace) -> int:
                 )
                 return 2
             remote_sock = transport._ensure_remote_deployed()
+            # The client's token says nothing about the server's: a server started without one accepts anybody.
+            if (not local_sock_arg and not getattr(args, "allow_unauthenticated", False)
+                    and transport.remote_health.get("auth_required") is not True):
+                print(
+                    "leanboost-remote tunnel: refusing to bind TCP 127.0.0.1: the remote server does not require a "
+                    "token (start it with LEANBOOST_REMOTE_TOKEN set in its environment), so any local user could "
+                    "reach it. Forward to a private Unix socket with --sock /path/to/remote.sock, or pass "
+                    "--allow-unauthenticated.",
+                    file=sys.stderr,
+                )
+                return 2
             base = transport._ssh_cmd_prefix()
             if local_sock_arg:
                 lp = Path(local_sock_arg).expanduser().resolve()

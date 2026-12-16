@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -221,6 +222,104 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
             self.assertEqual(_remote_daemon_build(Path("/tmp/x.sock"), "auto"), BUILD_ID)
             self.assertEqual(_remote_daemon_build(Path("/tmp/x.sock"), "unix_socket"), BUILD_ID)
             self.assertNotEqual(_remote_daemon_build(Path("/tmp/x.sock"), "firecracker"), BUILD_ID)
+
+    def _serve(self, root: Path, token: str | None) -> Path:
+        """A real remote server on a Unix socket, started with `token` (or none) in its environment."""
+        env = {"LEANBOOST_REMOTE_TOKEN": token or "", "LEAN_SERVER_API_KEY": ""}
+        hub = RemoteSessionHub(root / "state", engine=UnixSocketEngine(), max_open=1)
+        self.addCleanup(hub.close)
+        with patch.dict(os.environ, env):
+            handler = make_handler(hub, [time.monotonic()], threading.Event())
+        sock = root / "server.sock"
+        srv = ThreadingUnixHTTPServer(str(sock), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return sock
+
+    def test_health_reports_whether_the_server_requires_a_token(self) -> None:
+        from leanboost.remote_server import _remote_http
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-auth-") as td:
+            open_sock = self._serve(Path(td) / "open", None)
+            locked_sock = self._serve(Path(td) / "locked", "s3cret")
+            # A client token proves nothing about the server: this one accepts it, and anybody else.
+            with patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": "s3cret"}):
+                self.assertIs(_remote_http(open_sock, "GET", "/health")["auth_required"], False)
+                self.assertIs(_remote_http(locked_sock, "GET", "/health")["auth_required"], True)
+
+    def test_a_daemon_that_refuses_the_token_is_not_replaced(self) -> None:
+        from leanboost.remote_server import RemoteAuthError, ensure_remote_daemon
+        from leanboost.remote_server import main as remote_server_main
+
+        with tempfile.TemporaryDirectory(prefix="leanboost-auth-") as td:
+            root = Path(td)
+            sock = self._serve(root, "s3cret")
+            for tok in ("wrong", ""):
+                with (patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": tok, "LEAN_SERVER_API_KEY": ""}),
+                      patch("leanboost.remote_server.subprocess.Popen") as popen):
+                    with self.assertRaises(RemoteAuthError):
+                        _remote_daemon_build(sock)
+                    with self.assertRaises(RemoteAuthError) as ctx:
+                        ensure_remote_daemon(root, sock_path=sock)
+                    self.assertIn("LEANBOOST_REMOTE_TOKEN", str(ctx.exception))
+                    # The daemon CLI says so in one line, without a traceback.
+                    with patch("sys.stderr", new_callable=io.StringIO) as err:
+                        self.assertEqual(remote_server_main(["ensure", "--state-dir", str(root),
+                                                             "--sock", str(sock)]), 1)
+                    self.assertTrue(err.getvalue().startswith("leanboost-remote: "), err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    popen.assert_not_called()
+                self.assertTrue(sock.is_socket(), "the live daemon's socket must stay")
+
+    def test_requests_with_a_timeout_that_is_not_a_positive_finite_number_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="leanboost-timeout-") as td:
+            sock = self._serve(Path(td), None)
+
+            def post(path: str, raw: str) -> tuple[int, dict[str, Any]]:
+                conn = UnixHTTPConnection(sock, timeout=10.0)
+                try:
+                    conn.request("POST", path, body=raw.encode(), headers={"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    return resp.status, json.loads(resp.read())
+                finally:
+                    conn.close()
+
+            for bad in ("NaN", "Infinity", "-1", "1e9", '"soon"', "true", "[]"):
+                for path, body in (("/api/check", '{"snippets": [], "timeout": %s}'),
+                                   ("/verify", '{"codes": [], "timeout": %s}'),
+                                   ("/api/v1/session/execute", '{"op": "check", "timeout": %s}')):
+                    status, res = post(path, body % bad)
+                    self.assertEqual(status, 400, (path, bad, res))
+                    self.assertIn("timeout", res["error"], (path, bad))
+            # An empty batch with a valid timeout (or Kimina's 0 for the default) is fine.
+            for ok in ("30", "0", "null"):
+                self.assertEqual(post("/api/check", '{"snippets": [], "timeout": %s}' % ok)[0], 200, ok)
+
+    def test_tunnel_refuses_tcp_to_a_server_that_does_not_require_a_token(self) -> None:
+        from leanboost.session import main as session_main
+
+        def deployed(health: dict[str, Any]) -> Callable[[RemoteTransport], str]:
+            def fake(transport: RemoteTransport) -> str:
+                transport.remote_health = health
+                return "/tmp/remote/server.sock"
+            return fake
+
+        argv = ["remote", "tunnel", "worker@example.invalid", "--port", "19876"]
+        with patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": "s3cret"}):
+            for health, rc in (({"ok": True, "auth_required": False}, 2), ({"ok": True}, 2),
+                               ({"ok": True, "auth_required": True}, 0)):
+                with (patch.object(RemoteTransport, "_ensure_remote_deployed", autospec=True,
+                                   side_effect=deployed(health)),
+                      patch("leanboost.remote_engine.subprocess.call", return_value=0) as call):
+                    self.assertEqual(session_main(argv), rc, health)
+                    self.assertEqual(call.called, rc == 0, health)
+            # `--allow-unauthenticated` still opens it.
+            with (patch.object(RemoteTransport, "_ensure_remote_deployed", autospec=True,
+                               side_effect=deployed({"ok": True, "auth_required": False})),
+                  patch("leanboost.remote_engine.subprocess.call", return_value=0) as call):
+                self.assertEqual(session_main([*argv, "--allow-unauthenticated"]), 0)
+                call.assert_called_once()
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")

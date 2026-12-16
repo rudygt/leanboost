@@ -64,6 +64,26 @@ class TestCompareInterface(unittest.TestCase):
         self.assertFalse(compare_profile(base, cand)["pareto_simpler"])
         self.assertTrue(compare_profile(dict(base, ok=True), cand)["pareto_simpler"])
 
+    def test_a_warning_traded_for_another_is_a_new_warning(self) -> None:
+        def prof(tactics: int, *warnings: tuple[int, str]) -> dict:
+            return {"ok": True, "total_tactics": tactics, "total_tokens": 10 * tactics, "total_heartbeats": 100,
+                    "commands": [{"start_line": 1, "end_line": 4, "decls": ["a"]},
+                                 {"start_line": 6, "end_line": 9, "decls": ["b"]}],
+                    "diagnostics": [{"severity": "warning", "line": ln, "col": 2, "message": m} for ln, m in warnings]}
+
+        base = prof(9, (2, "unused variable `h`"))
+        traded = compare_profile(base, prof(5, (3, "declaration uses 'sorry'")))
+        self.assertEqual(traded["candidate_warnings"], traded["baseline_warnings"])
+        self.assertFalse(traded["pareto_simpler"])
+        self.assertEqual(traded["new_warnings"], [{"decl": "a", "message": "declaration uses 'sorry'"}])
+        # The same warning in another declaration is new there too.
+        self.assertFalse(compare_profile(base, prof(5, (7, "unused variable `h`")))["pareto_simpler"])
+        # A warning that only moved lines within its declaration is not new; dropping one is fine.
+        moved = compare_profile(base, prof(5, (4, "unused variable `h`")))
+        self.assertEqual(moved["new_warnings"], [])
+        self.assertTrue(moved["pareto_simpler"])
+        self.assertTrue(compare_profile(base, prof(5))["pareto_simpler"])
+
     def test_save_and_baseline_on_one_file_are_refused_before_anything_is_written(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             f, snap = Path(d) / "Foo.lean", Path(d) / "base.json"

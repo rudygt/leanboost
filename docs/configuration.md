@@ -17,6 +17,9 @@
 | `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
 | `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
 | `LEANBOOST_LEMMA_DB` | lemma index that `check` takes name suggestions from (default: the project's) |
-| `LEANBOOST_ENGINE` | where workers run: `local` (default), `remote` or `firecracker` |
+| `LEANBOOST_ENGINE` | where workers run: `local` (default), `remote` or `firecracker`; also the config file's `engine` |
+| `LEANBOOST_CONFIG` | the config file (default `~/.config/leanboost/config.toml`) |
 
 The variables of the `remote` and `firecracker` engines are listed in [Engines](engines.md#variables).
+The engine and the remote's settings can also live in a [config file](engines.md#config-file),
+which `leanboost-session remote use` writes; a variable that is set wins over it.

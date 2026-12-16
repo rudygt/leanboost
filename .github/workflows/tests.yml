@@ -7,11 +7,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - lean: v4.33.1
+            python: "3.13"
           - lean: v4.34.1
             python: "3.12"
           - lean: v4.36.0
             python: "3.11"
-          - lean: v4.37.0-rc1
+          - lean: v4.37.0
             python: "3.14"
     steps:
       - uses: actions/checkout@v4
