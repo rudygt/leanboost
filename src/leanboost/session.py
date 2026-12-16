@@ -1044,6 +1044,20 @@ def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[
     return _rpc(sock, req, timeout)
 
 
+class DaemonStartError(ConnectionError):
+    """The session daemon could not be started, so nothing was checked: the CLIs exit 3, as with no daemon."""
+
+
+def _start_failure(log_path: Path, offset: int) -> str:
+    """The last line the daemon logged in this start attempt (its error, when it says one), or ''."""
+    with contextlib.suppress(OSError):
+        with log_path.open("rb") as fp:
+            fp.seek(offset)
+            lines = fp.read().decode("utf-8", errors="replace").strip().splitlines()
+        return lines[-1].strip() if lines else ""
+    return ""
+
+
 def _daemon_ping(sock_path: Path) -> dict[str, Any] | None:
     """Reply of `{"op": "ping"}` from the daemon answering on `sock_path`, or None."""
     with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError, ValueError):
@@ -1118,6 +1132,7 @@ def ensure_daemon(
             cmd += ["--root", str(root)]
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
         with log_path.open("ab") as log_fp:
+            log_start = log_fp.tell()
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -1130,8 +1145,9 @@ def ensure_daemon(
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                tail = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
-                raise RuntimeError(f"leanboost session daemon exited ({proc.returncode}):\n{tail}")
+                why = _start_failure(log_path, log_start)
+                raise DaemonStartError(f"the session daemon exited ({proc.returncode}) before it was ready"
+                                       f"{': ' + why if why else ''}; see {log_path}")
             with contextlib.suppress(FileNotFoundError, ConnectionRefusedError, OSError):
                 if _rpc(sock_path, {"op": "ping"}, 2.0).get("ok"):
                     proc.returncode = 0  # detached daemon; prevent Popen.__del__ ResourceWarning
@@ -1140,7 +1156,7 @@ def ensure_daemon(
         proc.kill()
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.wait(timeout=2.0)
-        raise RuntimeError(f"leanboost session daemon failed to start within 300s; see {log_path}")
+        raise DaemonStartError(f"the session daemon was not ready within 300s; see {log_path}")
 
 
 def serve_daemon(
@@ -1157,10 +1173,22 @@ def serve_daemon(
     staging = session_dir / f".session.sock.{os.getpid()}"
     staging.unlink(missing_ok=True)
 
-    pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent, replicas=replicas)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(str(staging))
-    srv.listen(64)
+    try:
+        srv.bind(str(staging))
+        srv.listen(64)
+    except OSError as exc:
+        srv.close()
+        staging.unlink(missing_ok=True)
+        print(f"cannot listen on a Unix socket in {session_dir} ({exc}); a sandbox may forbid binding sockets: "
+              "run outside it, or allow Unix sockets there", file=sys.stderr, flush=True)
+        return 1
+    try:
+        pool = FileSessionPool(root=root, max_open=max_open, memory_percent=memory_percent, replicas=replicas)
+    except BaseException:
+        srv.close()
+        staging.unlink(missing_ok=True)
+        raise
     os.replace(staging, sock_path)
     inode = sock_path.stat().st_ino
     pid_file = session_dir / "daemon.pid"

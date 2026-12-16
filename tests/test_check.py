@@ -12,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
+import unittest.mock
 from unittest.mock import patch
 
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
@@ -159,6 +160,65 @@ class TestUncheckedExitStatus(unittest.TestCase):
         self.assertEqual(rc, 3, out.getvalue())
         self.assertIn("no running session", out.getvalue())
         start.assert_not_called()
+
+    def run_unstartable(self, *flags: str) -> tuple[int, str, str]:
+        """A check whose daemon cannot bind its socket: the session dir's path is too long for a Unix socket."""
+        sdir = self.tmp / ("s" * 120)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--session-dir", str(sdir),
+                               "--no-fix", *flags])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_a_daemon_that_cannot_bind_its_socket_exits_3_and_says_why(self) -> None:
+        rc, out, err = self.run_unstartable()
+        self.assertEqual(rc, 3, err)
+        self.assertIn("session daemon exited (1) before it was ready: cannot listen on a Unix socket", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(out, "")
+
+    def test_a_daemon_that_cannot_start_prints_an_unchecked_json_result(self) -> None:
+        rc, out, err = self.run_unstartable("--json")
+        self.assertEqual(rc, 3, err)
+        res = json.loads(out)
+        self.assertEqual((res["ok"], res["status"]), (False, "unchecked"))
+        self.assertNotIn("diagnostics", res)
+        self.assertIn("cannot listen on a Unix socket", res["error"])
+
+    def test_a_daemon_that_exits_early_exits_3_with_its_last_log_line(self) -> None:
+        def crash(*_a: Any, stdout: Any, **_k: Any) -> Any:
+            stdout.write(b"Traceback (most recent call last):\nRuntimeError: no worker for you\n")
+            stdout.flush()
+            proc = unittest.mock.MagicMock(returncode=2)
+            proc.poll.return_value = 2
+            return proc
+
+        sdir = self.tmp / "sess"
+        sdir.mkdir()
+        (sdir / "daemon.log").write_bytes(b"an older run's last line\n")
+        out, err = io.StringIO(), io.StringIO()
+        with patch("leanboost.session.subprocess.Popen", side_effect=crash), redirect_stdout(out), redirect_stderr(err):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--session-dir", str(sdir),
+                               "--no-fix", "--json"])
+        self.assertEqual(rc, 3, err.getvalue())
+        self.assertIn("exited (2) before it was ready: RuntimeError: no worker for you", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["status"], "unchecked")
+
+    def test_a_daemon_that_never_gets_ready_exits_3(self) -> None:
+        proc = unittest.mock.MagicMock()
+        proc.poll.return_value = None
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch("leanboost.session.subprocess.Popen", return_value=proc),
+            patch("leanboost.session.time.monotonic", side_effect=[0.0, 0.0, 301.0]),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp),
+                               "--session-dir", str(self.tmp / "sess"), "--no-fix"])
+        self.assertEqual(rc, 3, err.getvalue())
+        self.assertIn("not ready within 300s", err.getvalue())
+        proc.kill.assert_called_once()
 
     def test_lean_errors_exit_1(self) -> None:
         diag = {"line": 1, "col": 0, "severity": "error", "message": "boom"}

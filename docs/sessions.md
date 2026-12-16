@@ -25,7 +25,9 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
 
 - Exit status: 0 when the file has no errors, 1 when it has an error or its check timed out,
   and 3 when the session could not check the file at all, so a script can fall back to
-  `lake build`. With `--warning-as-error` a warning also exits 1, as
+  `lake build`. That includes a session daemon that could not start, for example in a sandbox
+  that forbids Unix sockets; with `--json` such a file prints `"status": "unchecked"` and no
+  `diagnostics`. With `--warning-as-error` a warning also exits 1, as
   `lean -DwarningAsError=true` does, so `check` can stand in for `lean` in a Makefile or CI.
 - Information messages print too, such as the output of `#print axioms`.
 - A check still running after 3 seconds prints what it is waiting on to stderr: a worker

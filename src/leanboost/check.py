@@ -53,7 +53,7 @@ def _check(sock: Path, file: Path, timeout: float, *, text: str | None = None) -
         try:
             return fut.result()
         except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"session unavailable ({exc})"}
+            return {"ok": False, "status": "unchecked", "error": f"session unavailable ({exc})"}
 
 
 def _show_progress(sock: Path, fut: Future[Any], since: float, label: str) -> None:
@@ -169,6 +169,10 @@ def cli_check(args: argparse.Namespace) -> int:
         sock = ensure_daemon(sdir, root, no_start=args.no_start, require_overlay=has_overlay)
     except ConnectionError as exc:
         print(f"leanboost-check: {exc}", file=sys.stderr)
+        if args.json:
+            for _ in files:
+                print(json.dumps({"ok": False, "status": "unchecked", "error": str(exc), "fixes": [],
+                                  "fixes_kept": False, "name_hints": {}}, ensure_ascii=False))
         return 3
     catalog = Path(os.environ.get("LEANBOOST_LEMMA_DB") or (store_path(root) if root else Path("/nonexistent")))
     home = package_name(root) if root else ""
