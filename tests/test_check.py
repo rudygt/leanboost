@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -203,6 +204,31 @@ class TestUncheckedExitStatus(unittest.TestCase):
         self.assertEqual(rc, 3, err.getvalue())
         self.assertIn("exited (2) before it was ready: RuntimeError: no worker for you", err.getvalue())
         self.assertEqual(json.loads(out.getvalue())["status"], "unchecked")
+
+    def test_a_session_dir_that_cannot_be_made_exits_3_and_names_the_fix(self) -> None:
+        blocker = self.tmp / "not-a-dir"
+        blocker.write_text("")
+        out, err = io.StringIO(), io.StringIO()
+        with patch("leanboost.session.subprocess.Popen") as start, redirect_stdout(out), redirect_stderr(err):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp),
+                               "--session-dir", str(blocker / "sess"), "--no-fix", "--json"])
+        self.assertEqual(rc, 3, err.getvalue())
+        self.assertIn(f"cannot start a session daemon in {blocker / 'sess'}", err.getvalue())
+        self.assertIn("LEANBOOST_SESSION_DIR", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["status"], "unchecked")
+        start.assert_not_called()
+
+    def test_a_read_only_session_cache_exits_3(self) -> None:
+        def read_only(*_a: Any, **_k: Any) -> None:
+            raise OSError(errno.EROFS, "Read-only file system", str(self.tmp / "ro"))
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch("leanboost.session.Path.mkdir", read_only), redirect_stdout(out), redirect_stderr(err):
+            rc = session_main(["check", str(self.file), "--root", str(self.tmp),
+                               "--session-dir", str(self.tmp / "ro" / "sess"), "--no-fix"])
+        self.assertEqual(rc, 3, err.getvalue())
+        self.assertIn("Read-only file system", err.getvalue())
 
     def test_a_daemon_that_never_gets_ready_exits_3(self) -> None:
         proc = unittest.mock.MagicMock()
