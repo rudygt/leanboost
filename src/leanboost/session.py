@@ -1106,6 +1106,16 @@ def ensure_daemon(
     if no_start:
         raise ConnectionError(f"no running session at {session_dir}")
 
+    try:
+        return _start_daemon(session_dir, root, sock_path, max_open=max_open, no_start=no_start)
+    except DaemonStartError:
+        raise
+    except OSError as exc:  # the session directory, its lock or its log cannot be made, or Python cannot be run
+        raise DaemonStartError(f"cannot start a session daemon in {session_dir} ({exc}); "
+                               "LEANBOOST_SESSION_DIR can name a writable directory instead") from exc
+
+
+def _start_daemon(session_dir: Path, root: Path | None, sock_path: Path, *, max_open: int, no_start: bool) -> Path:
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = session_dir / "session.lock"
     with lock_path.open("a+") as lock_fp:
