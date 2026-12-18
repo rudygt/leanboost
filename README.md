@@ -66,8 +66,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.7.1
-# or: pip install git+https://github.com/rudygt/leanboost@v0.7.1
+uv tool install git+https://github.com/rudygt/leanboost@v0.8.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.8.0
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
@@ -170,7 +170,7 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.7.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.8.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
@@ -192,6 +192,8 @@ fresh shells need no variables; adds `check --warning-as-error`; prints progress
 while a slow check starts a worker or deploys a remote; and is tested on Lean 4.37.0.
 0.7.1 exits 3 (not checked), not 1, when the session daemon cannot start, for example in a
 sandbox that forbids Unix sockets or mounts the session cache read-only.
+0.8.0 runs on macOS (Apple silicon): the local engine, where each request runs in the warm
+worker instead of a fork of it, and the `remote` engine as a client.
 The commands and options may still change before 1.0.
 
 ## Development
