@@ -20,12 +20,21 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
+from leanboost import procinfo
 from leanboost.engine import WorkerSpec, default_engine
 from leanboost.local_engine import repl_tags
 from leanboost.pool import MAX_FILES
-from leanboost.session import NATIVE_HINT, FileSessionPool, _rpc, ensure_daemon, native_hint, stop_daemon
+from leanboost.session import (
+    NATIVE_HINT,
+    FileSessionPool,
+    _rpc,
+    daemon_socket,
+    ensure_daemon,
+    native_hint,
+    stop_daemon,
+)
 from leanboost.session import main as session_main
-from leanboost.toolchain import discover_native_preload
+from leanboost.toolchain import DYLIB_SUFFIX, discover_native_preload
 
 
 GIB = 1024 * 1024  # in KiB
@@ -293,7 +302,7 @@ class TestNativeCommand(unittest.TestCase):
             "#!/bin/sh\n"
             'echo "$@" >> "$LAKE_LOG"\n'
             "lib=${MATHLIB_DIR:-.lake/packages/mathlib}/.lake/build/lib\n"
-            'mkdir -p "$lib" && head -c 1000000 /dev/zero > "$lib/libmathlib_Mathlib.so"\n'
+            f'mkdir -p "$lib" && head -c 1000000 /dev/zero > "$lib/libmathlib_Mathlib{DYLIB_SUFFIX}"\n'
         )
         lake.chmod(0o755)
         self.env = patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -348,8 +357,8 @@ class TestMathlibWhereTheManifestPutsIt(unittest.TestCase):
     def test_workers_load_each_library_from_its_packages_own_directory_in_load_order(self) -> None:
         for layout, root, dirs in mathlib_elsewhere(self.tmp):
             with self.subTest(layout):
-                libs = [dirs["proofwidgets"] / ".lake/build/lib/libproofwidgets_ProofWidgets.so",
-                        dirs["mathlib"] / ".lake/build/lib/libmathlib_Mathlib.so"]
+                libs = [dirs["proofwidgets"] / f".lake/build/lib/libproofwidgets_ProofWidgets{DYLIB_SUFFIX}",
+                        dirs["mathlib"] / f".lake/build/lib/libmathlib_Mathlib{DYLIB_SUFFIX}"]
                 for lib in libs:
                     lib.parent.mkdir(parents=True)
                     lib.touch()
@@ -387,7 +396,7 @@ class TestStopDaemon(unittest.TestCase):
         # In a container without an init process, nothing reaps the daemon once it exits.
         zombie = subprocess.Popen(["true"])
         try:
-            while Path(f"/proc/{zombie.pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z":
+            while procinfo.running(zombie.pid):
                 time.sleep(0.01)
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "daemon.pid").write_text(f"{zombie.pid}\n")
@@ -437,7 +446,7 @@ class TestStopDaemon(unittest.TestCase):
             while (sessions / "daemon.pid").exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
             self.assertFalse((sessions / "daemon.pid").exists())
-            self.assertFalse(Path(f"/proc/{pid}/cmdline").exists() and Path(f"/proc/{pid}/cmdline").read_bytes())
+            self.assertIsNone(procinfo.cmdline(pid))
 
 
 class TestEnsureDaemon(unittest.TestCase):
@@ -450,7 +459,7 @@ class TestEnsureDaemon(unittest.TestCase):
     def test_a_daemon_started_from_other_code_is_replaced(self) -> None:
         # Answers as a leanboost 0.1.1 daemon does: `ping` carries no build, and later ops are unknown.
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.sessions / "session.sock"))
+        srv.bind(str(daemon_socket(self.sessions)))
         srv.listen(8)
         asked_to_quit = threading.Event()
 

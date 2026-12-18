@@ -38,7 +38,13 @@ from leanboost.results import (
     parse_try_many_result,
     parse_try_result,
 )
-from leanboost.session import FileSessionPool, LakefileError, serve_daemon, stop_daemon
+from leanboost.session import (
+    FileSessionPool,
+    LakefileError,
+    daemon_socket,
+    serve_daemon,
+    stop_daemon,
+)
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1557,7 +1563,7 @@ class TestClientWithLean(unittest.TestCase):
         self.addCleanup(stop_daemon, sdir)
         with self.assertRaises(tomllib.TOMLDecodeError):
             serve_daemon(sdir, root=bad_toml_proj)
-        self.assertFalse((sdir / "session.sock").exists())
+        self.assertFalse(daemon_socket(sdir).exists())
 
         cli_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
         cli_cmd = [
@@ -1575,13 +1581,13 @@ class TestClientWithLean(unittest.TestCase):
         cold_cli = subprocess.run(cli_cmd, cwd=bad_toml_proj, env=cli_env, capture_output=True, text=True, check=False)
         self.assertNotEqual(cold_cli.returncode, 0, cold_cli.stdout + cold_cli.stderr)
         self.assertIn("TOMLDecodeError", cold_cli.stdout + cold_cli.stderr)
-        self.assertFalse((sdir / "session.sock").exists())
+        self.assertFalse(daemon_socket(sdir).exists())
 
         # Second CLI check must also be rejected (no silently passing warm daemon without a warning).
         warm_cli = subprocess.run(cli_cmd, cwd=bad_toml_proj, env=cli_env, capture_output=True, text=True, check=False)
         self.assertNotEqual(warm_cli.returncode, 0, warm_cli.stdout + warm_cli.stderr)
         self.assertIn("TOMLDecodeError", warm_cli.stdout + warm_cli.stderr)
-        self.assertFalse((sdir / "session.sock").exists())
+        self.assertFalse(daemon_socket(sdir).exists())
 
         with self.assertRaises(ConfigurationError) as ctx_bad_toml:
             Client(project=bad_toml_proj)

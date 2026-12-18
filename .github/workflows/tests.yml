@@ -2,11 +2,14 @@ name: tests
 on: [push, pull_request]
 jobs:
   tests:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          - lean: v4.37.0
+            python: "3.14"
+            os: macos-latest
           - lean: v4.33.1
             python: "3.13"
           - lean: v4.34.1

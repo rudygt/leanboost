@@ -6,7 +6,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
 #include <linux/vm_sockets.h>
+#endif
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -14,10 +16,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -129,6 +136,11 @@ extern char *strchr(const char *s, int c);
 extern char *strncpy(char * dst, const char *src, size_t sz);
 #endif
 
+#ifndef MSG_NOSIGNAL
+/* macOS has no MSG_NOSIGNAL; the socket servers ignore SIGPIPE before they send (`signal(SIGPIPE, SIG_IGN)`). */
+#define MSG_NOSIGNAL 0
+#endif
+
 /* Native runtime for the leanboost session worker (Session.lean): fork a warm Lean process, keep the
    parent's heap shared with its children or Firecracker clones (persistent marking, heap sealing), and
    serve length-prefixed requests over AF_VSOCK or AF_UNIX without touching Lean's heap for .olean uploads. */
@@ -144,9 +156,39 @@ LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)pid));
 }
 
+#ifdef __APPLE__
+/* macOS has no PR_SET_PDEATHSIG: a thread waits in kqueue for the parent's exit and kills this process. */
+static void *leanboost_parent_watch(void *arg) {
+    int kq = (int)(intptr_t)arg;
+    struct kevent ev;
+    while (kevent(kq, NULL, 0, &ev, 1, NULL) < 0 && errno == EINTR) {}
+    kill(getpid(), SIGKILL);
+    return NULL;
+}
+#endif
+
+/* Kill this process with SIGKILL when its parent exits. */
 LEAN_EXPORT lean_obj_res leanboost_set_pdeathsig(lean_obj_arg w) {
     (void)w;
+#ifdef __linux__
     prctl(PR_SET_PDEATHSIG, SIGKILL);
+#elif defined(__APPLE__)
+    pid_t parent = getppid();
+    int kq = kqueue();
+    if (kq < 0) return lean_io_result_mk_ok(lean_box(0));
+    struct kevent ev;
+    EV_SET(&ev, parent, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    /* Registration fails (ESRCH) when the parent has already exited. */
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0 || getppid() != parent) {
+        kill(getpid(), SIGKILL);
+    }
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &attr, leanboost_parent_watch, (void *)(intptr_t)kq);
+    pthread_attr_destroy(&attr);
+#endif
     return lean_io_result_mk_ok(lean_box(0));
 }
 
@@ -465,6 +507,10 @@ LEAN_EXPORT lean_obj_res leanboost_mark_deep(b_lean_obj_arg root, lean_obj_arg w
 
 LEAN_EXPORT lean_obj_res leanboost_vsock_listen(uint32_t port, lean_obj_arg w) {
     (void)w;
+#ifndef __linux__
+    (void)port;
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("AF_VSOCK needs Linux")));
+#else
     signal(SIGPIPE, SIG_IGN);
     int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -486,6 +532,7 @@ LEAN_EXPORT lean_obj_res leanboost_vsock_listen(uint32_t port, lean_obj_arg w) {
         return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string("listen(AF_VSOCK) failed")));
     }
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)fd));
+#endif
 }
 
 LEAN_EXPORT lean_obj_res leanboost_unix_listen(b_lean_obj_arg path_obj, lean_obj_arg w) {

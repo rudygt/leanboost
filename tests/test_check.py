@@ -19,7 +19,7 @@ from unittest.mock import patch
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
 from leanboost.lemmas import store_path
 from leanboost.session import main as session_main
-from leanboost.session import _rpc, stop_daemon
+from leanboost.session import _rpc, daemon_socket, stop_daemon
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 SOURCE = (
@@ -115,7 +115,7 @@ class TestCheckCommand(unittest.TestCase):
     def test_the_daemon_notes_a_worker_start_for_progress(self) -> None:
         since = time.time()
         self.check()
-        notes = _rpc(self.sessions / "session.sock", {"op": "progress", "since": since}, 5.0)["notes"]
+        notes = _rpc(daemon_socket(self.sessions), {"op": "progress", "since": since}, 5.0)["notes"]
         self.assertTrue(any(n["message"].startswith("starting a local worker for ") for n in notes), notes)
 
 
@@ -163,10 +163,15 @@ class TestUncheckedExitStatus(unittest.TestCase):
         start.assert_not_called()
 
     def run_unstartable(self, *flags: str) -> tuple[int, str, str]:
-        """A check whose daemon cannot bind its socket: the session dir's path is too long for a Unix socket."""
+        """A check whose daemon cannot bind its socket: the session dir's path is too long for a Unix socket, and
+        so is the directory for the short socket paths that stand in for long ones."""
         sdir = self.tmp / ("s" * 120)
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err):
+        with (
+            patch.dict(os.environ, {"LEANBOOST_SOCKET_DIR": str(self.tmp / ("t" * 120))}),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
             rc = session_main(["check", str(self.file), "--root", str(self.tmp), "--session-dir", str(sdir),
                                "--no-fix", *flags])
         return rc, out.getvalue(), err.getvalue()

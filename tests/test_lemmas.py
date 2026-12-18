@@ -226,7 +226,8 @@ class TestWithLean(unittest.TestCase):
         lemmas.scan_binary(sysroot)  # built here, so the measurement below sees only the scan
         code = ("import resource, sys; from pathlib import Path; from leanboost.lemmas import _built, scan; "
                 "s = Path(sys.argv[1]); rows = scan(s, _built('lean4', s / 'lib' / 'lean')); "
-                "print(len(rows), resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024)")
+                "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss; "
+                "print(len(rows), rss // (1 << 20) if sys.platform == 'darwin' else rss // 1024)")  # bytes, KiB
         src = str(Path(lemmas.__file__).resolve().parents[1])
         out = subprocess.run([sys.executable, "-c", code, str(sysroot)], env=dict(os.environ, PYTHONPATH=src),
                              capture_output=True, text=True, check=True).stdout.split()

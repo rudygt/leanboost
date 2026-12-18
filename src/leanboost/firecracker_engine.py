@@ -41,7 +41,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .engine import WorkerSpec
-from .local_engine import _anon_kib, ensure_session_binary
+from .local_engine import ensure_session_binary
+from .procinfo import anon_kib as _anon_kib
 from .header import scan_header
 from .toolchain import CACHE_ROOT, discover_native_preload, file_imports, lean_version
 

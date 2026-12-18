@@ -22,14 +22,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import procinfo
 from .engine import WorkerSpec
 from .toolchain import (
     CACHE_ROOT,
+    PRELOAD_VAR,
     compile_module,
     discover_native_preload,
     find_lean_sysroot,
     lean_version,
     link_lean_dynamic,
+    prepend_library_path,
     resolve_project_env,
 )
 
@@ -62,6 +65,8 @@ def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
     with open(repl_dir.parent / f"{tags[0]}.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (repl_dir / "lakefile.toml").is_file() and not (repl_dir / "lakefile.lean").is_file():
+            if shutil.which("git") is None:
+                raise RuntimeError("building the Lean REPL needs git, which is not on PATH")
             errors = []
             for tag in tags:
                 shutil.rmtree(repl_dir, ignore_errors=True)
@@ -71,6 +76,9 @@ def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
                     break
                 errors.append(clone.stderr.strip())
             else:
+                if not all("not found in upstream" in e for e in errors):
+                    # git itself failed (no network, or the macOS stub `git` without the Command Line Tools).
+                    raise RuntimeError(f"cannot clone the Lean REPL from {REPL_URL} ({'; '.join(errors)})")
                 raise RuntimeError(
                     f"the Lean REPL has no tag {' or '.join(tags)} for this toolchain ({'; '.join(errors)}); "
                     "build a matching REPL and point LEANBOOST_REPL_DIR at it"
@@ -152,18 +160,6 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     return bin_path
 
 
-def _anon_kib(pid: int) -> int:
-    """Resident anonymous memory, copy-on-write copies of private file mappings included. Read from `status`:
-    `smaps_rollup` walks every mapping, about 0.1 s for a worker that maps Mathlib, and the pool reads every
-    worker's size under its lock on each request."""
-    try:
-        txt = Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
-        m = re.search(r"^RssAnon:\s+(\d+) kB", txt, re.MULTILINE)
-        return int(m.group(1)) if m else 0
-    except OSError:
-        return 0
-
-
 class ParentTimeout(RuntimeError):
     pass
 
@@ -186,18 +182,18 @@ class LocalForkWorker:
         env = dict(os.environ)
         env["LEAN_SYSROOT"] = str(sysroot)
         env["LEAN_PATH"] = full_lp
-        env["LD_LIBRARY_PATH"] = f"{lib_lean}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_lean
+        prepend_library_path(env, lib_lean)
         env["LEANBOOST_HEADER_FILE"] = str(hdr_file)
         env["LEANBOOST_FILE_NAME"] = spec.init_rel_path
         env["LEANBOOST_MODULE_NAME"] = spec.module_name
         env["LEANBOOST_PACKAGE"] = spec.package_name
         env["LEANBOOST_OPTIONS"] = json.dumps(spec.lean_options)
         env["MIMALLOC_ALLOW_THP"] = "0"
-        if "LD_PRELOAD" not in env:
+        if PRELOAD_VAR not in env:
             if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):
-                env["LD_PRELOAD"] = preload
+                env[PRELOAD_VAR] = preload
 
-        self.native = bool(env.get("LD_PRELOAD"))
+        self.native = bool(env.get(PRELOAD_VAR))
         self._stderr_path = self.tmp_dir / "stderr.log"
         self._stderr_fp = self._stderr_path.open("wb")
         t0 = time.monotonic()
@@ -225,7 +221,7 @@ class LocalForkWorker:
         return self.proc.poll() is None
 
     def parent_dirty_kib(self) -> int:
-        return _anon_kib(self.pid)
+        return procinfo.anon_kib(self.pid)
 
     def _send_line(self, line: str, timeout: float | None = None) -> dict[str, Any]:
         """One request line, one reply line. The parent elaborates a file's unchanged prefix before
@@ -292,11 +288,8 @@ class LocalForkWorker:
                         with contextlib.suppress(ProcessLookupError):
                             os.kill(cpid, signal.SIGKILL)
                         break
-                    # Check if child already exited without writing resp_path (crash / OOM)
-                    st_txt = ""
-                    with contextlib.suppress(OSError):
-                        st_txt = Path(f"/proc/{cpid}/stat").read_text(encoding="utf-8")
-                    if not st_txt or ") Z " in st_txt:
+                    # The child exited without writing resp_path (crash / OOM).
+                    if not procinfo.running(cpid):
                         break
                     time.sleep(0.004)
 

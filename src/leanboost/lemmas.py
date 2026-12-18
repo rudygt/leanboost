@@ -26,6 +26,7 @@ from .catalog import Catalog, CatalogRow, ModuleFile
 from .session import _rpc, default_session_dir, ensure_daemon
 from .toolchain import (
     CACHE_ROOT,
+    LIBRARY_PATH_VAR,
     compile_module,
     dependency_dir,
     dependency_dirs,
@@ -40,7 +41,7 @@ SCAN_DIR = Path(__file__).resolve().parent / "scan"
 def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str, str]:
     lib = str(sysroot / "lib" / "lean")
     return {**os.environ, "LEAN_SYSROOT": str(sysroot), "LEAN_PATH": ":".join([*(lean_path or []), lib]),
-            "LD_LIBRARY_PATH": lib}
+            LIBRARY_PATH_VAR: lib}
 
 
 def scan_binary(sysroot: Path) -> Path:

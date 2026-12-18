@@ -5,7 +5,7 @@ A worker is the process that keeps a file's imports loaded. `LEANBOOST_ENGINE` (
 
 | Engine | Where | Needs |
 |---|---|---|
-| `local` (default) | child processes on this machine, one `fork()` per request | nothing more |
+| `local` (default) | child processes on this machine (Linux or macOS), one `fork()` per request | nothing more |
 | `remote` | on another machine, reached over SSH | SSH access to a Linux host |
 | `firecracker` | in KVM microVMs on this machine, cloned from memory snapshots | `/dev/kvm`, Firecracker |
 

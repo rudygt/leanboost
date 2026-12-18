@@ -9,6 +9,7 @@ import pwd
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +18,17 @@ from .header import scan_header
 # The login user's home, also when `HOME` points elsewhere (a sandbox): caches are per user, not per sandbox.
 LOGIN_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 CACHE_ROOT = Path(os.environ.get("LEANBOOST_CACHE") or LOGIN_HOME / ".cache" / "leanboost")
+
+
+# Shared libraries: `.so` on Linux, `.dylib` on macOS, where the dynamic loader also reads its own variables.
+DYLIB_SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
+LIBRARY_PATH_VAR = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+PRELOAD_VAR = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+
+
+def prepend_library_path(env: dict[str, str], directory: str) -> None:
+    """Put `directory` first on the dynamic loader's search path in `env`."""
+    env[LIBRARY_PATH_VAR] = f"{directory}:{env[LIBRARY_PATH_VAR]}" if env.get(LIBRARY_PATH_VAR) else directory
 
 
 def elan_home() -> Path:
@@ -73,7 +85,8 @@ def resolve_project_env(
     project_dir: Path | None = None,
     sysroot: Path | None = None,
 ) -> tuple[Path, dict[str, str]]:
-    """Subprocess environment (`LEAN_SYSROOT`, `LEAN_PATH`, `LD_LIBRARY_PATH`) for a project, or the bare toolchain."""
+    """Subprocess environment (`LEAN_SYSROOT`, `LEAN_PATH`, the loader's library path) for a project, or the bare
+    toolchain."""
     resolved_sysroot = sysroot or find_lean_sysroot(project_dir)
     env = os.environ.copy()
     env["PATH"] = f"{resolved_sysroot / 'bin'}:{env.get('PATH', '')}"
@@ -85,15 +98,14 @@ def resolve_project_env(
         ).stdout.strip()
     else:
         env["LEAN_PATH"] = str(resolved_sysroot / "lib" / "lean")
-    lib_lean = str(resolved_sysroot / "lib" / "lean")
-    env["LD_LIBRARY_PATH"] = f"{lib_lean}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_lean
+    prepend_library_path(env, str(resolved_sysroot / "lib" / "lean"))
     return resolved_sysroot, env
 
 
 def _leanshared_parts(lib_lean: Path) -> list[str]:
     """`-lleanshared_N` for each part the toolchain splits `libleanshared` into, highest first (v4.36: 2, v4.37: 3)."""
-    parts = sorted((int(m.group(1)) for p in lib_lean.glob("libleanshared_*.so")
-                    if (m := re.fullmatch(r"libleanshared_(\d+)\.so", p.name))), reverse=True)
+    parts = sorted((int(m.group(1)) for p in lib_lean.glob(f"libleanshared_*{DYLIB_SUFFIX}")
+                    if (m := re.fullmatch(rf"libleanshared_(\d+){re.escape(DYLIB_SUFFIX)}", p.name))), reverse=True)
     return [f"-lleanshared_{n}" for n in parts]
 
 
@@ -115,10 +127,17 @@ def link_lean_dynamic(
     out_path: Path,
     env: dict[str, str] | None = None,
 ) -> None:
-    """Link Lean C objects against `libleanshared`, so native libraries can be `LD_PRELOAD`ed into the result."""
+    """Link Lean C objects against `libleanshared`, so native libraries can be preloaded into the result."""
     lib_lean = sysroot / "lib" / "lean"
     clang = sysroot / "bin" / "clang"
-    if clang.is_file():
+    if sys.platform == "darwin":
+        # The system compiler knows the macOS SDK; the toolchain's clang ships glibc for Linux targets only.
+        cmd = [
+            shutil.which("cc") or "cc", "-rdynamic", "-o", str(out_path), *(str(o) for o in objects),
+            "-L", str(lib_lean), f"-Wl,-rpath,{lib_lean}",
+            "-lInit_shared", *_leanshared_parts(lib_lean), "-lleanshared", "-lc++", "-lm", "-pthread",
+        ]
+    elif clang.is_file():
         cmd = [
             str(clang), "--sysroot", str(sysroot), "-fuse-ld=lld", "-rdynamic", "-o", str(out_path),
             *(str(o) for o in objects),
@@ -155,7 +174,8 @@ def discover_native_preload(
     lean_path: str | None = None,
     env: dict[str, str] | None = None,
 ) -> str | None:
-    """The native Mathlib libraries to `LD_PRELOAD` into a worker, so tactics run compiled code, if built.
+    """The native Mathlib libraries to preload into a worker (`LD_PRELOAD`, or `DYLD_INSERT_LIBRARIES` on macOS),
+    so tactics run compiled code, if built.
 
     `LEANBOOST_NATIVE_PRELOAD` names them explicitly (colon separated); `LEANBOOST_NO_NATIVE=1` turns this off.
     Otherwise they come from a `lake build Mathlib:shared`, which leaves each in its package's own directory.
@@ -170,7 +190,7 @@ def discover_native_preload(
     built = {}
     for pkg, lib in _MATHLIB_SHARED:
         d = dependency_dir(Path(project_dir), pkg)
-        if d is not None and (so := d / ".lake" / "build" / "lib" / f"lib{pkg}_{lib}.so").is_file():
+        if d is not None and (so := d / ".lake" / "build" / "lib" / f"lib{pkg}_{lib}{DYLIB_SUFFIX}").is_file():
             built[pkg] = str(so)
     return ":".join(built.values()) if "mathlib" in built else None
 

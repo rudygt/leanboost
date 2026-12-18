@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -107,6 +108,7 @@ class TestCASAndSparseMerge(unittest.TestCase):
         with self.assertRaises(ValueError):
             cas.resolve_env_files([{"path": "../escape.olean", "sha256": h1}], materialize_dir=True)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Firecracker snapshots are merged on a Linux server")
     def test_merge_diff_sparse_copies_only_data_extents(self) -> None:
         base = self.tmp / "base.mem"
         diff = self.tmp / "diff.mem"
@@ -986,6 +988,7 @@ class TestRemoteHardening(unittest.TestCase):
                 client.close()
                 srv.close()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the stop script runs on the Linux remote server")
     def test_remote_stop_script_signals_only_the_server(self) -> None:
         import sys
 
@@ -1045,11 +1048,11 @@ class TestRemoteHardening(unittest.TestCase):
     def test_ensure_daemon_respects_no_start_and_never_downgrades_remote_daemon(self) -> None:
         import socket
 
-        from leanboost.session import ensure_daemon
+        from leanboost.session import daemon_socket, ensure_daemon
 
         with tempfile.TemporaryDirectory(prefix="leanboost-guard-") as td:
             sdir = Path(td)
-            sock_path = sdir / "session.sock"
+            sock_path = daemon_socket(sdir)
 
             # 1. LEANBOOST_SESSION_NO_START=1 refuses to spawn when nothing is running
             old_no_start = os.environ.get("LEANBOOST_SESSION_NO_START")

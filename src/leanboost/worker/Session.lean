@@ -1852,8 +1852,9 @@ unsafe def initSession (cfg : HeaderConfig) : IO ReadySession := do
   let hdrStx : HeaderSyntax := hdrStx
   let baseSpec := makeHeaderSpec hdrStx
   let importArts ← if cfg.fullImports then pure ({} : NameMap ImportArtifacts) else buildImportArts hdrStx
-  -- Native code comes only from `LD_PRELOAD` (see `local_engine.py`).
-  let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty
+  -- Native code comes only from `LD_PRELOAD`, or `DYLD_INSERT_LIBRARIES` on macOS (see `local_engine.py`).
+  let native := !((← IO.getEnv "LD_PRELOAD").getD "").isEmpty ||
+    !((← IO.getEnv "DYLD_INSERT_LIBRARIES").getD "").isEmpty
   let hdrOpts := syncOpts cfg.rawOpts
   let initOpts := if native && hdrStx.isModule then Elab.inServer.set hdrOpts true else hdrOpts
   let (baseEnv, hdrElabMsgs) ← processHeader hdrStx.startPos hdrStx.imports hdrStx.isModule hdrOpts

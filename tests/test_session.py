@@ -22,7 +22,7 @@ from leanboost.session import (
 )
 from leanboost.session import main as session_cli
 from leanboost.lemmas import built_modules
-from leanboost.toolchain import find_lean_sysroot
+from leanboost.toolchain import DYLIB_SUFFIX, find_lean_sysroot
 
 
 def _has_toolchain() -> bool:
@@ -455,7 +455,7 @@ class TestFileSession(unittest.TestCase):
         path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
         subprocess.run(["lake", "build", "Gen", "Gen:shared"], cwd=proj, env={**os.environ, **path}, check=True,
                        capture_output=True)
-        (lib,) = (proj / ".lake/build/lib").glob("lib*Gen*.so")
+        (lib,) = (proj / ".lake/build/lib").glob(f"lib*Gen*{DYLIB_SUFFIX}")
         with patch.dict(os.environ, {**path, "LEANBOOST_NATIVE_PRELOAD": str(lib)}):
             pool = FileSessionPool(root=proj, max_open=1)
             try:

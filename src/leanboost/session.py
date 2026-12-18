@@ -2,7 +2,7 @@
 
 A bounded LRU pool (`MAX_OPEN = 2` import headers by default) of warm session worker processes
 (`worker/Session.lean`):
-  - Dynamically linked against `libleanshared` with automatic `LD_PRELOAD` of native `Mathlib` `.so`s
+  - Dynamically linked against `libleanshared` with automatic preloading of native `Mathlib` libraries (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` on macOS)
   - imports leaked as persistent (`leakEnv`), `MIMALLOC_ALLOW_THP=0`, tactic warmup, `markDeep`, and `sealHeap`
   - Incremental per-command `Command.State` checkpoints in the parent (`infoState.enabled := false`)
   - Ephemeral `fork()` child execution for the active tail command, mid-file `goals`, mid-file `try`
@@ -22,6 +22,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from . import progress
+from . import procinfo, progress
 from .config import setting
 from .engine import Engine, Worker, WorkerSpec, default_engine
 from .header import scan_header
@@ -39,6 +40,7 @@ from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
     CACHE_ROOT,
+    DYLIB_SUFFIX,
     checkout_context,
     dependency_dir,
     discover_native_preload,
@@ -91,12 +93,7 @@ def _cgroup_dirs() -> list[Path]:
 
 def machine_memory_kib() -> int:
     """Physical memory (`MemTotal`), bounded by the tightest cgroup v2 `memory.max` in the process's hierarchy."""
-    total = 0
-    with contextlib.suppress(OSError, ValueError):
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                total = int(line.split()[1])
-                break
+    total = procinfo.physical_memory_kib()
     for cg in _cgroup_dirs():
         with contextlib.suppress(OSError, ValueError):
             limit = (cg / "memory.max").read_text().strip()
@@ -1025,6 +1022,29 @@ def _read_sock_line(conn: socket.socket) -> bytes:
     return b"".join(chunks)
 
 
+# Longest Unix socket path `bind` and `connect` take: `sun_path` holds 104 bytes on macOS, 108 on Linux, NUL included.
+_SUN_PATH_MAX = (104 if sys.platform == "darwin" else 108) - 1
+
+
+def daemon_socket(session_dir: Path) -> Path:
+    """Where the daemon serving `session_dir` listens: `session.sock` in it, or, when that path is too long for a
+    Unix socket (macOS's temporary directories are deep), a short alias named by a hash of the directory, in
+    `LEANBOOST_SOCKET_DIR` (default `/tmp/leanboost-<uid>`), a directory only this user can use."""
+    sock = session_dir / "session.sock"
+    # The daemon binds `.session.sock.<pid>` first and renames it: leave room for the dot and a PID.
+    if len(os.fsencode(sock)) + 1 + 1 + 10 <= _SUN_PATH_MAX:
+        return sock
+    short_dir = Path(os.environ.get("LEANBOOST_SOCKET_DIR") or f"/tmp/leanboost-{os.getuid()}")
+    with contextlib.suppress(FileExistsError):
+        short_dir.mkdir(mode=0o700, parents=True)
+    st = short_dir.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise OSError(f"{short_dir} must be a directory only this user can use, for the sockets of session "
+                      f"directories whose paths are too long ({session_dir})")
+    digest = hashlib.sha256(os.fsencode(session_dir.resolve())).hexdigest()[:16]
+    return short_dir / f"{digest}.sock"
+
+
 def _rpc(sock_path: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -1038,7 +1058,7 @@ def _rpc(sock_path: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]
 
 def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]:
     """A request to the session daemon serving `session_dir`, which must already be running."""
-    sock = session_dir / "session.sock"
+    sock = daemon_socket(session_dir)
     if req.get("text") is not None:
         sock = ensure_daemon(session_dir, None, no_start=True, require_overlay=True)
     return _rpc(sock, req, timeout)
@@ -1096,7 +1116,10 @@ def ensure_daemon(
 
     In no-start mode, require a running daemon and check overlay support for requests that need it."""
     no_start = no_start or os.environ.get("LEANBOOST_SESSION_NO_START") == "1"
-    sock_path = session_dir / "session.sock"
+    try:
+        sock_path = daemon_socket(session_dir)
+    except OSError as exc:
+        raise DaemonStartError(f"cannot start a session daemon in {session_dir} ({exc})") from exc
     info = _daemon_ping(sock_path)
     if info is not None and _can_reuse_daemon(info, no_start=no_start):
         if no_start and require_overlay and info.get("overlays") is not True:
@@ -1179,8 +1202,8 @@ def serve_daemon(
     replicas: int = DEFAULT_REPLICAS,
 ) -> int:
     session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    sock_path = session_dir / "session.sock"
-    staging = session_dir / f".session.sock.{os.getpid()}"
+    sock_path = daemon_socket(session_dir)
+    staging = sock_path.with_name(f".{sock_path.name}.{os.getpid()}")
     staging.unlink(missing_ok=True)
 
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1337,9 +1360,8 @@ def _serves(pid: int, session_dir: Path) -> bool:
     """Whether `pid` is a live `leanboost.session serve` for `session_dir`. A process that got the PID of a
     daemon gone since is not, and neither is a zombie, whose command line is empty: where PID 1 does not
     reap orphans (a container started without `--init`), a stopped daemon stays one."""
-    try:
-        args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
-    except OSError:
+    args = procinfo.cmdline(pid)
+    if args is None:
         return False
     if "leanboost.session" not in args or "serve" not in args or "--session-dir" not in args:
         return False
@@ -1375,7 +1397,7 @@ def stop_daemon(session_dir: Path, *, timeout: float = 15.0) -> bool:
     stop starts. They go through a pidfd, which stays bound to that process, so a process that gets its
     PID afterwards is never hit. Pythons without pidfd support (uv's standalone builds) check the PID
     again right before each signal instead."""
-    sock_path = session_dir / "session.sock"
+    sock_path = daemon_socket(session_dir)
     pid_file = session_dir / "daemon.pid"
     daemon: int | None = None
     pidfd: int | None = None
@@ -1437,7 +1459,7 @@ def cli_native(args: argparse.Namespace) -> int:
         return built.returncode
     preload = discover_native_preload(project_dir=root, env={})
     if not preload:
-        print("leanboost-session native: the build succeeded but left no libmathlib_Mathlib.so", file=sys.stderr)
+        print(f"leanboost-session native: the build succeeded but left no libmathlib_Mathlib{DYLIB_SUFFIX}", file=sys.stderr)
         return 1
     libs = preload.split(":")
     mb = sum(Path(p).stat().st_size for p in libs) / 1e6
@@ -1808,7 +1830,7 @@ def _main(args: argparse.Namespace) -> int:
     if args.cmd == "status":
         root = _resolve_root(args.root)
         sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
-        sock = sdir / "session.sock"
+        sock = daemon_socket(sdir)
         if not sock.exists():
             print(json.dumps({"ok": False, "running": False}))
             return 1

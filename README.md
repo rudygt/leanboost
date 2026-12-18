@@ -53,11 +53,13 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 
 ## Requirements
 
-- Linux. The worker uses `fork()`.
+- Linux or macOS (Apple silicon). The worker uses `fork()`. The `remote` and `firecracker` engines' servers
+  need Linux; a Mac can use the `remote` engine as a client.
 - Python 3.11 or later.
 - Lean 4.33 to 4.37. The tests run on 4.33.1, 4.34.1, 4.36.0 and 4.37.0.
 - [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
-- git and a C compiler (`cc`), to build the worker the first time.
+- git and a C compiler (`cc`), to build the worker the first time. On macOS, the Xcode Command Line Tools
+  (`xcode-select --install`) provide both.
 - A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
 
 ## Install
