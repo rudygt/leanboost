@@ -246,7 +246,9 @@ def elabCommandCancellable (stx : Syntax) (tk : IO.CancelToken) : Frontend.Front
   let cmdCtx : Command.Context := {
     cmdPos := s.cmdPos, fileName := ctx.inputCtx.fileName, fileMap := ctx.inputCtx.fileMap
     snap? := none, cancelTk? := some tk }
-  match (← liftM <| EIO.toIO' <| (Command.elabCommandTopLevel stx cmdCtx).run s.commandState) with
+  -- Bound first: Lean 4.33 and 4.34 give `elabCommandTopLevel` an optional `cmds` argument.
+  let act : Command.CommandElabM Unit := Command.elabCommandTopLevel stx
+  match (← liftM <| EIO.toIO' <| (act cmdCtx).run s.commandState) with
   | .error e => throw <| IO.Error.userError s!"unexpected internal error: {← e.toMessageData.toString}"
   | .ok (_, sNew) => Frontend.setCommandState sNew
 
