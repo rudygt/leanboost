@@ -1180,5 +1180,53 @@ class TestLakefileLean(unittest.TestCase):
         self.assertIn("checking with Lean's defaults", pool.check(f).get("hint", ""))
 
 
+class TestNoFork(unittest.TestCase):
+    """`LEANBOOST_NO_FORK=1` (the default on macOS): requests run in the warm worker, which survives their timeouts."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-nofork-"))
+        env = patch.dict(os.environ, {"LEANBOOST_NO_FORK": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.pool = FileSessionPool(root=self.tmp, max_open=1, lean_options={})
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(self.pool.close)
+
+    def worker_pids(self) -> list[int]:
+        return [w["pid"] for w in self.pool.status()["workers"]]
+
+    def test_a_runaway_tactic_times_out_and_the_warm_worker_stays(self) -> None:
+        f = self.tmp / "Loop.lean"
+        # `rw` swaps `a + b` back and forth forever: `rfl` never closes `_ = c`.
+        f.write_text("theorem t (a b c : Nat) (h : b + a = c) : a + b = c := by\n  sorry\n", encoding="utf-8")
+        self.pool.check(f)  # warm the worker and cache the file
+        pids = self.worker_pids()
+        t0 = time.monotonic()
+        r = self.pool.try_tactic(f, 2, "repeat rw [Nat.add_comm]", timeout=1.0)
+        self.assertEqual(r.get("status"), "timeout", r)
+        self.assertEqual(r.get("error"), "Timed out after 1s", r)
+        self.assertLess(time.monotonic() - t0, 5.0)
+        many = self.pool.try_many(f, 2, ["repeat rw [Nat.add_comm]", "omega"], timeout=1.0, stop_on_proved=False)
+        self.assertEqual([x["status"] for x in many["results"]], ["timeout", "proved"], many)
+        self.assertEqual(self.pool.try_tactic(f, 2, "omega")["status"], "proved")
+        self.assertEqual(self.worker_pids(), pids)
+
+    def test_a_slow_earlier_command_times_out_once_and_stays_cached(self) -> None:
+        f = self.tmp / "Slow.lean"
+        f.write_text("theorem s1 : True := by\n  sleep 2000\n  trivial\n\ntheorem s2 : True := trivial\n",
+                     encoding="utf-8")
+        self.pool.check(Path(self.tmp / "Warm.lean"), text="theorem w : True := trivial\n")
+        pids = self.worker_pids()
+        r = self.pool.check(f, timeout=1.0)
+        self.assertEqual(r.get("status"), "timeout", r)
+        self.assertIn("they are cached for the next request", r.get("error", ""))
+        t0 = time.monotonic()
+        r = self.pool.check(f, timeout=1.0)
+        self.assertTrue(r["ok"], r)
+        self.assertGreater(r["cached_cmds"], 0, r)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(self.worker_pids(), pids)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,10 @@
 """The `local` engine: session workers as child processes, each request in a `fork()` of the warm parent.
 
+On macOS requests run in the warm parent itself (`LEANBOOST_NO_FORK=1`, the default there): `fork()` of a process
+that has imported Mathlib takes a second or more on macOS, because Lean maps every `.olean` file at its own
+fixed address and the kernel's fork cost grows with how widely those mappings are spread. A request that runs
+past its timeout then costs the warm parent, which the pool replaces.
+
 The worker binary links `worker/Session.lean`, `scan/NormScan.lean` (the statement key, shared with the lemma
 store's scanner) and `worker/runtime.c` with the Lean REPL's compiled objects against the toolchain's
 `libleanshared`. It is built once per toolchain under `~/.cache/leanboost`.
@@ -16,6 +21,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -189,6 +195,8 @@ class LocalForkWorker:
         env["LEANBOOST_PACKAGE"] = spec.package_name
         env["LEANBOOST_OPTIONS"] = json.dumps(spec.lean_options)
         env["MIMALLOC_ALLOW_THP"] = "0"
+        env.setdefault("LEANBOOST_NO_FORK", "1" if sys.platform == "darwin" else "0")
+        self.in_process = env["LEANBOOST_NO_FORK"] == "1"
         if PRELOAD_VAR not in env:
             if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):
                 env[PRELOAD_VAR] = preload
@@ -260,20 +268,32 @@ class LocalForkWorker:
             self._req_seq += 1
             req_path = self.tmp_dir / f"req_{self._req_seq}.json"
             resp_path = self.tmp_dir / f"resp_{self._req_seq}.json"
-            full_payload = {**payload, "resp_path": str(resp_path)}
+            full_payload = {**payload, "resp_path": str(resp_path), "timeout": timeout}
             req_path.write_text(json.dumps(full_payload, ensure_ascii=False), encoding="utf-8")
             try:
                 t0 = time.monotonic()
+                # A request that runs in the parent stops itself at `timeout` where Lean checks for interruption;
+                # the parent is killed only if it has not answered a grace period later (a `sleep`, a native loop).
+                parent_timeout = timeout + max(10.0, 0.25 * timeout) if self.in_process else timeout
                 try:
-                    ack = self._send_line(f"CMD {req_path}", timeout=timeout)
+                    ack = self._send_line(f"CMD {req_path}", timeout=parent_timeout)
                 except ParentTimeout as exc:
                     return {"ok": False, "status": "timeout", "error": str(exc), "wall_ms": round((time.monotonic() - t0) * 1000.0, 2)}
+                except RuntimeError as exc:
+                    if not self.in_process:
+                        raise
+                    # The request ran in the parent, and took it down: the pool replaces a dead worker.
+                    return {"ok": False, "status": "crash", "error": str(exc),
+                            "wall_ms": round((time.monotonic() - t0) * 1000.0, 2)}
                 if not ack.get("forked"):
                     if ack.get("header_changed"):
                         return {"ok": False, "header_changed": True}
                     if resp_path.is_file():
                         data = json.loads(resp_path.read_text(encoding="utf-8"))
                         data["wall_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                        for k in ("cached_cmds", "added_cmds", "reused_cmds", "target_cached", "sync_ms"):
+                            if k in ack:
+                                data[k] = ack[k]
                         return data
                     return {"ok": False, "error": ack.get("error", "request rejected")}
 

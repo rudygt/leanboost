@@ -23,6 +23,15 @@ open Lean Elab
 @[extern "leanboost_seal_heap"] opaque leanboostSealHeap : IO Bool
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeep (env : @& Environment) : IO UInt64
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeepAll (envs : @& Array Environment) : IO UInt64
+
+/-- Whether requests run in this process instead of a fork of it (`LEANBOOST_NO_FORK=1`, the default on macOS).
+There, `fork()` of a process that has imported Mathlib takes a second or more: Lean maps each `.olean` file at
+its own fixed address, and the kernel's cost grows with how widely those mappings are spread. -/
+def noForkMode : IO Bool := return (← IO.getEnv "LEANBOOST_NO_FORK") == some "1"
+
+/-- In no-fork mode, the cancel token of the request that is running: set at its deadline. Commands and tactics
+it elaborates check it (`Core.checkInterrupted`, in every `whnf`, `isDefEq` and `simp` step) and stop. -/
+initialize requestCancelRef : IO.Ref (Option IO.CancelToken) ← IO.mkRef none
 @[extern "leanboost_stdin_ready"] opaque leanboostStdinReady : IO Bool
 @[extern "leanboost_fd_ready"] opaque leanboostFdReady (fd : UInt32) : IO Bool
 @[extern "leanboost_vsock_listen"] opaque leanboostVsockListen (port : UInt32) : IO UInt32
@@ -230,6 +239,17 @@ def parseNextCommand (ictx : Parser.InputContext) (pstate : Parser.ModuleParserS
   let t1 ← IO.monoNanosNow
   return { stx, parserAfter, msgs, nanos := t1 - t0, heartbeats := hb1 - hb0 }
 
+/-- `Frontend.elabCommandAtFrontend`, whose command context has no cancel token, with `tk` as that token. -/
+def elabCommandCancellable (stx : Syntax) (tk : IO.CancelToken) : Frontend.FrontendM Unit := do
+  let ctx ← read
+  let s ← get
+  let cmdCtx : Command.Context := {
+    cmdPos := s.cmdPos, fileName := ctx.inputCtx.fileName, fileMap := ctx.inputCtx.fileMap
+    snap? := none, cancelTk? := some tk }
+  match (← liftM <| EIO.toIO' <| (Command.elabCommandTopLevel stx cmdCtx).run s.commandState) with
+  | .error e => throw <| IO.Error.userError s!"unexpected internal error: {← e.toMessageData.toString}"
+  | .ok (_, sNew) => Frontend.setCommandState sNew
+
 /-- Elaborate exactly one command starting from `(pstate, cmdState)`. Linters such as
 `unusedVariables` read the command's info trees, so a check that should match `lean` enables them;
 the trees are dropped with the command state's `infoState` afterwards.
@@ -259,7 +279,9 @@ def stepOneCommand
     cmdPos := pstate.pos
     commands := #[stx]
   }
-  let (_, fst') ← ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
+  let (_, fst') ← match ← requestCancelRef.get with
+    | none => ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
+    | some tk => ((elabCommandCancellable stx tk).run fctx).run fst
   let hb1 ← IO.getNumHeartbeats
   let t1 ← IO.monoNanosNow
   let stAfter := fst'.commandState
@@ -877,7 +899,6 @@ def runProfileChild
     (prefixDiags : Array DiagEntry)
     (prefixProfs : Array CmdProfile)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let t0 ← IO.monoNanosNow
   let mut pstate := pstate0
   let mut cstate := cstate0
@@ -928,7 +949,6 @@ def runProfileChild
     ("commands", Json.arr (profs.map CmdProfile.encodeJson)),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
-  leanboostExitNow 0
 
 def constantKindName : ConstantInfo → String
   | .axiomInfo _ => "axiom"
@@ -1072,7 +1092,6 @@ def runInterfaceChild
     (prefixEnvs : Array Environment)
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let t0 ← IO.monoNanosNow
   let mut pstate := pstate0
   let mut cstate := cstate0
@@ -1111,7 +1130,6 @@ def runInterfaceChild
     ("attribute_commands", Json.arr ((attrCmds.qsort (· < ·)).map Json.str)),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
-  leanboostExitNow 0
 
 def runCheckChild
     (ictx : Parser.InputContext)
@@ -1119,7 +1137,6 @@ def runCheckChild
     (cstate0 : Command.State)
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let t0 ← IO.monoNanosNow
   let mut pstate := pstate0
   let mut cstate := cstate0
@@ -1142,7 +1159,6 @@ def runCheckChild
     ("child_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
-  leanboostExitNow 0
 
 def runKiminaChild
     (ictx : Parser.InputContext)
@@ -1151,7 +1167,6 @@ def runKiminaChild
     (prefixDiags : Array DiagEntry)
     (infotreeMode : String)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let t0 ← IO.monoNanosNow
   let mut pstate := pstate0
   let mut cstate := cstate0
@@ -1252,7 +1267,6 @@ def runKiminaChild
     ("response", Json.mkObj respFields),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
-  leanboostExitNow 0
 
 def elaborateTarget (ictx : Parser.InputContext) (fullText cacheKey : String) (prevId : Nat)
     (pstate : Parser.ModuleParserState) (cstate : Command.State) (staleProofs : Bool) (nextId : IO.Ref Nat) :
@@ -1265,7 +1279,6 @@ def elaborateTarget (ictx : Parser.InputContext) (fullText cacheKey : String) (p
 
 def runGoalsChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let t0 ← IO.monoNanosNow
   let cands := collectCandidates target.trees
   let out ← match pickCandidate cands targetLine targetCol? with
@@ -1295,7 +1308,6 @@ def runGoalsChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option 
         ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
       ]
   writeResponse respPath out
-  leanboostExitNow 0
 
 /-- Parse a tactic or tactic sequence (`t1; t2`, multi-line blocks, or a single tactic) with exact positions. -/
 def parseTacticSeq (env : Environment) (opts : Options) (input : String) (fileName := "<try>") :
@@ -1405,7 +1417,6 @@ def evalSingleTactic (snap : REPL.ProofSnapshot) (cand : TacticCandidate) (gBefo
 
 def runTryChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat) (tacticSrc : String)
     (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let cands := collectCandidates target.trees
   let out ← match pickCandidate cands targetLine targetCol? with
     | none =>
@@ -1419,16 +1430,48 @@ def runTryChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Na
       let gBefore ← formatGoalsBefore cand
       let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
       let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
+      let snap := match ← requestCancelRef.get with
+        | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
+        | none => snap
       evalSingleTactic snap cand gBefore tacticSrc
   writeResponse respPath out
-  leanboostExitNow 0
 
+/-- A tactic of a `try_many` that is still running: in a forked sub-child (`pid`), or, in no-fork mode, as a task
+of this process that `cancel` stops at its next check for interruption. -/
 structure ActiveSubTry where
   idx      : Nat
   pid      : UInt32
+  task?    : Option (Task (Except IO.Error Json)) := none
+  cancel?  : Option IO.CancelToken := none
   tactic   : String
   subPath  : System.FilePath
   startNs  : Nat
+
+/-- Stop a running tactic: kill its sub-child, or cancel its task. A cancelled task runs on until Lean checks
+for interruption (`checkSystem`, in every `whnf`, `isDefEq` and `simp` step); its result is dropped. -/
+def ActiveSubTry.stop (job : ActiveSubTry) : IO Unit := do
+  if let some tk := job.cancel? then
+    tk.set
+  else
+    leanboostKillPid job.pid
+    try IO.FS.removeFile job.subPath catch _ => pure ()
+
+/-- The result of a tactic that has finished, or none while it runs. -/
+def ActiveSubTry.poll (job : ActiveSubTry) : IO (Option (Option Json)) := do
+  if let some task := job.task? then
+    unless ← IO.hasFinished task do
+      return none
+    return some <| match task.get with
+      | .ok r => some r
+      | .error _ => none
+  let st ← leanboostTryWaitpid job.pid
+  if st == 0 then
+    return none
+  unless ← job.subPath.pathExists do
+    return some none
+  let rawStr ← IO.FS.readFile job.subPath
+  try IO.FS.removeFile job.subPath catch _ => pure ()
+  return some (Json.parse rawStr).toOption
 
 def compactSubTryResult (idx : Nat) (tactic : String) (raw : Json) : Json := Id.run do
   let .ok obj := raw.getObj? | return Json.mkObj [
@@ -1442,155 +1485,154 @@ def compactSubTryResult (idx : Nat) (tactic : String) (raw : Json) : Json := Id.
 def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
     (tactics : Array String) (perTacticTimeoutMs : Nat) (stopOnProved : Bool) (maxParallel : Nat)
     (respPath : System.FilePath) : IO Unit := do
+  let noFork ← noForkMode
   -- Create our own process group so parent timeout SIGKILLs the whole group, and sub-children get PDEATHSIG.
-  leanboostSetpgidSelf
-  leanboostResetTaskManager
+  unless noFork do
+    leanboostSetpgidSelf
   let t0 ← IO.monoNanosNow
   let cands := collectCandidates target.trees
-  match pickCandidate cands targetLine targetCol? with
-  | none =>
+  let some cand := pickCandidate cands targetLine targetCol?
+    | writeResponse respPath <| Json.mkObj [
+        ("ok", Json.bool false),
+        ("status", Json.str "error"),
+        ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
+        ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson)),
+        ("results", Json.arr #[])
+      ]
+  if tactics.isEmpty then
     writeResponse respPath <| Json.mkObj [
       ("ok", Json.bool false),
       ("status", Json.str "error"),
-      ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
-      ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson)),
+      ("error", Json.str "try_many requires at least one tactic"),
       ("results", Json.arr #[])
     ]
-    leanboostExitNow 0
-  | some cand =>
-    if tactics.isEmpty then
-      writeResponse respPath <| Json.mkObj [
-        ("ok", Json.bool false),
-        ("status", Json.str "error"),
-        ("error", Json.str "try_many requires at least one tactic"),
-        ("results", Json.arr #[])
-      ]
-      leanboostExitNow 0
-    let gBefore ← formatGoalsBefore cand
-    let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
-    let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
+    return
+  let gBefore ← formatGoalsBefore cand
+  let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
+  let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
 
-    let par := max 1 (min 8 maxParallel)
-    let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000
-    let mut slots : Array (Option Json) := Array.replicate tactics.size none
-    let mut active : Array ActiveSubTry := #[]
-    let mut nextIdx : Nat := 0
-    let mut provedIdx? : Option Nat := none
-    let mut provedTactic? : Option String := none
+  let par := max 1 (min 8 maxParallel)
+  let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000
+  let mut slots : Array (Option Json) := Array.replicate tactics.size none
+  let mut active : Array ActiveSubTry := #[]
+  let mut nextIdx : Nat := 0
+  let mut provedIdx? : Option Nat := none
+  let mut provedTactic? : Option String := none
 
-    while (nextIdx < tactics.size && !(stopOnProved && provedIdx?.isSome)) || !active.isEmpty do
-      -- Launch new sub-children up to `par`
-      while nextIdx < tactics.size && active.size < par && !(stopOnProved && provedIdx?.isSome) do
-        let i := nextIdx
-        nextIdx := nextIdx + 1
-        let tac := tactics[i]!
-        let subPath := System.FilePath.mk s!"{respPath}.sub.{i}"
-        let cpid ← leanboostFork
-        if cpid == 0 then
-          leanboostSetPdeathsig
-          leanboostResetTaskManager
-          let r ← evalSingleTactic snap cand gBefore tac
-          writeResponse subPath r
-          leanboostExitNow 0
-        if cpid == 0xffffffff then
-          slots := slots.set! i (some <| Json.mkObj [
-            ("index", toJson i), ("tactic", Json.str tac),
-            ("ok", Json.bool false), ("status", Json.str "error"),
-            ("error", Json.str "fork() failed for tactic candidate")
-          ])
-        else
-          let nowNs ← IO.monoNanosNow
-          active := active.push { idx := i, pid := cpid, tactic := tac, subPath, startNs := nowNs }
-
-      if active.isEmpty then
-        break
-
+  while (nextIdx < tactics.size && !(stopOnProved && provedIdx?.isSome)) || !active.isEmpty do
+    -- Launch new tactics up to `par`
+    while nextIdx < tactics.size && active.size < par && !(stopOnProved && provedIdx?.isSome) do
+      let i := nextIdx
+      nextIdx := nextIdx + 1
+      let tac := tactics[i]!
+      let subPath := System.FilePath.mk s!"{respPath}.sub.{i}"
       let nowNs ← IO.monoNanosNow
-      let mut stillActive : Array ActiveSubTry := #[]
-      let mut anyFinished := false
+      if noFork then
+        let tk ← IO.CancelToken.new
+        let snapTk := { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
+        let task ← IO.asTask (evalSingleTactic snapTk cand gBefore tac) Task.Priority.dedicated
+        let job : ActiveSubTry :=
+          { idx := i, pid := 0, task? := some task, cancel? := some tk, tactic := tac, subPath, startNs := nowNs }
+        active := active.push job
+        continue
+      let cpid ← leanboostFork
+      if cpid == 0 then
+        leanboostSetPdeathsig
+        leanboostResetTaskManager
+        let r ← evalSingleTactic snap cand gBefore tac
+        writeResponse subPath r
+        leanboostExitNow 0
+      if cpid == 0xffffffff then
+        slots := slots.set! i (some <| Json.mkObj [
+          ("index", toJson i), ("tactic", Json.str tac),
+          ("ok", Json.bool false), ("status", Json.str "error"),
+          ("error", Json.str "fork() failed for tactic candidate")
+        ])
+      else
+        active := active.push { idx := i, pid := cpid, tactic := tac, subPath, startNs := nowNs }
+
+    if active.isEmpty then
+      break
+
+    let nowNs ← IO.monoNanosNow
+    let mut stillActive : Array ActiveSubTry := #[]
+    let mut anyFinished := false
+    for job in active do
+      if let some raw? ← job.poll then
+        anyFinished := true
+        let item : Json := match raw? with
+          | some parsed => compactSubTryResult job.idx job.tactic parsed
+          | none => Json.mkObj [
+              ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+              ("ok", Json.bool false), ("status", Json.str "crash"),
+              ("error", Json.str "tactic worker exited without output")
+            ]
+        slots := slots.set! job.idx (some item)
+        if provedIdx?.isNone && (item.getObjValAs? String "status").toOption == some "proved" then
+          provedIdx? := some job.idx
+          provedTactic? := some job.tactic
+      else if nowNs - job.startNs >= timeoutNs then
+        anyFinished := true
+        job.stop
+        let elapsedMs := (nowNs - job.startNs).toFloat / 1000000.0
+        slots := slots.set! job.idx (some <| Json.mkObj [
+          ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+          ("ok", Json.bool false), ("status", Json.str "timeout"),
+          ("error", Json.str s!"Tactic timed out after {perTacticTimeoutMs} ms"),
+          ("elab_ms", toJson elapsedMs)
+        ])
+      else
+        stillActive := stillActive.push job
+    active := stillActive
+
+    -- If a proof closed all goals and stopOnProved is set, stop the remaining tactics immediately
+    if stopOnProved && provedIdx?.isSome && !active.isEmpty then
       for job in active do
-        let st ← leanboostTryWaitpid job.pid
-        if st != 0 then
-          anyFinished := true
-          let mut item : Json := Json.mkObj [
-            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
-            ("ok", Json.bool false), ("status", Json.str "crash"),
-            ("error", Json.str "tactic worker exited without output")
-          ]
-          if ← job.subPath.pathExists then
-            let rawStr ← IO.FS.readFile job.subPath
-            try IO.FS.removeFile job.subPath catch _ => pure ()
-            if let .ok parsed := Json.parse rawStr then
-              item := compactSubTryResult job.idx job.tactic parsed
-          slots := slots.set! job.idx (some item)
-          if provedIdx?.isNone && (item.getObjValAs? String "status").toOption == some "proved" then
-            provedIdx? := some job.idx
-            provedTactic? := some job.tactic
-        else if nowNs - job.startNs >= timeoutNs then
-          anyFinished := true
-          leanboostKillPid job.pid
-          try IO.FS.removeFile job.subPath catch _ => pure ()
-          let elapsedMs := (nowNs - job.startNs).toFloat / 1000000.0
-          slots := slots.set! job.idx (some <| Json.mkObj [
-            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
-            ("ok", Json.bool false), ("status", Json.str "timeout"),
-            ("error", Json.str s!"Tactic timed out after {perTacticTimeoutMs} ms"),
-            ("elab_ms", toJson elapsedMs)
-          ])
-        else
-          stillActive := stillActive.push job
-      active := stillActive
+        job.stop
+        slots := slots.set! job.idx (some <| Json.mkObj [
+          ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+          ("ok", Json.bool false), ("status", Json.str "cancelled")
+        ])
+      active := #[]
+      break
 
-      -- If a proof closed all goals and stopOnProved is set, kill remaining active sub-children immediately
-      if stopOnProved && provedIdx?.isSome && !active.isEmpty then
-        for job in active do
-          leanboostKillPid job.pid
-          try IO.FS.removeFile job.subPath catch _ => pure ()
-          slots := slots.set! job.idx (some <| Json.mkObj [
-            ("index", toJson job.idx), ("tactic", Json.str job.tactic),
-            ("ok", Json.bool false), ("status", Json.str "cancelled")
-          ])
-        active := #[]
-        break
+    if !anyFinished && !active.isEmpty then
+      IO.sleep 5
 
-      if !anyFinished && !active.isEmpty then
-        IO.sleep 5
+  let mut results : Array Json := #[]
+  let mut anyOk := false
+  let mut allTimeout := true
+  for i in [:tactics.size] do
+    let entry := match slots[i]! with
+      | some j => j
+      | none => Json.mkObj [
+          ("index", toJson i), ("tactic", Json.str tactics[i]!),
+          ("ok", Json.bool false), ("status", Json.str "cancelled")
+        ]
+    if (entry.getObjValAs? Bool "ok").toOption == some true then
+      anyOk := true
+    let st := (entry.getObjValAs? String "status").toOption.getD "error"
+    if st != "timeout" then
+      allTimeout := false
+    results := results.push entry
 
-    let mut results : Array Json := #[]
-    let mut anyOk := false
-    let mut allTimeout := true
-    for i in [:tactics.size] do
-      let entry := match slots[i]! with
-        | some j => j
-        | none => Json.mkObj [
-            ("index", toJson i), ("tactic", Json.str tactics[i]!),
-            ("ok", Json.bool false), ("status", Json.str "cancelled")
-          ]
-      if (entry.getObjValAs? Bool "ok").toOption == some true then
-        anyOk := true
-      let st := (entry.getObjValAs? String "status").toOption.getD "error"
-      if st != "timeout" then
-        allTimeout := false
-      results := results.push entry
-
-    let overallStatus :=
-      if provedIdx?.isSome then "proved"
-      else if anyOk then "ok"
-      else if allTimeout then "timeout"
-      else "error"
-    let t1 ← IO.monoNanosNow
-    writeResponse respPath <| Json.mkObj [
-      ("ok", Json.bool (provedIdx?.isSome || anyOk)),
-      ("status", Json.str overallStatus),
-      ("line", toJson cand.startLine),
-      ("col", toJson cand.startCol),
-      ("goals_before", Json.arr (gBefore.map Json.str)),
-      ("proved_index", match provedIdx? with | some i => toJson i | none => Json.null),
-      ("proved_tactic", match provedTactic? with | some t => Json.str t | none => Json.null),
-      ("results", Json.arr results),
-      ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
-    ]
-    leanboostExitNow 0
+  let overallStatus :=
+    if provedIdx?.isSome then "proved"
+    else if anyOk then "ok"
+    else if allTimeout then "timeout"
+    else "error"
+  let t1 ← IO.monoNanosNow
+  writeResponse respPath <| Json.mkObj [
+    ("ok", Json.bool (provedIdx?.isSome || anyOk)),
+    ("status", Json.str overallStatus),
+    ("line", toJson cand.startLine),
+    ("col", toJson cand.startCol),
+    ("goals_before", Json.arr (gBefore.map Json.str)),
+    ("proved_index", match provedIdx? with | some i => toJson i | none => Json.null),
+    ("proved_tactic", match provedTactic? with | some t => Json.str t | none => Json.null),
+    ("results", Json.arr results),
+    ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
+  ]
 
 private def elabLookupOnce (env : Environment) (src : String) :
     IO (Bool × Array Json × Array DiagEntry) := do
@@ -1635,18 +1677,15 @@ def answerLookup (env : Environment) (usedFileEnv : Bool) (src : String) (respPa
     ("diagnostics", Json.arr (diags.map DiagEntry.encodeJson))
   ]
   writeResponse respPath out
-  leanboostExitNow 0
 
 /-- A lookup against the worker's imports alone. -/
 def runLookupChild (baseEnv : Environment) (src : String) (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   answerLookup baseEnv false src respPath
 
 /-- A lookup against the file as it is on disk: the parent has brought its checkpoints up to date, and the
 commands after the last one are elaborated here, so the statement sees every declaration of the file. -/
 def runLookupInFileChild (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState)
     (cstate0 : Command.State) (src : String) (respPath : System.FilePath) : IO Unit := do
-  leanboostResetTaskManager
   let mut pstate := pstate0
   let mut cstate := cstate0
   while true do
@@ -1930,22 +1969,84 @@ def postWaitMaintenance (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat) (cp
 private def forkFailedAck : Json :=
   Json.mkObj [("forked", Json.bool false), ("error", Json.str "fork() failed")]
 
+/-- Milliseconds as seconds for a message: `2000` is `2`, `300` is `0.3`. -/
+def fmtSeconds (ms : Nat) : String :=
+  let frac := (toString (1000 + ms % 1000)).drop 1 |>.toString
+  let frac := (frac.toList.reverse.dropWhile (· == '0')).reverse
+  if frac.isEmpty then toString (ms / 1000) else s!"{ms / 1000}.{String.ofList frac}"
+
+/-- Run a request's `body`, which writes the response to `respPath`: in a fork, so this process keeps its state
+whatever the body does and a runaway request can be killed alone, or here in no-fork mode (`noForkMode`).
+Returns the child's PID, 0 when the body ran here, or `0xffffffff` when `fork()` failed. -/
+def runChild (respPath : System.FilePath) (timeout : Nat × Nat) (body : IO Unit) : IO UInt32 := do
+  if ← noForkMode then
+    -- `timeout`: the request's limit (ms, 0 for none) and when it arrived (`IO.monoMsNow`).
+    let (timeoutMs, arrivedMs) := timeout
+    let deadline := arrivedMs + timeoutMs
+    if timeoutMs > 0 && (← IO.monoMsNow) ≥ deadline then
+      -- Bringing the file's earlier commands up to date took the time: they stay cached for the next request.
+      writeResponse respPath (Json.mkObj [
+        ("ok", Json.bool false), ("status", Json.str "timeout"),
+        ("error", Json.str s!"the file's commands before this request took longer than its timeout \
+          ({fmtSeconds timeoutMs}s); they are cached for the next request")])
+      return 0xfffffffe
+    let tk ← IO.CancelToken.new
+    let done ← IO.mkRef false
+    if timeoutMs > 0 then
+      discard <| IO.asTask (prio := .dedicated) do
+        while !(← done.get) && (← IO.monoMsNow) < deadline do
+          IO.sleep 20
+        unless ← done.get do tk.set
+    requestCancelRef.set (some tk)
+    try body catch ex =>
+      writeResponse respPath (Json.mkObj [
+        ("ok", Json.bool false), ("status", Json.str "error"), ("error", Json.str ex.toString)])
+    requestCancelRef.set none
+    done.set true
+    -- Lean drops an interrupted command without a message: a result after the deadline is not one to report.
+    if ← tk.isSet then
+      writeResponse respPath (Json.mkObj [
+        ("ok", Json.bool false), ("status", Json.str "timeout"),
+        ("error", Json.str s!"Timed out after {fmtSeconds timeoutMs}s")])
+      return 0xfffffffe
+    return 0
+  let cpid ← leanboostFork
+  if cpid == 0 then
+    leanboostResetTaskManager
+    try
+      body
+      leanboostExitNow 0
+    catch ex =>
+      IO.eprintln s!"request child failed: {ex}"
+      leanboostExitNow 1
+  return cpid
+
+/-- The reply to a request `runChild` ran: wait for child `cpid`, or, when it ran here (0, or `0xfffffffe` past its
+deadline), read the response. -/
+def childAck (cpid : UInt32) (extra : List (String × Json)) : Json :=
+  if cpid == 0 || cpid == 0xfffffffe then
+    Json.mkObj ([("forked", Json.bool false), ("done", Json.bool true), ("timed_out", Json.bool (cpid != 0))] ++ extra)
+  else Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ extra)
+
 def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat)
     (reqJson : Json) (respPath : System.FilePath) : IO Json := do
   let maxVersions := 3
   let str (k : String) (dflt : String := "") : String := (reqJson.getObjValAs? String k).toOption.getD dflt
   let op := str "op"
+  -- Seconds, as a number; 0 or absent: no deadline here (a forked child is killed from outside instead).
+  let timeoutMs : Nat := match (reqJson.getObjValAs? Float "timeout").toOption with
+    | some t => (t * 1000.0).toUInt64.toNat
+    | none => ((reqJson.getObjValAs? Nat "timeout").toOption.getD 0) * 1000
+  let timeoutMs := (timeoutMs, ← IO.monoMsNow)
   let inlineText? := (reqJson.getObjValAs? String "text").toOption
   let isOverlay := (reqJson.getObjValAs? Bool "overlay").toOption.getD false
 
   -- With a `file_path` or inline `text`, a lookup goes through the file's sync below, as a check does.
   if op == "lookup" && (str "file_path").isEmpty && inlineText?.isNone then
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runLookupChild sess.baseEnv (str "src") respPath
+    let cpid ← runChild respPath timeoutMs (runLookupChild sess.baseEnv (str "src") respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)]
+    return childAck cpid []
 
   let filePath := str "file_path"
   let relPath := str "rel_path" (if filePath.isEmpty then "<snippet>" else filePath)
@@ -1989,21 +2090,17 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
 
   let fileBase := sess.fileBaseState (str "module_name").toName
   if op == "kimina_check" then
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runKiminaChild ictx hdrParser fileBase sess.headerDiags (str "infotree") respPath
+    let cpid ← runChild respPath timeoutMs (runKiminaChild ictx hdrParser fileBase sess.headerDiags (str "infotree") respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat)]
+    return childAck cpid []
 
   let freshProfile := op == "profile" && ((reqJson.getObjValAs? Bool "fresh").toOption.getD false)
   if freshProfile then
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runProfileChild ictx fullText hdrParser fileBase sess.headerDiags #[] respPath
+    let cpid ← runChild respPath timeoutMs (runProfileChild ictx fullText hdrParser fileBase sess.headerDiags #[] respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj [("forked", Json.bool true), ("pid", toJson cpid.toNat),
+    return childAck cpid [
       ("cached_cmds", toJson 0), ("added_cmds", toJson 0), ("reused_cmds", toJson 0), ("sync_ms", toJson (0.0 : Float))]
 
   let stMut0 ← stateRef.get
@@ -2059,9 +2156,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
     let tFork ← IO.monoNanosNow
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runCheckChild ictx pstateStart cstateStart prefDiags respPath
+    let cpid ← runChild respPath timeoutMs (runCheckChild ictx pstateStart cstateStart prefDiags respPath)
     if cpid == 0xffffffff then
       stateRef.set stMut
       return forkFailedAck
@@ -2071,7 +2166,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
         staleProofs := cps.back?.any (·.staleProofs) } }
     stateRef.set stMut
-    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+    return childAck cpid counts
   | "profile", _ =>
     let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) sess.headerDiags
     let mutableEnd := res.prefixKept + res.added
@@ -2085,9 +2180,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
     let tFork ← IO.monoNanosNow
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runProfileChild ictx fullText pstateStart cstateStart prefDiags prefProfs respPath
+    let cpid ← runChild respPath timeoutMs (runProfileChild ictx fullText pstateStart cstateStart prefDiags prefProfs respPath)
     if cpid == 0xffffffff then
       stateRef.set stMut
       return forkFailedAck
@@ -2097,19 +2190,17 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         pstate := pstateStart, cstate := cstateStart, prevId := ((cps.back?.map (·.id)).getD 0)
         staleProofs := cps.back?.any (·.staleProofs) } }
     stateRef.set stMut
-    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+    return childAck cpid counts
   | "interface", _ =>
     stateRef.set stMut
     let prefDiags := cps.foldl (fun acc cp => acc ++ cp.diags) sess.headerDiags
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runInterfaceChild ictx pstateStart cstateStart fileBase.env (cps.map fun cp => (cp.decls, cp.attrs))
-        (cps.map (·.stateAfter.env)) prefDiags respPath
+    let cpid ← runChild respPath timeoutMs <| runInterfaceChild ictx pstateStart cstateStart fileBase.env
+      (cps.map fun cp => (cp.decls, cp.attrs)) (cps.map (·.stateAfter.env)) prefDiags respPath
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+    return childAck cpid counts
   | "goals", some lineNo | "try", some lineNo | "try_many", some lineNo =>
     -- The target is the first command that ends after `lineNo` (its successor starts later).
     let j := (cps.findIdx? (·.endLine > lineNo)).getD cps.size
@@ -2140,8 +2231,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     stMut := { stMut with target? := some target }
     stateRef.set stMut
     let colNo? := (reqJson.getObjValAs? Nat "col").toOption
-    let cpid ← leanboostFork
-    if cpid == 0 then
+    let cpid ← runChild respPath timeoutMs do
       if op == "goals" then
         runGoalsChild target lineNo colNo? respPath
       else if op == "try" then
@@ -2156,18 +2246,15 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         runTryManyChild target lineNo colNo? tacs perMs stopOnProved maxPar respPath
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat),
-      ("target_cached", Json.bool targetHit)] ++ counts)
+    return childAck cpid ([("target_cached", Json.bool targetHit)] ++ counts)
   | "lookup", _ =>
     stateRef.set stMut
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-    let cpid ← leanboostFork
-    if cpid == 0 then
-      runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath
+    let cpid ← runChild respPath timeoutMs (runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
-    return Json.mkObj ([("forked", Json.bool true), ("pid", toJson cpid.toNat)] ++ counts)
+    return childAck cpid counts
   | _, _ =>
     stateRef.set stMut
     return Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"bad request op={op}")]
@@ -2320,6 +2407,11 @@ unsafe def serveSocket (listenFd : UInt32) (listenInfo : Json) : IO Unit := do
                     let err := (ack.getObjValAs? String "error").toOption.getD "request rejected"
                     pure (Json.mkObj [("ok", Json.bool false), ("error", Json.str err)])
                   leanboostFdWriteMsg cfd out.compress
+                  if (ack.getObjValAs? Bool "done").toOption == some true then
+                    let readyCheck : IO Bool := do
+                      return (← leanboostFdReady cfd) || (← leanboostFdReady listenFd)
+                    let st : UInt32 := if (ack.getObjValAs? Bool "timed_out").toOption == some true then 1 else 0
+                    postWaitMaintenance stateRef nextId 0 st readyCheck
                 else
                   let cpid := ((ack.getObjValAs? Nat "pid").toOption.getD 0).toUInt32
                   let timeoutSec : Float := (reqJson.getObjValAs? Float "timeout").toOption.getD
@@ -2427,3 +2519,7 @@ unsafe def main (_ : List String) : IO Unit := do
     let respPath := System.FilePath.mk (str "resp_path")
     let ack ← dispatchRequest sess stateRef nextId reqJson respPath
     reply ack
+    -- A request that ran here (no-fork mode) left its tail job now, as a forked one does at its WAIT.
+    if (ack.getObjValAs? Bool "done").toOption == some true then
+      let st : UInt32 := if (ack.getObjValAs? Bool "timed_out").toOption == some true then 1 else 0
+      postWaitMaintenance stateRef nextId 0 st leanboostStdinReady

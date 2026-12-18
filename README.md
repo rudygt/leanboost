@@ -53,7 +53,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 
 ## Requirements
 
-- Linux or macOS (Apple silicon). The worker uses `fork()`. The `remote` and `firecracker` engines' servers
+- Linux or macOS (Apple silicon). On Linux each request runs in a `fork()` of the warm worker; on macOS, where
+  that fork is slow, in the worker itself. The `remote` and `firecracker` engines' servers
   need Linux; a Mac can use the `remote` engine as a client.
 - Python 3.11 or later.
 - Lean 4.33 to 4.37. The tests run on 4.33.1, 4.34.1, 4.36.0 and 4.37.0.

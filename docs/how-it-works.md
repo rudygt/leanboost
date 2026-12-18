@@ -5,6 +5,13 @@
     from the first changed command onward.
   - The last command, goal queries and tactic tries run in a forked child process. The warm
     parent never changes, and a runaway tactic is killed without losing the session.
+  - On macOS they run in the warm worker itself (`LEANBOOST_NO_FORK=1`). There `fork()` of a
+    worker that has imported Mathlib takes 0.6 to 1.7 s: Lean maps each `.olean` file at its own
+    fixed address, and macOS's fork cost grows with how widely those mappings are spread. Lean's
+    states are immutable, so a request leaves the worker as it was. A request stops at its
+    timeout through Lean's cancel token, which elaboration checks in every `whnf`, `isDefEq` and
+    `simp` step; only code that never checks it (`sleep`, a loop in native code) costs the worker,
+    which is replaced 10 s or a quarter of the timeout later.
   - After loading, the worker marks the imported environment as permanent and compacts its
     heap. Forked children then share that memory with the parent instead of copying it.
   - A worker answers one request at a time. For concurrent requests on different files with the
