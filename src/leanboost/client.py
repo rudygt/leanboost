@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
 import math
 import os
-from pathlib import Path
+import queue
 import threading
 import tomllib
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Self
 
 from .results import (
     CheckResult,
@@ -22,6 +23,7 @@ from .results import (
     WorkerError,
     parse_check_result,
     parse_goals_result,
+    parse_tactic_attempt,
     parse_try_many_result,
     parse_try_result,
 )
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
     from .engine import Engine
     from .session import FileSessionPool
 
-__all__ = ["Client"]
+__all__ = ["Client", "TacticStream"]
 
 DEFAULT_CHECK_TIMEOUT = 300.0
 DEFAULT_GOALS_TIMEOUT = 60.0
@@ -80,6 +82,88 @@ def _validate_tactics(tactics: Iterable[str]) -> list[str]:
         if not isinstance(item, str):
             raise TypeError(f"tactics[{idx}] must be str, got {type(item).__name__}")
     return items
+
+
+_DONE = object()
+
+
+class TacticStream:
+    """The attempts of a `Client.try_many_stream` batch, in the order the tactics finish.
+
+    Iterate it for each `TacticAttempt` as it finishes; `finished_ms` says when, from the start of the batch.
+    `goals_before` is the probed goal, once the first attempt is in. `cancel()` stops the tactics still
+    running (they finish as `cancelled`), and so does leaving a `with` block or closing it. `result()` waits
+    for the batch and returns every attempt by `index`, as `try_many` does.
+    """
+
+    def __init__(self, run: Callable[[Callable[[dict[str, Any]], None], threading.Event], dict[str, Any]],
+                 tactics: list[str], stop_on_proved: bool) -> None:
+        self._tactics = tactics
+        self._stop_on_proved = stop_on_proved
+        self._cancel = threading.Event()
+        self._events: queue.Queue[Any] = queue.Queue()
+        self._raw: dict[str, Any] | None = None
+        self._error: BaseException | None = None
+        self._result: tuple[TacticAttempt, ...] | None = None
+        self.goals_before: tuple[str, ...] = ()
+        self._line: int | None = None
+        self._col: int | None = None
+
+        def work() -> None:
+            try:
+                self._raw = run(self._events.put, self._cancel)
+            except BaseException as exc:  # noqa: BLE001 - re-raised by the consumer
+                self._error = exc
+            finally:
+                self._events.put(_DONE)
+
+        self._thread = threading.Thread(target=work, name="leanboost-try-many-stream", daemon=True)
+        self._thread.start()
+
+    def __iter__(self) -> Iterator[TacticAttempt]:
+        while True:
+            event = self._events.get()
+            if event is _DONE:
+                self._events.put(_DONE)  # a second iteration ends at once
+                self._finish()
+                return
+            if event.get("event") == "start":
+                goals = event.get("goals_before")
+                self.goals_before = tuple(str(g) for g in goals) if isinstance(goals, list) else ()
+                self._line, self._col = event.get("line"), event.get("col")
+                continue
+            if event.get("event") == "result":
+                yield parse_tactic_attempt(event, self._tactics, f"try_many stream [{event.get('index')}]",
+                                           goals_before=self.goals_before, line=self._line, col=self._col)
+
+    def cancel(self) -> None:
+        """Stop the tactics still running; those not started yet never start."""
+        self._cancel.set()
+
+    def _finish(self) -> None:
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        if self._result is None:
+            self._result = parse_try_many_result(self._raw, self._tactics, stop_on_proved=self._stop_on_proved)
+
+    def result(self) -> tuple[TacticAttempt, ...]:
+        """Every attempt by `index`, once the batch is over; raises what `try_many` would have."""
+        for _ in self:
+            pass
+        assert self._result is not None
+        return self._result
+
+    def close(self) -> None:
+        """Cancel what is still running and wait for the batch to stop. Its errors are not raised."""
+        self.cancel()
+        self._thread.join()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 class Client:
@@ -317,3 +401,58 @@ class Client:
             )
         )
         return parse_try_many_result(raw, tac_list, stop_on_proved=bool(stop_on_proved))
+
+    def try_many_stream(
+        self,
+        path: str | os.PathLike[str],
+        line: int,
+        tactics: Iterable[str],
+        *,
+        col: int | None = None,
+        max_parallel: int = 4,
+        stop_on_proved: bool = True,
+        text: str | None = None,
+        timeout: float = DEFAULT_TRY_TIMEOUT,
+    ) -> TacticStream:
+        """`try_many`, with each attempt handed over as soon as its tactic finishes.
+
+        A search can then expand the first useful goal state while slower tactics still run, and
+        `cancel()` the rest when it has what it needs::
+
+            with lean.try_many_stream("Foo.lean", 12, tactics, stop_on_proved=False) as stream:
+                for attempt in stream:
+                    if attempt.ok:
+                        stream.cancel()
+                        break
+
+        With the `local` engine attempts arrive as they finish; other engines hand them all over when the
+        batch ends, until they learn to stream. Errors that `try_many` raises come from iterating the
+        stream or from `result()`.
+        """
+        self._ensure_open()
+        target = self._resolve_path(path)
+        line_no = _validate_line(line)
+        col_no = _validate_col(col)
+        tac_list = _validate_tactics(tactics)
+        if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or max_parallel < 1:
+            raise ValueError(f"max_parallel must be an int >= 1, got {max_parallel!r}")
+        overlay = _validate_text(text)
+        limit = _validate_timeout(timeout)
+
+        def run(on_event: Callable[[dict[str, Any]], None], cancel: threading.Event) -> dict[str, Any]:
+            return self._call_pool(
+                lambda: self._pool.try_many(
+                    target,
+                    line_no,
+                    tac_list,
+                    col=col_no,
+                    timeout=limit,
+                    stop_on_proved=bool(stop_on_proved),
+                    max_parallel=max_parallel,
+                    text=overlay,
+                    on_event=on_event,
+                    cancel=cancel,
+                )
+            )
+
+        return TacticStream(run, tac_list, bool(stop_on_proved))

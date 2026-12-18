@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -490,7 +491,8 @@ class FileSessionPool:
                            rel_path=info["rel_path"], module_name=info["module_name"], restart=restart)
 
     def _run_on_file(
-        self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool
+        self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool,
+        stream: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], Worker, dict[str, Any], bool]:
         """`payload` run on `p`'s worker, again on a fresh one if the file's header changed under it: the result,
         the worker, the file's header info, and whether the request was the worker's first."""
@@ -501,7 +503,11 @@ class FileSessionPool:
                 req = dict(payload, rel_path=info["rel_path"], module_name=info["module_name"], max_files=MAX_FILES)
                 if text is not None:
                     req["overlay"] = True
-                res = lease.worker.execute(req, timeout=timeout)
+                # `stream`: `on_event` and `cancel` for a worker that hands over results as they finish.
+                if stream and getattr(lease.worker, "streams", False):
+                    res = lease.worker.execute(req, timeout=timeout, **stream)
+                else:
+                    res = lease.worker.execute(req, timeout=timeout)
                 lease.checked = payload["op"] == "check" and "diagnostics" in res
             if not res.get("header_changed"):
                 break
@@ -772,8 +778,11 @@ class FileSessionPool:
 
         return self._restoring_imports(p, run, timeout, diagnostics=True, text=text)
 
-    def _execute(self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool) -> dict[str, Any]:
-        res, w, info, cold = self._run_on_file(p, payload, timeout, force_restart)
+    def _execute(
+        self, p: Path, payload: dict[str, Any], timeout: float, force_restart: bool,
+        stream: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        res, w, info, cold = self._run_on_file(p, payload, timeout, force_restart, stream)
         res["rel_path"] = info["rel_path"]
         res["cold_parent"] = cold
         if header_errors := w.ready_info.get("header_errors"):
@@ -829,8 +838,18 @@ class FileSessionPool:
         stop_on_proved: bool = True,
         max_parallel: int = 4,
         text: str | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        cancel: threading.Event | None = None,
     ) -> dict[str, Any]:
-        """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`."""
+        """Try multiple candidate tactics in parallel against the same goal snapshot without editing `file_path`.
+
+        `on_event` streams the batch, from another thread and before this returns: first
+        `{"event": "start", "line", "col", "goals_before"}`, then one `{"event": "result", "t_ms", ...}` per
+        tactic, as it finishes, with the fields of its entry in `results`; `t_ms` is when, in milliseconds
+        from the start of the batch. A worker that cannot stream (the `remote` and `firecracker` engines, for
+        now) gives them all when the batch ends, without `t_ms`. Setting `cancel` stops the tactics still
+        running, which are then `cancelled`. An exception from `on_event` cancels the batch and is raised
+        here once it has stopped."""
         p = file_path.resolve()
         tac_list = [str(t) for t in tactics]
         par = max(1, min(8, int(max_parallel)))
@@ -849,9 +868,40 @@ class FileSessionPool:
             payload["col"] = int(col)
         if text is not None:
             payload["text"] = text
-        return self._restoring_imports(
-            p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout, text=text
+        if on_event is None and cancel is None:
+            return self._restoring_imports(
+                p, lambda force: self._execute(p, payload, outer_timeout, force), outer_timeout, text=text
+            )
+        stop = cancel if cancel is not None else threading.Event()
+        sent: set[Any] = set()
+        failure: list[BaseException] = []
+
+        def relay(event: dict[str, Any]) -> None:
+            # Once per tactic, and once for the start, however many times the request ran.
+            key = "start" if event.get("event") == "start" else event.get("index")
+            if failure or key in sent or on_event is None:
+                return
+            sent.add(key)
+            try:
+                on_event(event)
+            except BaseException as exc:  # noqa: BLE001 - raised to the caller below
+                failure.append(exc)
+                stop.set()
+
+        stream = {"on_event": relay, "cancel": stop}
+        res = self._restoring_imports(
+            p, lambda force: self._execute(p, payload, outer_timeout, force, stream), outer_timeout, text=text
         )
+        # What the worker did not stream: all of it from an engine that cannot, the rest otherwise.
+        items = [r for r in res.get("results") or [] if isinstance(r, dict)]
+        if items and not failure:
+            relay({"event": "start", "line": res.get("line"), "col": res.get("col"),
+                   "goals_before": res.get("goals_before") or []})
+            for item in items:
+                relay({"event": "result", **item})
+        if failure:
+            raise failure[0]
+        return res
 
     def profile(
         self, file_path: Path, *, fresh: bool = False, timeout: float = 300.0, text: str | None = None
@@ -1054,6 +1104,32 @@ def _rpc(sock_path: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]
     if not raw:
         raise ConnectionError(f"Session daemon {sock_path} closed connection without reply")
     return json.loads(raw.decode("utf-8"))
+
+
+def _rpc_stream(
+    sock_path: Path, req: dict[str, Any], timeout: float, on_event: Callable[[dict[str, Any]], None]
+) -> dict[str, Any]:
+    """`_rpc` for a request the daemon answers with `{"event": ...}` lines before its reply: each goes to
+    `on_event` as it arrives. A daemon that does not stream sends the reply alone."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(sock_path))
+        s.sendall(json.dumps(req, ensure_ascii=False).encode("utf-8") + b"\n")
+        buf = b""
+        while True:
+            while b"\n" not in buf:
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    raise ConnectionError(f"Session daemon {sock_path} closed connection without reply")
+                buf += chunk
+            line, buf = buf.split(b"\n", 1)
+            if not line.strip():
+                continue
+            msg = json.loads(line.decode("utf-8"))
+            if isinstance(msg, dict) and "event" in msg:
+                on_event(msg)
+                continue
+            return msg
 
 
 def session_rpc(session_dir: Path, req: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -1288,6 +1364,9 @@ def serve_daemon(
                         stop_on_proved=bool(req.get("stop_on_proved", True)),
                         max_parallel=int(req.get("max_parallel", 4)),
                         text=text,
+                        # Each result as a line before the reply; a client that hangs up cancels the rest.
+                        on_event=(lambda ev: conn.sendall(json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\n"))
+                        if req.get("stream") else None,
                     )
                 elif op == "profile":
                     res = pool.profile(
@@ -1617,7 +1696,20 @@ def cli_try_many(args: argparse.Namespace) -> int:
     }
     if text is not None:
         req["text"] = text
-    res = _rpc(sock, req, timeout=rpc_timeout)
+    if args.stream:
+        req["stream"] = True
+
+        def show(event: dict[str, Any]) -> None:
+            if args.json:
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+            elif event.get("event") == "result":
+                t = event.get("t_ms")
+                at = f"  @{t:.0f} ms" if isinstance(t, (int, float)) else ""
+                print(_try_item_line(event) + at, flush=True)
+
+        res = _rpc_stream(sock, req, rpc_timeout, show)
+    else:
+        res = _rpc(sock, req, timeout=rpc_timeout)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1632,21 +1724,27 @@ def cli_try_many(args: argparse.Namespace) -> int:
         print(f"PROVED ({ms:.0f} ms) by `{proved_tac}` (#{res.get('proved_index')})")
     else:
         print(f"{str(res.get('status', 'error')).upper()} ({ms:.0f} ms): {len(results)} candidate(s)")
-    for item in results:
-        st = str(item.get("status", "error")).upper()
-        ims = item.get("elab_ms")
-        ms_part = f" ({ims:.0f} ms)" if isinstance(ims, (int, float)) else ""
-        extra = ""
-        if st == "OK":
-            ga = item.get("goals_after") or []
-            extra = f" -> {len(ga)} goal(s) left"
-        elif st in ("ERROR", "TIMEOUT", "CRASH"):
-            diags = item.get("diagnostics") or []
-            msg = item.get("error") or (diags[0]["message"] if diags else "")
-            if msg:
-                extra = f": {str(msg).splitlines()[0][:100]}"
-        print(f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}")
+    if not args.stream:
+        for item in results:
+            print(_try_item_line(item))
     return 0 if res.get("ok") else 1
+
+
+def _try_item_line(item: dict[str, Any]) -> str:
+    """One `try-many` result as the CLI prints it."""
+    st = str(item.get("status", "error")).upper()
+    ims = item.get("elab_ms")
+    ms_part = f" ({ims:.0f} ms)" if isinstance(ims, (int, float)) else ""
+    extra = ""
+    if st == "OK":
+        ga = item.get("goals_after") or []
+        extra = f" -> {len(ga)} goal(s) left"
+    elif st in ("ERROR", "TIMEOUT", "CRASH"):
+        diags = item.get("diagnostics") or []
+        msg = item.get("error") or (diags[0]["message"] if diags else "")
+        if msg:
+            extra = f": {str(msg).splitlines()[0][:100]}"
+    return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}"
 
 
 def _add_overlay_args(p: argparse.ArgumentParser) -> None:
@@ -1744,6 +1842,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_try_many.add_argument("--root", default=None)
     p_try_many.add_argument("--session-dir", default=None)
     p_try_many.add_argument("--json", action="store_true")
+    p_try_many.add_argument("--stream", action="store_true",
+                            help="print each tactic's result as it finishes (with --json: one JSON line each, "
+                                 "then the full result)")
     _add_overlay_args(p_try_many)
 
     p_profile = sub.add_parser("profile", help="Per-command elaboration time and deterministic heartbeats")

@@ -49,6 +49,11 @@ class Worker(Protocol):
         Never raises for a request that fails, times out or crashes: the result says so (`ok: false`,
         `status: "timeout" | "crash"`). `header_changed: true` means the file no longer has this
         worker's header, and the pool starts another worker.
+
+        A worker whose class sets `streams = True` also takes `on_event` and `cancel` (a
+        `threading.Event`): it hands a `try_many`'s `{"event": "start" | "result", ...}` lines to
+        `on_event` as the tactics finish, and stops the tactics still running once `cancel` is set
+        (`local_engine.LocalForkWorker`). The pool hands over a batch's results at its end otherwise.
         """
         ...
 

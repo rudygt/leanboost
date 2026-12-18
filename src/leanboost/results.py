@@ -153,6 +153,7 @@ class TacticAttempt:
     header_errors: tuple[str, ...] = ()
     built_imports: tuple[str, ...] = ()
     build_s: float | None = None
+    finished_ms: float | None = None  # streamed attempts: when it finished, in ms from the start of the batch
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +524,74 @@ def parse_try_result(raw: Any, tactic: str) -> TacticAttempt:
     )
 
 
+def parse_tactic_attempt(
+    item_raw: Any,
+    tactics: Sequence[str],
+    ctx: str,
+    *,
+    goals_before: tuple[str, ...] = (),
+    line: int | None = None,
+    col: int | None = None,
+    sync_ms: float | None = None,
+    target_cached: bool | None = None,
+    cold_parent: bool | None = None,
+    header_errors: tuple[str, ...] = (),
+    built_imports: tuple[str, ...] = (),
+    build_s: float | None = None,
+) -> TacticAttempt:
+    """One entry of a `try_many` response's `results`, or one `result` event of its stream, checked."""
+    n = len(tactics)
+    item = _require_dict(item_raw, ctx)
+    idx = _require_int(item, "index", ctx)
+    if idx < 0 or idx >= n:
+        raise MalformedResponseError(f"{ctx}: index {idx} out of range 0..{n - 1}")
+    item_tactic = _require_str(item, "tactic", ctx)
+    if item_tactic != tactics[idx]:
+        raise MalformedResponseError(
+            f"{ctx}: tactic {item_tactic!r} does not match input[{idx}] {tactics[idx]!r}"
+        )
+    item_ok = _require_bool(item, "ok", ctx)
+    item_status = _require_str(item, "status", ctx, non_empty=True)
+    has_goals_after = "goals_after" in item and item["goals_after"] is not None
+    item_goals = _require_str_tuple(item, "goals_after", ctx) if has_goals_after else ()
+    item_diags = _optional_diagnostics(item, ctx)
+    item_error = _optional_str(item, "error", ctx)
+    item_proof_status = _optional_str(item, "proof_status", ctx)
+    proved = _validate_tactic_attempt_invariants(
+        ok=item_ok,
+        status=item_status,
+        has_goals_after=has_goals_after,
+        goals_after=item_goals,
+        diagnostics=item_diags,
+        error=item_error,
+        proof_status=item_proof_status,
+        context=ctx,
+    )
+    return TacticAttempt(
+        tactic=item_tactic,
+        status=item_status,
+        ok=item_ok,
+        proved=proved,
+        goals=item_goals,
+        diagnostics=item_diags,
+        error=item_error,
+        proof_status=item_proof_status,
+        index=idx,
+        goals_before=goals_before,
+        line=line,
+        col=col,
+        elab_ms=_optional_float(item, "elab_ms", ctx),
+        wall_ms=None,
+        sync_ms=sync_ms,
+        target_cached=target_cached,
+        cold_parent=cold_parent,
+        header_errors=header_errors,
+        built_imports=built_imports,
+        build_s=build_s,
+        finished_ms=_optional_float(item, "t_ms", ctx),
+    )
+
+
 def parse_try_many_result(
     raw: Any, tactics: Sequence[str], *, stop_on_proved: bool
 ) -> tuple[TacticAttempt, ...]:
@@ -577,58 +646,17 @@ def parse_try_many_result(
 
     n = len(tactics)
     by_index: dict[int, TacticAttempt] = {}
+    common = {
+        "goals_before": goals_before, "line": line, "col": col, "sync_ms": sync_ms,
+        "target_cached": target_cached, "cold_parent": cold_parent, "header_errors": header_errors,
+        "built_imports": built_imports, "build_s": build_s,
+    }
     for pos, item_raw in enumerate(results_raw):
         ctx = f"try_many.results[{pos}]"
-        item = _require_dict(item_raw, ctx)
-        idx = _require_int(item, "index", ctx)
-        if idx < 0 or idx >= n:
-            raise MalformedResponseError(f"{ctx}: index {idx} out of range 0..{n - 1}")
-        if idx in by_index:
-            raise MalformedResponseError(f"{ctx}: duplicate index {idx}")
-        item_tactic = _require_str(item, "tactic", ctx)
-        if item_tactic != tactics[idx]:
-            raise MalformedResponseError(
-                f"{ctx}: tactic {item_tactic!r} does not match input[{idx}] {tactics[idx]!r}"
-            )
-        item_ok = _require_bool(item, "ok", ctx)
-        item_status = _require_str(item, "status", ctx, non_empty=True)
-        has_goals_after = "goals_after" in item and item["goals_after"] is not None
-        item_goals = _require_str_tuple(item, "goals_after", ctx) if has_goals_after else ()
-        item_diags = _optional_diagnostics(item, ctx)
-        item_error = _optional_str(item, "error", ctx)
-        item_proof_status = _optional_str(item, "proof_status", ctx)
-        proved = _validate_tactic_attempt_invariants(
-            ok=item_ok,
-            status=item_status,
-            has_goals_after=has_goals_after,
-            goals_after=item_goals,
-            diagnostics=item_diags,
-            error=item_error,
-            proof_status=item_proof_status,
-            context=ctx,
-        )
-        by_index[idx] = TacticAttempt(
-            tactic=item_tactic,
-            status=item_status,
-            ok=item_ok,
-            proved=proved,
-            goals=item_goals,
-            diagnostics=item_diags,
-            error=item_error,
-            proof_status=item_proof_status,
-            index=idx,
-            goals_before=goals_before,
-            line=line,
-            col=col,
-            elab_ms=_optional_float(item, "elab_ms", ctx),
-            wall_ms=None,
-            sync_ms=sync_ms,
-            target_cached=target_cached,
-            cold_parent=cold_parent,
-            header_errors=header_errors,
-            built_imports=built_imports,
-            build_s=build_s,
-        )
+        attempt = parse_tactic_attempt(item_raw, tactics, ctx, **common)
+        if attempt.index in by_index:
+            raise MalformedResponseError(f"{ctx}: duplicate index {attempt.index}")
+        by_index[attempt.index] = attempt
 
     attempts = tuple(by_index[i] for i in sorted(by_index))
     any_proved = any(a.proved for a in attempts)

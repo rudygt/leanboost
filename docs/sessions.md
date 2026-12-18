@@ -65,6 +65,11 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
   proof state. It stops the others as soon as one closes all goals; `--all` runs every
   candidate. `--parallel` sets how many run at once (default 4, at most 8) and `--timeout`
   the limit per tactic (default 10 s).
+- `try-many --stream` prints each tactic's result as soon as it finishes, with when it finished
+  (`@12 ms` from the start of the batch), and the summary at the end. With `--json` it prints a
+  `{"event": "start", "goals_before": ...}` line, one `{"event": "result", "t_ms": ...}` line per
+  tactic, then the full result. Results stream with the `local` engine; the `remote` and
+  `firecracker` engines send them all when the batch ends.
 
 ## Dry-run overlays (`--content` and `--edits`)
 

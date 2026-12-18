@@ -1484,9 +1484,27 @@ def compactSubTryResult (idx : Nat) (tactic : String) (raw : Json) : Json := Id.
   let kept := obj.toArray.toList.filter fun (k, _) => k != "goals_before" && k != "line" && k != "col"
   return Json.mkObj ([("index", toJson idx), ("tactic", Json.str tactic)] ++ kept)
 
+/-- Append `j` as one line to `path`: the stream of a `try_many` that a client reads while it runs. -/
+def appendJsonLine (path : System.FilePath) (j : Json) : IO Unit := do
+  let h ← IO.FS.Handle.mk path .append
+  h.putStr (j.compress ++ "\n")
+  h.flush
+
+/-- A tactic's result as a stream line: `event` and the milliseconds since the batch started, then its fields. -/
+def streamResultLine (item : Json) (tMs : Float) : Json :=
+  let fields := match item.getObj? with
+    | .ok obj => obj.toArray.toList
+    | .error _ => []
+  Json.mkObj ([("event", Json.str "result"), ("t_ms", toJson tMs)] ++ fields)
+
+/-- Run `tactics` against the goal at `targetLine`, up to `maxParallel` at a time.
+
+With `stream`, each tactic's result is appended to `{respPath}.stream` as it is known, after a first `start`
+line with the goals; every tactic gets exactly one line, cancelled ones included. While it runs, a file at
+`{respPath}.cancel` stops the tactics still running and leaves the rest unstarted, all reported `cancelled`. -/
 def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
     (tactics : Array String) (perTacticTimeoutMs : Nat) (stopOnProved : Bool) (maxParallel : Nat)
-    (respPath : System.FilePath) : IO Unit := do
+    (respPath : System.FilePath) (stream : Bool := false) : IO Unit := do
   let noFork ← noForkMode
   -- Create our own process group so parent timeout SIGKILLs the whole group, and sub-children get PDEATHSIG.
   unless noFork do
@@ -1510,6 +1528,16 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
     ]
     return
   let gBefore ← formatGoalsBefore cand
+  let streamPath := System.FilePath.mk s!"{respPath}.stream"
+  let cancelPath := System.FilePath.mk s!"{respPath}.cancel"
+  let emit (item : Json) : IO Unit := do
+    if stream then
+      let t ← IO.monoNanosNow
+      appendJsonLine streamPath (streamResultLine item ((t - t0).toFloat / 1000000.0))
+  if stream then
+    appendJsonLine streamPath <| Json.mkObj [
+      ("event", Json.str "start"), ("line", toJson cand.startLine), ("col", toJson cand.startCol),
+      ("goals_before", Json.arr (gBefore.map Json.str))]
   let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
   let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
 
@@ -1520,8 +1548,21 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
   let mut nextIdx : Nat := 0
   let mut provedIdx? : Option Nat := none
   let mut provedTactic? : Option String := none
+  let mut cancelled := false
 
-  while (nextIdx < tactics.size && !(stopOnProved && provedIdx?.isSome)) || !active.isEmpty do
+  while (nextIdx < tactics.size && !(stopOnProved && provedIdx?.isSome) && !cancelled) || !active.isEmpty do
+    -- A client that has what it needs from the stream asks to stop the rest.
+    if stream && !cancelled && (← cancelPath.pathExists) then
+      cancelled := true
+      for job in active do
+        job.stop
+        let item := Json.mkObj [
+          ("index", toJson job.idx), ("tactic", Json.str job.tactic),
+          ("ok", Json.bool false), ("status", Json.str "cancelled")]
+        slots := slots.set! job.idx (some item)
+        emit item
+      active := #[]
+      break
     -- Launch new tactics up to `par`
     while nextIdx < tactics.size && active.size < par && !(stopOnProved && provedIdx?.isSome) do
       let i := nextIdx
@@ -1545,11 +1586,13 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
         writeResponse subPath r
         leanboostExitNow 0
       if cpid == 0xffffffff then
-        slots := slots.set! i (some <| Json.mkObj [
+        let item := Json.mkObj [
           ("index", toJson i), ("tactic", Json.str tac),
           ("ok", Json.bool false), ("status", Json.str "error"),
           ("error", Json.str "fork() failed for tactic candidate")
-        ])
+        ]
+        slots := slots.set! i (some item)
+        emit item
       else
         active := active.push { idx := i, pid := cpid, tactic := tac, subPath, startNs := nowNs }
 
@@ -1570,6 +1613,7 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
               ("error", Json.str "tactic worker exited without output")
             ]
         slots := slots.set! job.idx (some item)
+        emit item
         if provedIdx?.isNone && (item.getObjValAs? String "status").toOption == some "proved" then
           provedIdx? := some job.idx
           provedTactic? := some job.tactic
@@ -1577,12 +1621,14 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
         anyFinished := true
         job.stop
         let elapsedMs := (nowNs - job.startNs).toFloat / 1000000.0
-        slots := slots.set! job.idx (some <| Json.mkObj [
+        let item := Json.mkObj [
           ("index", toJson job.idx), ("tactic", Json.str job.tactic),
           ("ok", Json.bool false), ("status", Json.str "timeout"),
           ("error", Json.str s!"Tactic timed out after {perTacticTimeoutMs} ms"),
           ("elab_ms", toJson elapsedMs)
-        ])
+        ]
+        slots := slots.set! job.idx (some item)
+        emit item
       else
         stillActive := stillActive.push job
     active := stillActive
@@ -1591,10 +1637,12 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
     if stopOnProved && provedIdx?.isSome && !active.isEmpty then
       for job in active do
         job.stop
-        slots := slots.set! job.idx (some <| Json.mkObj [
+        let item := Json.mkObj [
           ("index", toJson job.idx), ("tactic", Json.str job.tactic),
           ("ok", Json.bool false), ("status", Json.str "cancelled")
-        ])
+        ]
+        slots := slots.set! job.idx (some item)
+        emit item
       active := #[]
       break
 
@@ -1605,12 +1653,16 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
   let mut anyOk := false
   let mut allTimeout := true
   for i in [:tactics.size] do
-    let entry := match slots[i]! with
-      | some j => j
-      | none => Json.mkObj [
+    let entry ← match slots[i]! with
+      | some j => pure j
+      | none => do
+        -- Never started: stopped by a proof or by the client before its turn.
+        let item := Json.mkObj [
           ("index", toJson i), ("tactic", Json.str tactics[i]!),
           ("ok", Json.bool false), ("status", Json.str "cancelled")
         ]
+        emit item
+        pure item
     if (entry.getObjValAs? Bool "ok").toOption == some true then
       anyOk := true
     let st := (entry.getObjValAs? String "status").toOption.getD "error"
@@ -1633,7 +1685,8 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
     ("proved_index", match provedIdx? with | some i => toJson i | none => Json.null),
     ("proved_tactic", match provedTactic? with | some t => Json.str t | none => Json.null),
     ("results", Json.arr results),
-    ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
+    ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
+    ("cancelled", Json.bool cancelled)
   ]
 
 private def elabLookupOnce (env : Environment) (src : String) :
@@ -2245,7 +2298,8 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         let perMs := (reqJson.getObjValAs? Nat "tactic_timeout_ms").toOption.getD 10000
         let stopOnProved := (reqJson.getObjValAs? Bool "stop_on_proved").toOption.getD true
         let maxPar := (reqJson.getObjValAs? Nat "max_parallel").toOption.getD 4
-        runTryManyChild target lineNo colNo? tacs perMs stopOnProved maxPar respPath
+        let stream := (reqJson.getObjValAs? Bool "stream").toOption.getD false
+        runTryManyChild target lineNo colNo? tacs perMs stopOnProved maxPar respPath stream
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid ([("target_cached", Json.bool targetHit)] ++ counts)

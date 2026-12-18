@@ -1,6 +1,6 @@
 """leanboost: a fast Lean 4 verification loop for AI agents."""
 
-from .client import Client
+from .client import Client, TacticStream
 from .results import (
     CheckResult,
     ClientClosedError,
@@ -29,5 +29,6 @@ __all__ = [
     "RequestError",
     "RequestTimeoutError",
     "TacticAttempt",
+    "TacticStream",
     "WorkerError",
 ]

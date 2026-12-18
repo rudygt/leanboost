@@ -165,7 +165,8 @@ editing the file, returning a frozen `TacticAttempt`:
 - `goals: tuple[str, ...]` — goals remaining after the tactic (`()` when `proved` is `True`).
 - `diagnostics: tuple[Diagnostic, ...]`, `error: str | None`, `proof_status: str | None`,
   `goals_before: tuple[str, ...]`, `line`, `col`, `elab_ms`, `wall_ms`, `sync_ms`,
-  `target_cached`, `cold_parent`, `header_errors`, `built_imports`, `build_s`.
+  `target_cached`, `cold_parent`, `header_errors`, `built_imports`, `build_s`, `finished_ms`
+  (streamed attempts only).
 
 ### `try_many(path, line, tactics, *, col=None, max_parallel=4, stop_on_proved=True, text=None, timeout=10.0) -> tuple[TacticAttempt, ...]`
 
@@ -182,6 +183,29 @@ strings).
   carrying its original `index`). Pass `stop_on_proved=False` to evaluate every candidate.
 - `tactics` must be a non-empty iterable of strings (`ValueError` if empty, `TypeError` if given a
   bare `str`).
+
+### `try_many_stream(path, line, tactics, *, col=None, max_parallel=4, stop_on_proved=True, text=None, timeout=10.0) -> TacticStream`
+
+`try_many`, with each attempt handed over as soon as its tactic finishes, so a search can expand the
+first useful goal state while slower candidates still run:
+
+```python
+with lean.try_many_stream("Foo.lean", 12, tactics, stop_on_proved=False) as stream:
+    for attempt in stream:              # in the order the tactics finish
+        if attempt.ok:
+            stream.cancel()             # stop the tactics still running
+            break
+```
+
+- Iterating the `TacticStream` yields each `TacticAttempt` as it finishes; `attempt.finished_ms`
+  is when, in milliseconds from the start of the batch. `stream.goals_before` holds the probed goal
+  once the first attempt is in.
+- `stream.cancel()` stops the tactics still running and leaves the rest unstarted; they finish as
+  `status="cancelled"`. Leaving the `with` block, or `stream.close()`, cancels too.
+- `stream.result()` waits for the batch and returns every attempt by `index`, as `try_many` does.
+  The exceptions `try_many` raises come from iterating the stream or from `result()`.
+- Attempts stream with the `local` engine, forked or not. The `remote` and `firecracker` engines
+  hand them all over when the batch ends, without `finished_ms`.
 
 ## Failure semantics and exceptions
 

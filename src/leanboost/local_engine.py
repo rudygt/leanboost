@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -170,8 +171,64 @@ class ParentTimeout(RuntimeError):
     pass
 
 
+class _StreamFollower:
+    """Reads the JSON lines a request appends to `path` while it runs, and hands each to `on_event`.
+
+    A thread polls the file, since the worker's reply comes only at the end in no-fork mode. When `cancel`
+    is set, it creates `cancel_path`, which the request checks for and stops at."""
+
+    def __init__(
+        self, path: Path, cancel_path: Path, on_event: Callable[[dict[str, Any]], None] | None,
+        cancel: threading.Event | None,
+    ) -> None:
+        self.path, self.cancel_path, self.on_event, self.cancel = path, cancel_path, on_event, cancel
+        self._done = threading.Event()
+        self._offset = 0
+        self._partial = b""
+        self._cancel_sent = False
+        self._thread = threading.Thread(target=self._run, name="leanboost-stream", daemon=True)
+        self._thread.start()
+
+    def _poll(self) -> None:
+        if self.cancel is not None and self.cancel.is_set() and not self._cancel_sent:
+            self._cancel_sent = True
+            with contextlib.suppress(OSError):
+                self.cancel_path.touch()
+        try:
+            with self.path.open("rb") as fp:
+                fp.seek(self._offset)
+                chunk = fp.read()
+        except FileNotFoundError:
+            return
+        if not chunk:
+            return
+        self._offset += len(chunk)
+        *lines, self._partial = (self._partial + chunk).split(b"\n")
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if self.on_event is not None and isinstance(event, dict):
+                self.on_event(event)
+
+    def _run(self) -> None:
+        while not self._done.wait(0.002):
+            self._poll()
+
+    def finish(self) -> None:
+        """Stop polling, after handing over every complete line the request wrote."""
+        self._done.set()
+        self._thread.join()
+        self._poll()
+
+
 class LocalForkWorker:
     """A warm session worker in a child process; each request runs in a fork of it."""
+
+    streams = True  # `execute` hands over `try_many` results as they finish (`on_event`)
 
     def __init__(self, spec: WorkerSpec, session_bin: Path) -> None:
         self.spec = spec
@@ -263,12 +320,28 @@ class LocalForkWorker:
             raise RuntimeError(f"session worker closed stdout unexpectedly.\n{err_tail}")
         return json.loads(resp)
 
-    def execute(self, payload: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+    def execute(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 60.0,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+        cancel: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run one request. With `on_event`, a `try_many` hands each tactic's result to it as it finishes
+        (`{"event": "start" | "result", ...}`), from another thread, before this returns; setting `cancel`
+        stops the tactics still running."""
         with self.lock:
             self._req_seq += 1
             req_path = self.tmp_dir / f"req_{self._req_seq}.json"
             resp_path = self.tmp_dir / f"resp_{self._req_seq}.json"
+            stream_path = Path(f"{resp_path}.stream")
+            cancel_path = Path(f"{resp_path}.cancel")
             full_payload = {**payload, "resp_path": str(resp_path), "timeout": timeout}
+            follower = None
+            if on_event is not None or cancel is not None:
+                full_payload["stream"] = True
+                follower = _StreamFollower(stream_path, cancel_path, on_event, cancel)
             req_path.write_text(json.dumps(full_payload, ensure_ascii=False), encoding="utf-8")
             try:
                 t0 = time.monotonic()
@@ -336,8 +409,12 @@ class LocalForkWorker:
                         data[k] = ack[k]
                 return data
             finally:
+                if follower is not None:
+                    follower.finish()
                 req_path.unlink(missing_ok=True)
                 resp_path.unlink(missing_ok=True)
+                stream_path.unlink(missing_ok=True)
+                cancel_path.unlink(missing_ok=True)
 
     def close(self) -> None:
         with self.lock:
