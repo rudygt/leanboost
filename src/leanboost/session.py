@@ -404,6 +404,7 @@ class FileSessionPool:
             concurrent=self.engine.concurrent,
         )
         self._source_imports: dict[Path, tuple[tuple[int, int], tuple[str, ...]]] = {}
+        self._own_sources: dict[str, Path] = {}  # this package's modules found by `_stale_imports`, kept between walks
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
 
@@ -541,9 +542,11 @@ class FileSessionPool:
         source = self.root / (module.replace(".", "/") + ".lean") if self.root is not None else None
         return source if source is not None and source.is_file() else None
 
-    def _imports_of(self, source: Path) -> tuple[str, ...]:
-        st = source.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
+    def _imports_of(self, source: Path, stamp: tuple[int, int] | None = None) -> tuple[str, ...]:
+        """`source`'s imports, read again only when its `(mtime_ns, size)` `stamp` changed (`stat`ed if not given)."""
+        if stamp is None:
+            st = source.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
         cached = self._source_imports.get(source)
         if cached is None or cached[0] != stamp:
             info = extract_header_info(source)
@@ -641,23 +644,41 @@ class FileSessionPool:
         visiting: set[str] = set()
         stale: dict[str, str] = {}
         fingerprints: dict[str, tuple[Any, ...]] = {}
+        # Whether a module is this package's, looked up once per walk rather than once per import of it: a
+        # package as large as Mathlib has some 33,000 imports among its modules. Sources found are kept
+        # between walks; one deleted since is caught by the `stat` each walk makes of it anyway.
+        known = self._own_sources
+        absent: set[str] = set()
+
+        def own(module: str) -> Path | None:
+            if (source := known.get(module)) is not None:
+                return source
+            if module in absent:
+                return None
+            source = self._own_source(module)
+            if source is None:
+                absent.add(module)
+            else:
+                known[module] = source
+            return source
 
         def visit(module: str) -> bool:
             if module in affected:
                 return affected[module]
             if module in visiting:
                 return False  # a cycle back here is Lake's to report
-            source = self._own_source(module)
-            if source is None:
+            source = own(module)
+            src = stamp(source) if source is not None else None
+            if src is None:
+                known.pop(module, None)
                 affected[module] = False
                 return False
             visiting.add(module)
             try:
-                imports = [m for m in self._imports_of(source) if self._own_source(m) is not None]
+                imports = [m for m in self._imports_of(source, src) if own(m) is not None]
                 dirty = [m for m in imports if visit(m)]
             finally:
                 visiting.discard(module)
-            src = stamp(source)
             out = stamp(olean(module))
             edited = src is not None and src[0] > since
             moved = out is not None and out[0] < since
@@ -676,7 +697,7 @@ class FileSessionPool:
             return is_affected
 
         for m in (self._imports_of(p) if imports is None else imports):
-            if self._own_source(m) is not None:
+            if own(m) is not None:
                 visit(m)
         return dict(sorted(stale.items())), fingerprints
 

@@ -236,6 +236,7 @@ class LocalForkWorker:
         self.lock = threading.Lock()
         self.tmp_dir = Path(tempfile.mkdtemp(prefix="leanboost-fsw-"))
         self._req_seq = 0
+        self._wait_pending = False  # a `WAIT` was sent and its reply not read yet
 
         hdr_file = self.tmp_dir / "header.lean"
         hdr_file.write_text(spec.header_src, encoding="utf-8")
@@ -292,6 +293,30 @@ class LocalForkWorker:
         """One request line, one reply line. The parent elaborates a file's unchanged prefix before
         it forks, so a slow command there would block the reply; past `timeout` the parent is killed
         and the pool starts a fresh one on the next request."""
+        self._collect_wait()
+        return self._exchange(line, timeout)
+
+    def _wait_later(self, cpid: int) -> None:
+        """Send `WAIT` for a child whose response is in, without waiting for the reply.
+
+        Reaping waits for the child to exit, which takes tens of milliseconds for one that loaded Mathlib
+        (the kernel unmaps its memory); the result does not depend on it. The parent reaps it and does its
+        bookkeeping after a request while the caller goes on, and the reply is read before the next line."""
+        assert self.proc.stdin is not None
+        try:
+            self.proc.stdin.write(f"WAIT {cpid}\n")
+            self.proc.stdin.flush()
+            self._wait_pending = True
+        except (BrokenPipeError, OSError):
+            pass  # the parent is gone: the next request finds out
+
+    def _collect_wait(self) -> None:
+        if self._wait_pending:
+            self._wait_pending = False
+            self._exchange(None, 60.0)
+
+    def _exchange(self, line: str | None, timeout: float | None) -> dict[str, Any]:
+        """Write `line` (unless None) and read one reply line."""
         assert self.proc.stdin is not None and self.proc.stdout is not None
         fired = threading.Event()
 
@@ -303,8 +328,9 @@ class LocalForkWorker:
         if watchdog:
             watchdog.start()
         try:
-            self.proc.stdin.write(line + "\n")
-            self.proc.stdin.flush()
+            if line is not None:
+                self.proc.stdin.write(line + "\n")
+                self.proc.stdin.flush()
             resp = self.proc.stdout.readline().strip()
         except (BrokenPipeError, OSError):
             resp = ""
@@ -386,6 +412,14 @@ class LocalForkWorker:
                         break
                     time.sleep(0.004)
 
+                if not timed_out and resp_path.is_file():
+                    data = json.loads(resp_path.read_text(encoding="utf-8"))
+                    self._wait_later(cpid)
+                    data["wall_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                    for k in ("cached_cmds", "added_cmds", "reused_cmds", "target_cached", "sync_ms"):
+                        if k in ack:
+                            data[k] = ack[k]
+                    return data
                 wait_info = self._send_line(f"WAIT {cpid}")
                 wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 if timed_out:

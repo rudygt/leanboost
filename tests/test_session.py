@@ -1133,6 +1133,37 @@ class TestStaleImports(unittest.TestCase):
         # Reflog was read only once across both calls because `.git/logs/HEAD` did not change.
         self.assertEqual(git_calls, 1)
 
+    def test_sources_found_by_an_earlier_walk_answer_as_a_fresh_pool_does(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="leanboost_stale_cache_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m",
+                        "init"], cwd=tmp, check=True)
+        lib = tmp / ".lake" / "build" / "lib" / "lean"
+        lib.mkdir(parents=True)
+
+        def module(name: str, imports: str, olean_at: int | None) -> None:
+            (tmp / f"{name}.lean").write_text(f"{imports}\ndef x{name} := 1\n", encoding="utf-8")
+            if olean_at is not None:
+                (lib / f"{name}.olean").write_bytes(b"ok")
+                os.utime(lib / f"{name}.olean", (olean_at, olean_at))
+
+        module("Base", "import Init", 100)
+        module("Mid", "import Base", 100)
+        module("Top", "import Mid\nimport Later", None)
+        pool = FileSessionPool(root=tmp)
+
+        def same_as_fresh() -> dict[str, str]:
+            stale, _ = pool._stale_imports(tmp / "Top.lean")
+            self.assertEqual(stale, FileSessionPool(root=tmp)._stale_imports(tmp / "Top.lean")[0])
+            return stale
+
+        self.assertEqual(set(same_as_fresh()), {"Base", "Mid"})
+        (tmp / "Mid.lean").unlink()  # a source found before, deleted since
+        self.assertEqual(set(same_as_fresh()), set())
+        module("Later", "import Base", None)  # a module not there at the first walks
+        self.assertEqual(set(same_as_fresh()), {"Base", "Later"})
+
 
 @unittest.skipUnless(_has_toolchain(), "a Lean toolchain is required")
 class TestLakefileLean(unittest.TestCase):
