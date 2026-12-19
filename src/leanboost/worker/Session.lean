@@ -1324,16 +1324,46 @@ def parseTacticSeq (env : Environment) (opts : Options) (input : String) (fileNa
   else
     Except.error ((s.mkError "end of input").toErrorMsg ictx)
 
-/-- A block copied out of the file: a bare first line, then lines at the file's own indentation. -/
+/-- Whether `line` ends with a token that opens an indented block (`by`, `=>`, `do`, `:=`, ...). -/
+def tryEndsWithOpener (line : String) : Bool :=
+  let cs := (line.toList.reverse.dropWhile Char.isWhitespace).reverse
+  let endsWith (w : String) (word : Bool) : Bool :=
+    let ws := w.toList
+    cs.length ≥ ws.length && cs.drop (cs.length - ws.length) == ws &&
+      (!word || cs.length == ws.length || !(cs[cs.length - ws.length - 1]!.isAlphanum || cs[cs.length - ws.length - 1]! == '_'))
+  endsWith ":=" false || endsWith "=>" false || endsWith "by" true || endsWith "do" true ||
+    endsWith "then" true || endsWith "else" true || endsWith "with" true
+
+/-- A block copied out of the file: a bare first line, then lines at the file's own indentation.
+
+Read that way, the first line sits at `col`. A line that opens a block (ends in `by`, `=>`, ...) and is followed by
+one indented no further would leave that block empty, so such text is written relative to its first line instead:
+`have h : p := by\n  simp` at column 2 is `simp` inside the `by`, not a second tactic beside the `have`. -/
 def tryLooksFileIndented (src : String) (col : Nat) : Bool :=
   let indent (l : String) := (l.toList.takeWhile (· == ' ')).length
+  let blank (l : String) := l.all Char.isWhitespace
   match src.splitOn "\n" with
-  | first :: rest@(_ :: _) => indent first == 0 && rest.all (fun l => l.all Char.isWhitespace || indent l ≥ col)
+  | first :: rest@(_ :: _) => Id.run do
+    unless indent first == 0 && rest.all (fun l => blank l || indent l ≥ col) do
+      return false
+    -- Each line at its column in the file, the first at `col`.
+    let lines := (first, col) :: (rest.filter (!blank ·)).map (fun l => (l, indent l))
+    let mut prev? : Option (String × Nat) := none
+    for (l, c) in lines do
+      if let some (p, pc) := prev? then
+        if tryEndsWithOpener p && c ≤ pc then
+          return false
+      prev? := some (l, c)
+    return true
   | _ => false
 
 /-- Run `tacticSrc` on the goals of `snap`. Error messages stay in the result: `Tactic.tryCatch` does not
 roll back the message log, unlike `TacticM`'s backtracking `catch`, and an `abortTactic` only follows an
 error that was already logged.
+
+A term that fails to elaborate inside the tactic is logged and replaced by `sorry`, as in a file and in the REPL,
+and that logged error fails the tactic. Elaborating with `errToSorry` off would throw instead, and a tactic that
+catches failures (`rw ... at *`, `try`, `first`, `any_goals`) would skip it and succeed where the file fails.
 
 Agents write a multi-line block either relative to its first line or copied from the file, with only the
 first line unindented; the second form parses only once the first line sits at `startCol`. The result says
@@ -1357,7 +1387,7 @@ def runTryTactic (snap : REPL.ProofSnapshot) (tacticSrc : String) (startCol : Na
   -- leanboost supports (4.36 added fields that `{ ctx with options }` leaves stale).
   let tryOpts (o : Options) := o.setBool `warningAsError false |>.setBool `linter.all false
   let (failed, snap') ← snap.runTacticM <| withOptions tryOpts <|
-    Tactic.tryCatch (do Term.withoutErrToSorry (Tactic.evalTactic stx); pure false) fun ex => do
+    Tactic.tryCatch (do Tactic.evalTactic stx; pure false) fun ex => do
       unless isAbortTacticException ex do
         logException ex
       pure true

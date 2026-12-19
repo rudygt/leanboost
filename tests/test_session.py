@@ -227,6 +227,30 @@ class TestFileSession(unittest.TestCase):
         second = self.pool.try_tactic(f, 2, "have h : a + 0 = a := by simp\n  exact foo")
         self.assertTrue(any("foo" in d["message"] and (d["line"], d["col"]) == (3, 8) for d in second["diagnostics"]), second)
 
+    def test_try_reads_a_nested_block_relative_to_its_first_line(self) -> None:
+        f = self.tmp / "TryNested.lean"
+        f.write_text("theorem nest (p : Prop) (hp : p) : p := by\n  sorry\n", encoding="utf-8")
+        # The second line is indented as much as the proof, but it is the inside of the `by` that ends the first.
+        nested = self.pool.try_tactic(f, 2, "have h0 : True := by\n  trivial")
+        self.assertEqual(nested["status"], "ok", nested)
+        self.assertIn("h0 : True", nested["goals_after"][0])
+        self.assertEqual(self.pool.try_tactic(f, 2, "have h0 : True := by\n  trivial\nexact hp")["status"], "proved")
+
+    def test_try_fails_like_the_file_when_a_term_inside_fails(self) -> None:
+        """`rw ... at *` skips a location whose rewrite throws, but a term that fails to elaborate is logged, as in
+        a file, so the tactic fails rather than rewriting the other locations."""
+        f = self.tmp / "TryAtStar.lean"
+        src = ("theorem star (a b c : Int) (h : 30 ∣ (a + b + c)) : 30 ∣ (a + b + c) := by\n"
+               "  have aux := h\n  obtain ⟨k, hk⟩ := aux\n  sorry\n")
+        f.write_text(src, encoding="utf-8")
+        tac = "rw [show c = 30 * k - a - b by omega] at *"
+        tried = self.pool.try_tactic(f, 4, tac)
+        self.assertEqual(tried["status"], "error", tried)
+        self.assertTrue(any("omega could not prove the goal" in d["message"] for d in tried["diagnostics"]), tried)
+        # The file says the same.
+        f.write_text(src.replace("  sorry\n", f"  {tac}\n  all_goals sorry\n"), encoding="utf-8")
+        self.assertIn((4, "error"), {(line, sev) for line, sev, _ in self._lean(f)})
+
     def test_check_builds_imports_whose_olean_is_missing(self) -> None:
         """Lake copies cached outputs into `.lake/build` only when a build asks, so a checkout can lack an
         import's `.olean`. The check builds the file's imports and answers for the file, not with follow-on
