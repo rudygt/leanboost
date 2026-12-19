@@ -312,12 +312,22 @@ def stepOneCommand
     cmdPos := pstate.pos
     commands := #[stx]
   }
-  let (_, fst') ← match ← requestCancelRef.get with
-    | none => ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
-    | some tk => ((elabCommandCancellable stx tk).run fctx).run fst
-  let mut stAfter := fst'.commandState
-  if Parser.isTerminalCommand stx then
-    stAfter ← runModuleLinters ictx pstate.pos stAfter
+  -- What the command prints (a tactic's `dbg_trace`, say) is one more message at its start, as in `lean`
+  -- (`doElab` in `Lean.Language.Lean`), and never reaches the worker's own streams.
+  let (output, stElab) ← IO.FS.withIsolatedStreams
+      (isolateStderr := Core.stderrAsMessages.get cmdState.scopes.head!.opts) do
+    let (_, fst') ← match ← requestCancelRef.get with
+      | none => ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
+      | some tk => ((elabCommandCancellable stx tk).run fctx).run fst
+    if Parser.isTerminalCommand stx then
+      runModuleLinters ictx pstate.pos fst'.commandState
+    else
+      pure fst'.commandState
+  let mut stAfter := stElab
+  if !output.isEmpty then
+    stAfter := { stAfter with messages := stAfter.messages.add {
+      fileName := ictx.fileName, severity := .information
+      pos := ictx.fileMap.toPosition pstate.pos, data := output } }
   let mut snapMsgs : MessageLog := {}
   for t in stAfter.snapshotTasks do
     snapMsgs := snapMsgs ++ (← snapshotTreeMessages (← IO.wait t.task))
@@ -1170,11 +1180,29 @@ def runInterfaceChild
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
 
+/-- Cut `diags` where `lean` stops reporting: past `maxErrors` errors (`0`: no limit), the first error over
+the limit is reported as the limit's message, at its position, and nothing after it (`reportMessages` in
+`Lean.Language`). `opts` are the options the file starts with, before any `set_option` in it, as `lean`'s. -/
+def capErrors (opts : Options) (diags : Array DiagEntry) : Array DiagEntry := Id.run do
+  let limit := Language.maxErrors.get opts
+  if limit == 0 then return diags
+  let mut out : Array DiagEntry := #[]
+  let mut numErrors := 0
+  for d in diags do
+    if d.severity == "error" then
+      numErrors := numErrors + 1
+      if numErrors > limit then
+        return out.push { d with
+          message := s!"maximum number of errors ({limit}; from option `maxErrors`) reached, exiting" }
+    out := out.push d
+  return out
+
 def runCheckChild
     (ictx : Parser.InputContext)
     (pstate0 : Parser.ModuleParserState)
     (cstate0 : Command.State)
     (prefixDiags : Array DiagEntry)
+    (fileOpts : Options)
     (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
   let mut pstate := pstate0
@@ -1189,6 +1217,7 @@ def runCheckChild
     steps := steps + 1
     if step.isTerm then
       break
+  allDiags := capErrors fileOpts allDiags
   let t1 ← IO.monoNanosNow
   let hasErr := allDiags.any (fun d => d.severity == "error")
   writeResponse respPath <| Json.mkObj [
@@ -2278,7 +2307,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
     let tFork ← IO.monoNanosNow
-    let cpid ← runChild respPath timeoutMs (runCheckChild ictx pstateStart cstateStart prefDiags respPath)
+    let cpid ← runChild respPath timeoutMs (runCheckChild ictx pstateStart cstateStart prefDiags fileBase.scopes.head!.opts respPath)
     if cpid == 0xffffffff then
       stateRef.set stMut
       return forkFailedAck

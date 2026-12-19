@@ -261,6 +261,34 @@ class TestFileSession(unittest.TestCase):
         self.assertIn((6, "warning", "declaration uses `sorry`"), self._diags(res), res)
         self.assertEqual(self._diags(res), self._lean(f))
 
+    def test_check_stops_reporting_at_max_errors_as_lean_does(self) -> None:
+        """Lean reports the 101st error as "maximum number of errors … reached" and nothing after it. The limit is
+        the one the file starts with: a `set_option maxErrors` inside the file does not move it."""
+        f = self.tmp / "ManyErrors.lean"
+        body = "".join(f"theorem e{i} : False := missing{i}\n" for i in range(105))
+        f.write_text("set_option maxErrors 1000\n\ntheorem w : True := by sorry\n\n" + body + "\n#check Nat\n",
+                     encoding="utf-8")
+        res = self.pool.check(f)
+        diags = self._diags(res)
+        self.assertEqual(diags, self._lean(f))
+        self.assertEqual(sum(1 for d in diags if d[1] == "error"), 101, diags[-3:])
+        self.assertIn((105, "error", "maximum number of errors (100; from option `maxErrors`) reached, exiting"), diags)
+        f.write_text(f.read_text(encoding="utf-8") + "theorem later : False := missing_later\n", encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertEqual(self._diags(res), self._lean(f))
+
+    def test_check_reports_what_a_command_prints_as_lean_does(self) -> None:
+        """Output written while a command elaborates (Mathlib's linarith uses `dbg_trace`) is an information message
+        at the command's start in `lean`, stdout and stderr alike."""
+        f = self.tmp / "Prints.lean"
+        f.write_text("import Lean\nopen Lean Elab Tactic\n\n"
+                     "elab \"shout\" : tactic => do\n  IO.eprintln \"to stderr\"\n  IO.println \"to stdout\"\n\n"
+                     "theorem t : True := by\n  shout\n  trivial\n", encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertTrue(res["ok"], res)
+        self.assertIn((8, "information", "to stderr\nto stdout"), self._diags(res), res)
+        self.assertEqual(self._diags(res), self._lean(f))
+
     def test_check_runs_module_linters_at_the_end_of_the_file(self) -> None:
         """Lean 4.36 runs module linters, such as Mathlib's `missingEnd`, after the end-of-file command."""
         from leanboost.toolchain import lean_version
