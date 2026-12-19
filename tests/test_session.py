@@ -251,6 +251,56 @@ class TestFileSession(unittest.TestCase):
         f.write_text(src.replace("  sorry\n", f"  {tac}\n  all_goals sorry\n"), encoding="utf-8")
         self.assertIn((4, "error"), {(line, sev) for line, sev, _ in self._lean(f)})
 
+    def test_check_reports_sorry_of_a_declaration_realized_in_a_later_proof(self) -> None:
+        """`simp [f]` makes `f`'s equation lemmas on first use. Built from a definition that failed, they use
+        `sorry`, and Lean reports that through the command's snapshot tasks, not its message log."""
+        f = self.tmp / "Realized.lean"
+        f.write_text("def f (n : Nat) : Nat :=\n  match n with\n  | 0 => missing\n  | n + 1 => n\n\n"
+                     "theorem t : f 1 = 0 := by simp [f]\n", encoding="utf-8")
+        res = self.pool.check(f)
+        self.assertIn((6, "warning", "declaration uses `sorry`"), self._diags(res), res)
+        self.assertEqual(self._diags(res), self._lean(f))
+
+    def test_check_runs_module_linters_at_the_end_of_the_file(self) -> None:
+        """Lean 4.36 runs module linters, such as Mathlib's `missingEnd`, after the end-of-file command."""
+        from leanboost.toolchain import lean_version
+
+        sysroot = find_lean_sysroot()
+        if tuple(int(x) for x in lean_version(sysroot).split("-")[0].split(".")[:2]) < (4, 36):
+            self.skipTest("module linters start with Lean 4.36")
+        proj = self.tmp / "lintproj"
+        (proj / "Proj").mkdir(parents=True)
+        (proj / "lean-toolchain").write_text(sysroot.name.replace("---", ":").replace("--", "/") + "\n")
+        (proj / "lakefile.toml").write_text('name = "proj"\n[[lean_lib]]\nname = "Proj"\n')
+        (proj / "Proj/Lint.lean").write_text(
+            "import Lean\nopen Lean Elab Command\n\n"
+            "def endLinter : ModuleLinter where run _ := do\n"
+            "  if (← getScopes).length > 1 then logWarning \"unclosed scope\"\n\n"
+            "initialize addModuleLinter endLinter\n")
+        path = {"PATH": f"{sysroot / 'bin'}:{os.environ['PATH']}"}
+        subprocess.run(["lake", "build", "Proj.Lint"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
+        f = proj / "Proj/Open.lean"
+        f.write_text("import Proj.Lint\n\nnamespace Foo\n\ntheorem t : True := trivial\n", encoding="utf-8")
+        plain = subprocess.run(["lake", "env", "lean", "--json", str(f)], cwd=proj, env={**os.environ, **path},
+                               capture_output=True, text=True, check=False)
+        expected = sorted((m["pos"]["line"], m["severity"], m["data"].strip())
+                          for m in map(json.loads, plain.stdout.splitlines()))
+        self.assertTrue(any("unclosed scope" in m for _, _, m in expected), plain)
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=1)
+            try:
+                first = pool.check(f)
+                # After an edit too, where the parent reuses the commands before it.
+                f.write_text(f.read_text() + "\ntheorem u : True := trivial\n", encoding="utf-8")
+                edited = pool.check(f)
+                f.write_text(f.read_text() + "\nend Foo\n", encoding="utf-8")
+                closed = pool.check(f)
+            finally:
+                pool.close()
+        self.assertEqual(self._diags(first), expected)
+        self.assertTrue(any("unclosed scope" in d["message"] for d in edited["diagnostics"]), edited)
+        self.assertFalse(any("unclosed scope" in d["message"] for d in closed["diagnostics"]), closed)
+
     def test_check_builds_imports_whose_olean_is_missing(self) -> None:
         """Lake copies cached outputs into `.lake/build` only when a build asks, so a checkout can lack an
         import's `.olean`. The check builds the file's imports and answers for the file, not with follow-on

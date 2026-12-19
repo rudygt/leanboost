@@ -252,6 +252,36 @@ def elabCommandCancellable (stx : Syntax) (tk : IO.CancelToken) : Frontend.Front
   | .error e => throw <| IO.Error.userError s!"unexpected internal error: {← e.toMessageData.toString}"
   | .ok (_, sNew) => Frontend.setCommandState sNew
 
+/-- The messages of a command's snapshot tasks, which Lean's frontend reports with the command's own: a
+declaration realized on first use (an equation lemma that `simp [f]` asks for) logs there, including the
+"declaration uses `sorry`" of one built from a definition that failed. -/
+partial def snapshotTreeMessages (t : Language.SnapshotTree) : IO MessageLog := do
+  let mut log := t.element.diagnostics.msgLog
+  for c in t.children do
+    log := log ++ (← snapshotTreeMessages (← IO.wait c.task))
+  return log
+
+/-- Lean 4.36's `runModuleLintersAsync`, which `lean` runs on the end-of-file command: module linters such as
+Mathlib's `missingEnd` and `privateModule` run there. Looked up by name because older versions lack it. -/
+unsafe def moduleLintersRunnerImpl (env : Environment) (opts : Options) :
+    Option (Array Syntax → Command.CommandElabM Unit) :=
+  (env.evalConst (Array Syntax → Command.CommandElabM Unit) opts `Lean.Elab.Command.runModuleLintersAsync).toOption
+
+@[implemented_by moduleLintersRunnerImpl]
+opaque moduleLintersRunner (env : Environment) (opts : Options) : Option (Array Syntax → Command.CommandElabM Unit)
+
+/-- Run the module linters after the end-of-file command, as `lean` does. They get no commands: of the
+linters that exist, only `#min_imports` reads them. -/
+def runModuleLinters (ictx : Parser.InputContext) (cmdPos : String.Pos.Raw) (st : Command.State) :
+    IO Command.State := do
+  let some run := moduleLintersRunner st.env st.scopes.head!.opts | return st
+  let cmdCtx : Command.Context := {
+    cmdPos, fileName := ictx.fileName, fileMap := ictx.fileMap, snap? := none, cancelTk? := none }
+  let act : Command.CommandElabM Unit := try run #[] catch ex => logException ex
+  match (← EIO.toIO' <| (act cmdCtx).run st) with
+  | .ok (_, st') => return st'
+  | .error _ => return st
+
 /-- Elaborate exactly one command starting from `(pstate, cmdState)`. Linters such as
 `unusedVariables` read the command's info trees, so a check that should match `lean` enables them;
 the trees are dropped with the command state's `infoState` afterwards.
@@ -273,7 +303,8 @@ def stepOneCommand
   let initState := { cmdState with
     messages := {}
     infoState := { enabled := enableInfo }
-    traceState := {} }
+    traceState := {}
+    snapshotTasks := #[] }
   let fctx : Frontend.Context := { inputCtx := ictx }
   let fst : Frontend.State := {
     commandState := initState
@@ -284,11 +315,17 @@ def stepOneCommand
   let (_, fst') ← match ← requestCancelRef.get with
     | none => ((Frontend.elabCommandAtFrontend stx).run fctx).run fst
     | some tk => ((elabCommandCancellable stx tk).run fctx).run fst
+  let mut stAfter := fst'.commandState
+  if Parser.isTerminalCommand stx then
+    stAfter ← runModuleLinters ictx pstate.pos stAfter
+  let mut snapMsgs : MessageLog := {}
+  for t in stAfter.snapshotTasks do
+    snapMsgs := snapMsgs ++ (← snapshotTreeMessages (← IO.wait t.task))
+  stAfter := { stAfter with snapshotTasks := #[] }
   let hb1 ← IO.getNumHeartbeats
   let t1 ← IO.monoNanosNow
-  let stAfter := fst'.commandState
   let mut diags : Array DiagEntry := #[]
-  for m in (parseMsgs ++ stAfter.messages).toList do
+  for m in (parseMsgs ++ stAfter.messages ++ snapMsgs).toList do
     diags := diags.push (← messageToDiag m)
   return {
     isTerm := Parser.isTerminalCommand stx, stx, parserAfter
