@@ -137,8 +137,13 @@ def select_targets(
     target_filter: str | None = None,
     exhausted: set[str] | None = None,
     max_targets: int = 10,
+    accepted: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank candidate proof commands for the active objective."""
+    """Rank candidate proof commands for the active objective.
+
+    With `accepted` (accepted edits per target), targets edited fewer times come first; the
+    objective's order breaks ties. Without it the hottest target wins every round, so one proof
+    gets re-golfed while others are never tried."""
     exhausted = exhausted or set()
     cmds = list(profile.get("commands") or [])
     out: list[dict[str, Any]] = []
@@ -168,6 +173,8 @@ def select_targets(
             key=lambda c: (int(c.get("heartbeats") or 0) * max(1, int(c.get("tactics") or 0))),
             reverse=True,
         )
+    if accepted:
+        out.sort(key=lambda c: accepted.get(_decl_key(c), 0))  # stable: keeps the objective order within a tier
     return out[:max_targets]
 
 
@@ -604,6 +611,7 @@ def run_discover(
     output_path: Path | None = None,
     max_iters: int = 10,
     max_attempts_per_target: int = 3,
+    max_accepts_per_target: int = 2,
     target_filter: str | None = None,
     min_hb_gain: float = 0.01,
     strict_binder_names: bool = False,
@@ -652,6 +660,7 @@ def run_discover(
     accepted_count = 0
     attempts_by_target: dict[str, list[dict[str, Any]]] = {}
     exhausted: set[str] = set()
+    accepts_by_target: dict[str, int] = {}
     history: list[dict[str, Any]] = []
 
     emit({
@@ -673,6 +682,7 @@ def run_discover(
                 target_filter=target_filter,
                 exhausted=exhausted,
                 max_targets=5,
+                accepted=accepts_by_target,
             )
             if not targets:
                 emit({"event": "stop", "iteration": it, "reason": "no_remaining_targets"})
@@ -833,6 +843,9 @@ def run_discover(
             best_prof = cand_prof
             accepted_count += 1
             attempts_by_target[tkey] = []
+            accepts_by_target[tkey] = accepts_by_target.get(tkey, 0) + 1
+            if max_accepts_per_target > 0 and accepts_by_target[tkey] >= max_accepts_per_target:
+                exhausted.add(tkey)  # later passes on one proof tend to compress rather than simplify
             rec = {
                 "event": "iteration",
                 "iteration": it,
@@ -903,6 +916,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=3,
         help="Failed attempts before moving on to the next hotspot (default: 3)",
+    )
+    p.add_argument(
+        "--max-accepts-per-target",
+        type=int,
+        default=2,
+        help="Accepted edits before a target is retired; targets with fewer accepted edits are tried first "
+        "(default: 2; 0 = no limit)",
     )
     p.add_argument("--target", default=None, help="Only target declarations matching this substring")
     p.add_argument(
@@ -1000,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path=Path(args.output) if args.output else None,
         max_iters=args.max_iters,
         max_attempts_per_target=args.max_attempts_per_target,
+        max_accepts_per_target=args.max_accepts_per_target,
         target_filter=args.target,
         min_hb_gain=args.min_hb_gain,
         strict_binder_names=args.strict_binder_names,

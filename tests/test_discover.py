@@ -51,6 +51,27 @@ class OneProofBackend:
         return {"ok": True, "declarations": []}
 
 
+class TwoProofBackend:
+    """Each line `<name> <n>` is one proof with n tactics and n tokens, so shrinking n is always accepted."""
+
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+        cmds = []
+        for i, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), start=1):
+            name, n = line.split()
+            cmds.append({"decls": [name], "start_line": i, "end_line": i, "elab_ms": 1.0,
+                         "heartbeats": 10, "tactics": int(n), "tokens": int(n)})
+        tac = sum(c["tactics"] for c in cmds)
+        return {"ok": True, "total_heartbeats": 10 * len(cmds), "total_tactics": tac, "total_tokens": tac, "commands": cmds}
+
+    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict:
+        return {"ok": True, "declarations": []}
+
+
+def _shrink(ctx: TargetContext) -> Proposal:
+    name, n = ctx.target_source.split()
+    return Proposal(replacement=f"{name} {int(n) - 1}\n")
+
+
 class TestDiscoverTimeouts(unittest.TestCase):
     def test_a_proposer_that_times_out_is_a_rejected_attempt_and_the_run_still_reports(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -71,6 +92,22 @@ class TestDiscoverTimeouts(unittest.TestCase):
                 res = cold_verify(Path(d), "theorem a : True := trivial\n", "theorem a : True := trivial\n", trials=1, timeout=0.2)
             self.assertFalse(res["ok"], res)
             self.assertIn("timed out", res["error"])
+
+
+class TestTargetRotation(unittest.TestCase):
+    def test_accepted_edits_rotate_targets_and_retire_them_at_the_cap(self) -> None:
+        def run(cap: int, iters: int) -> list[str]:
+            with tempfile.TemporaryDirectory() as d:
+                f = Path(d) / "T.lean"
+                f.write_text("big 10\nsmall 5\n", encoding="utf-8")
+                rep = run_discover(f, TwoProofBackend(), _shrink, mode="simplify", max_iters=iters,
+                                   max_accepts_per_target=cap)
+                self.assertTrue(all(h["accepted"] for h in rep["history"]), rep["history"])
+                return [h["target"].split(".")[-1] for h in rep["history"]]
+        # Rotation: the other proof is tried before the same one is edited again; the cap retires both after 2.
+        self.assertEqual(run(cap=2, iters=6), ["big", "small", "big", "small"])
+        # Without a cap the rotation continues.
+        self.assertEqual(run(cap=0, iters=5), ["big", "small", "big", "small", "big"])
 
 
 class TestDiscoverHelpers(unittest.TestCase):
@@ -119,6 +156,18 @@ class TestDiscoverHelpers(unittest.TestCase):
 
         filtered = select_targets(prof, mode="speed", target_filter="MyStruct")
         self.assertEqual([c["decls"][0] for c in filtered], ["MyStruct"])
+
+    def test_select_targets_rotates_to_targets_with_fewer_accepts(self) -> None:
+        prof = {"commands": [
+            {"decls": ["big"], "tactics": 30, "tokens": 300, "heartbeats": 1, "start_line": 1},
+            {"decls": ["mid"], "tactics": 20, "tokens": 200, "heartbeats": 1, "start_line": 10},
+            {"decls": ["small"], "tactics": 10, "tokens": 100, "heartbeats": 1, "start_line": 20},
+        ]}
+        names = lambda ts: [t["decls"][0] for t in ts]
+        self.assertEqual(names(select_targets(prof, mode="simplify")), ["big", "mid", "small"])
+        keys = {t["decls"][0]: k for t in prof["commands"] for k in [__import__("leanboost.fidelity", fromlist=["_decl_key"])._decl_key(t)]}
+        rotated = select_targets(prof, mode="simplify", accepted={keys["big"]: 1})
+        self.assertEqual(names(rotated), ["mid", "small", "big"])
 
     def test_evaluate_objective_modes(self) -> None:
         base = {
