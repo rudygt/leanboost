@@ -17,6 +17,7 @@ from leanboost.discover import (
     PoolBackend,
     Proposal,
     TargetContext,
+    check_proof_rules,
     choose_mode,
     cold_verify,
     describe_attempt,
@@ -72,6 +73,34 @@ def _shrink(ctx: TargetContext) -> Proposal:
     return Proposal(replacement=f"{name} {int(n) - 1}\n")
 
 
+class StepBackend:
+    """Each line `<name> <tokens> <heartbeats>` is one proof, so a proposer can move both metrics."""
+
+    def profile(self, file_path: Path, *, fresh: bool = False, timeout: float = 120.0) -> dict:
+        cmds = []
+        for i, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), start=1):
+            name, tok, hb = line.split()
+            cmds.append({"decls": [name], "start_line": i, "end_line": i, "elab_ms": 1.0,
+                         "heartbeats": int(hb), "tactics": int(tok), "tokens": int(tok)})
+        return {"ok": True, "total_heartbeats": sum(c["heartbeats"] for c in cmds),
+                "total_tactics": sum(c["tactics"] for c in cmds), "total_tokens": sum(c["tokens"] for c in cmds),
+                "commands": cmds}
+
+    def interface(self, file_path: Path, *, timeout: float = 120.0) -> dict:
+        return {"ok": True, "declarations": []}
+
+
+def _scripted(steps: list[tuple[int, int]]):
+    """Proposer that applies the next (token change, heartbeat change) to the target each call."""
+    it = iter(steps)
+
+    def propose(ctx: TargetContext) -> Proposal:
+        name, tok, hb = ctx.target_source.split()
+        dt, dh = next(it)
+        return Proposal(replacement=f"{name} {int(tok) + dt} {int(hb) + dh}\n")
+    return propose
+
+
 class TestDiscoverTimeouts(unittest.TestCase):
     def test_a_proposer_that_times_out_is_a_rejected_attempt_and_the_run_still_reports(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -92,6 +121,84 @@ class TestDiscoverTimeouts(unittest.TestCase):
                 res = cold_verify(Path(d), "theorem a : True := trivial\n", "theorem a : True := trivial\n", trials=1, timeout=0.2)
             self.assertFalse(res["ok"], res)
             self.assertIn("timed out", res["error"])
+
+
+class TestProofRules(unittest.TestCase):
+    def test_check_proof_rules(self) -> None:
+        d = {"delta_heartbeats": 50, "delta_tokens": -4}
+        self.assertTrue(check_proof_rules(d)[0])
+        self.assertTrue(check_proof_rules(d, hb_budget="proof", proof_hb_change=-80)[0])
+        ok, why = check_proof_rules(d, hb_budget="proof", proof_hb_change=-20)
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("not_proof_budget"), why)
+        ok, why = check_proof_rules(d, min_token_cut=5)
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("not_min_cut"), why)
+
+    def _run(self, steps, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            rep = run_discover(f, StepBackend(), _scripted(steps), mode="simplify", max_iters=len(steps),
+                               max_accepts_per_target=0, **kw)
+            return [h["accepted"] for h in rep["history"]], rep
+
+    def test_proof_budget_lets_saved_heartbeats_pay_for_a_later_step(self) -> None:
+        # -30 hb, then +20 (running -10: ok), then +20 (running +10: rejected), then -5 (ok).
+        acc, rep = self._run([(-5, -30), (-5, 20), (-5, 20), (-5, -5)], hb_budget="proof")
+        self.assertEqual(acc, [True, True, False, True])
+        self.assertTrue(rep["history"][2]["reason"].startswith("not_proof_budget"))
+        # The per-step rule alone (simplify allows +5%) accepts all four.
+        self.assertEqual(self._run([(-5, -30), (-5, 20), (-5, 20), (-5, -5)])[0], [True] * 4)
+
+    def test_min_token_cut_rejects_small_edits(self) -> None:
+        acc, rep = self._run([(-1, -10), (-3, -10), (-2, -10)], min_token_cut=3)
+        self.assertEqual(acc, [False, True, False])
+        self.assertTrue(rep["history"][0]["reason"].startswith("not_min_cut"))
+
+    def test_accepted_steps_log_the_original_and_the_replacement(self) -> None:
+        acc, rep = self._run([(-5, -30)])
+        self.assertEqual(rep["history"][0]["original"].strip(), "p 100 1000")
+        self.assertEqual(rep["history"][0]["replacement"].strip(), "p 95 970")
+
+    def test_rules_reach_the_proposer(self) -> None:
+        seen = []
+
+        def propose(ctx: TargetContext) -> Proposal:
+            seen.append(dict(ctx.rules))
+            name, tok, hb = ctx.target_source.split()
+            return Proposal(replacement=f"{name} {int(tok) - 5} {int(hb) - 7}\n")
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            run_discover(f, StepBackend(), propose, mode="simplify", max_iters=2, max_accepts_per_target=0,
+                         hb_budget="proof", min_token_cut=3)
+        self.assertEqual(seen, [{"hb_budget": "proof", "proof_hb_change": 0, "min_token_cut": 3},
+                                {"hb_budget": "proof", "proof_hb_change": -7, "min_token_cut": 3}])
+
+
+class TestProposerErrors(unittest.TestCase):
+    def test_a_failing_proposer_stops_the_run_without_retiring_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            src = "p 100 1000\nq 50 500\n"
+            f.write_text(src, encoding="utf-8")
+            rep = run_discover(f, StepBackend(), CommandProposer("echo out of credits >&2; exit 1"),
+                               mode="simplify", max_iters=10, max_proposer_errors=3)
+            self.assertEqual(rep["stopped"], "proposer_failing")
+            self.assertEqual(len(rep["history"]), 3)
+            self.assertTrue(all(h["reason"].startswith("proposer_error") for h in rep["history"]))
+            # Not retired: the same (hottest) target is tried each time.
+            self.assertEqual({h["target"] for h in rep["history"]}, {rep["history"][0]["target"]})
+            self.assertEqual(f.read_text(encoding="utf-8"), src)
+
+    def test_an_empty_answer_is_still_no_proposal(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            rep = run_discover(f, StepBackend(), CommandProposer("true"), mode="simplify", max_iters=3)
+            self.assertIsNone(rep["stopped"])
+            self.assertTrue(rep["history"][0]["reason"].startswith("no_proposal"))
 
 
 class TestTargetRotation(unittest.TestCase):

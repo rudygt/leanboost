@@ -96,11 +96,30 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
   - `pareto`: requires non-regressing improvement across heartbeats, tactics, and tokens.
   - `auto` (default): chooses `speed` when the top 5 proof commands account for `≥ 30%` of
     total heartbeats (with `≥ 10M` total heartbeats), and `simplify` on flat-runtime files.
+- **Rules per proof (simplification runs):** the per-step rule of a mode judges each edit on its
+  own. These options judge it in the context of the proof:
+  - `--hb-budget proof`: an edit may raise heartbeats only while the proof's running heartbeat
+    change over its accepted edits stays at or below zero. A good edit that costs a little is
+    kept if earlier edits to the same proof paid for it, while a run of edits that slows the
+    proof down is not.
+  - `--min-token-cut N`: each accepted edit must remove at least `N` tokens.
+  - `--max-accepts-per-target N` (default `2`): retire a proof after `N` accepted edits.
+    Proofs with fewer accepted edits are tried first.
+
+  On one project, replaying 56 accepted edits against a human review of each changed proof,
+  `--hb-budget proof --min-token-cut 3` would have raised the share of changed proofs that
+  survived review from 62% to 81%. That was a replay, so a proposer under these rules might
+  have proposed something else.
 - **Proposer contract (`--proposer-cmd`):** receives a `TargetContext` JSON object on stdin
   (`mode`, `target_decl`, `start_line`, `end_line`, `target_source`, `file_header`,
-  `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, and a
-  ready-to-use `prompt`). Stdout may be raw/fenced replacement Lean code for the target
-  command, or JSON `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`).
+  `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, `rules`
+  with the per-proof rules and the proof's running heartbeat change, and a ready-to-use
+  `prompt`). Stdout may be raw/fenced replacement Lean code for the target command, or JSON
+  `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`). A proposer that exits
+  non-zero is a proposer error, not a rejected edit: after `--max-proposer-errors` errors in a
+  row (default `3`) the run stops and exits with status 3, so an outage such as running out of
+  quota does not use up the targets. The log records each accepted edit's original and
+  replacement text.
 - **Safety:** edits are reverted immediately on compile error, objective failure, or fidelity
   violation against the immutable baseline interface. Use `--output` to leave the source file
   untouched, and `--cold-verify N` to confirm real wall-clock speedups with `N` cold

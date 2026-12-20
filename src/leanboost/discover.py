@@ -54,6 +54,7 @@ class TargetContext:
     best_totals: dict[str, Any]
     recent_attempts: list[dict[str, Any]]
     prompt: str
+    rules: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -352,6 +353,25 @@ _ACCEPT_RULE = {
 }
 
 
+def check_proof_rules(
+    diff: dict[str, Any], *, hb_budget: str = "step", proof_hb_change: int = 0, min_token_cut: int = 0
+) -> tuple[bool, str]:
+    """Rules on top of the mode's objective, judged per proof rather than per step.
+
+    hb_budget="proof": a step may raise heartbeats only while the proof's running total since the
+    loop started stays <= 0 (a good idea that costs a little is kept if earlier steps paid for it).
+    min_token_cut: each accepted step must remove at least this many tokens (a minimum effect size;
+    one- or two-token edits were mostly lateral)."""
+    d_hb = int(diff.get("delta_heartbeats") or 0)
+    d_tok = int(diff.get("delta_tokens") or 0)
+    if hb_budget == "proof" and proof_hb_change + d_hb > 0:
+        return False, (f"not_proof_budget: this proof's heartbeats would be {proof_hb_change + d_hb:+,} since the start "
+                       f"(this step {d_hb:+,}, earlier accepted steps {proof_hb_change:+,}); the total must stay <= 0")
+    if min_token_cut > 0 and d_tok > -min_token_cut:
+        return False, f"not_min_cut: tokens {d_tok:+d}; each step must remove at least {min_token_cut} tokens"
+    return True, ""
+
+
 def _clip(s: str, limit: int) -> str:
     s = s.strip()
     return s if len(s) <= limit else s[:limit].rstrip() + " …"
@@ -375,6 +395,8 @@ def describe_attempt(
         else:
             where, msg = "", reason.split(":", 1)[-1]
         out = [f"{head}: compile error{where}: {_clip(msg, max_error)}"]
+    elif kind in ("not_proof_budget", "not_min_cut"):
+        out = [f"{head}: not accepted: {reason.split(':', 1)[1].strip()}"]
     elif kind.startswith("not_") and "delta_tactics" in att:
         out = [
             f"{head}: not accepted: tactics {att.get('delta_tactics', 0):+d}, tokens {att.get('delta_tokens', 0):+d}, "
@@ -612,6 +634,9 @@ def run_discover(
     max_iters: int = 10,
     max_attempts_per_target: int = 3,
     max_accepts_per_target: int = 2,
+    hb_budget: str = "step",
+    min_token_cut: int = 0,
+    max_proposer_errors: int = 3,
     target_filter: str | None = None,
     min_hb_gain: float = 0.01,
     strict_binder_names: bool = False,
@@ -661,6 +686,9 @@ def run_discover(
     attempts_by_target: dict[str, list[dict[str, Any]]] = {}
     exhausted: set[str] = set()
     accepts_by_target: dict[str, int] = {}
+    hb_by_target: dict[str, int] = {}  # running heartbeat change of each proof over its accepted steps
+    proposer_errors = 0
+    stopped_reason: str | None = None
     history: list[dict[str, Any]] = []
 
     emit({
@@ -726,6 +754,8 @@ def run_discover(
                 best_totals=_summarize_totals(best_prof),
                 recent_attempts=list(prior),
                 prompt=prompt,
+                rules={"hb_budget": hb_budget, "proof_hb_change": hb_by_target.get(tkey, 0),
+                       "min_token_cut": min_token_cut},
             )
 
             raw_prop = proposer(ctx)
@@ -741,20 +771,32 @@ def run_discover(
             elif prop.replacement is not None:
                 cand_text = splice_command_lines(best_text, start_line, end_line, prop.replacement)
             else:
+                failed = prop.note.startswith("proposer exited")
                 rec = {
                     "event": "iteration",
                     "iteration": it,
                     "attempt": attempt_no,
                     "target": tkey,
                     "accepted": False,
-                    "reason": f"no_proposal{': ' + prop.note if prop.note else ''}",
+                    "reason": f"{'proposer_error' if failed else 'no_proposal'}{': ' + prop.note if prop.note else ''}",
                     "note": prop.note,
                 }
-                prior.append(rec)
-                exhausted.add(tkey)
                 history.append(rec)
                 emit(rec)
+                if failed:
+                    # The proposer broke (e.g. out of quota), not the target: don't retire the target.
+                    proposer_errors += 1
+                    if max_proposer_errors > 0 and proposer_errors >= max_proposer_errors:
+                        emit({"event": "stop", "iteration": it, "reason": "proposer_failing",
+                              "detail": f"{proposer_errors} proposer errors in a row; last: {prop.note}"})
+                        stopped_reason = "proposer_failing"
+                        break
+                    continue
+                proposer_errors = 0
+                prior.append(rec)
+                exhausted.add(tkey)
                 continue
+            proposer_errors = 0
 
             if cand_text == best_text:
                 rec = {
@@ -779,6 +821,12 @@ def run_discover(
             obj_ok, obj_reason, diff = evaluate_objective(
                 resolved_mode, best_prof, cand_prof, min_hb_gain=min_hb_gain
             )
+            if obj_ok:
+                rules_ok, rules_reason = check_proof_rules(
+                    diff, hb_budget=hb_budget, proof_hb_change=hb_by_target.get(tkey, 0), min_token_cut=min_token_cut
+                )
+                if not rules_ok:
+                    obj_ok, obj_reason = False, rules_reason
             if not obj_ok:
                 work_path.write_text(best_text, encoding="utf-8")
                 err_diags = [
@@ -844,6 +892,7 @@ def run_discover(
             accepted_count += 1
             attempts_by_target[tkey] = []
             accepts_by_target[tkey] = accepts_by_target.get(tkey, 0) + 1
+            hb_by_target[tkey] = hb_by_target.get(tkey, 0) + int(diff["delta_heartbeats"] or 0)
             if max_accepts_per_target > 0 and accepts_by_target[tkey] >= max_accepts_per_target:
                 exhausted.add(tkey)  # later passes on one proof tend to compress rather than simplify
             rec = {
@@ -859,6 +908,8 @@ def run_discover(
                 "delta_tokens": diff["delta_tokens"],
                 "delta_lines": diff["delta_lines"],
                 "totals": _summarize_totals(best_prof),
+                "original": target_src[:6000],
+                "replacement": (prop.replacement or "")[:6000] or None,
             }
             history.append(rec)
             emit(rec)
@@ -876,6 +927,7 @@ def run_discover(
         "resolved_mode": resolved_mode,
         "iterations": len(history),
         "accepted": accepted_count,
+        "stopped": stopped_reason,
         "wall_s": round(time.perf_counter() - t_start, 3),
         "baseline": _summarize_totals(base_prof),
         "final": _summarize_totals(final_prof),
@@ -924,6 +976,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Accepted edits before a target is retired; targets with fewer accepted edits are tried first "
         "(default: 2; 0 = no limit)",
     )
+    p.add_argument(
+        "--hb-budget",
+        choices=("step", "proof"),
+        default="step",
+        help="step: only the mode's per-step rule. proof: also keep each proof's running heartbeat change over its "
+        "accepted steps <= 0, so one step may cost heartbeats that earlier steps saved (default: step)",
+    )
+    p.add_argument("--min-token-cut", type=int, default=0,
+                   help="Each accepted step must remove at least this many tokens (default: 0)")
+    p.add_argument("--max-proposer-errors", type=int, default=3,
+                   help="Stop after this many proposer failures in a row, e.g. out of quota (default: 3; 0 = never)")
     p.add_argument("--target", default=None, help="Only target declarations matching this substring")
     p.add_argument(
         "--min-hb-gain",
@@ -1011,6 +1074,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[iter {ev['iteration']} #{ev['attempt']}] {tag} {ev['target']}: {ev['reason']}",
                 flush=True,
             )
+        elif kind == "stop" and ev.get("reason") == "proposer_failing":
+            print(f"[stop] {ev.get('detail')}", flush=True)
 
     report = run_discover(
         f,
@@ -1021,6 +1086,9 @@ def main(argv: list[str] | None = None) -> int:
         max_iters=args.max_iters,
         max_attempts_per_target=args.max_attempts_per_target,
         max_accepts_per_target=args.max_accepts_per_target,
+        hb_budget=args.hb_budget,
+        min_token_cut=args.min_token_cut,
+        max_proposer_errors=args.max_proposer_errors,
         target_filter=args.target,
         min_hb_gain=args.min_hb_gain,
         strict_binder_names=args.strict_binder_names,
@@ -1038,7 +1106,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
-        return 0 if report.get("ok") else 1
+        return 3 if report.get("stopped") == "proposer_failing" else (0 if report.get("ok") else 1)
 
     if not report.get("ok"):
         print(f"leanboost-discover: {report.get('error', 'failed')}", file=sys.stderr)
@@ -1061,6 +1129,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"[cold] FAILED: {cv.get('error')}", file=sys.stderr)
             return 1
+    if report.get("stopped") == "proposer_failing":
+        print("leanboost-discover: stopped early, the proposer kept failing", file=sys.stderr)
+        return 3
     return 0
 
 
