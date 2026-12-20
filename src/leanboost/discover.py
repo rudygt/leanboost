@@ -274,10 +274,114 @@ def extract_file_header(text: str, max_lines: int = 40) -> str:
     return "\n".join(out)
 
 
+_SCOPE_OPEN = re.compile(r"^(?:(?:noncomputable|public|private)\s+)*(?:namespace|section|mutual)\b")
+_SCOPE_END = re.compile(r"^end(?:\s+[\w.«»]+)?\s*$")
+_SCOPED_DECL = re.compile(
+    r"^(?:variable|universe|open|omit|include|set_option|attribute\s+\[local|"
+    r"(?:local|scoped)\s+(?:notation|infix[lr]?|prefix|postfix|macro|syntax|macro_rules|elab|instance)|"
+    r"notation|infix[lr]?|prefix|postfix)\b"
+)
+
+
+def extract_scope_header(text: str, line: int, *, max_imports: int = 25) -> str:
+    """Return the context in effect at 1-indexed `line`: module/import lines, then every
+    namespace/section still open there with the `variable`/`open`/local-notation commands
+    declared in it. Scopes closed by `end` before `line` are dropped, unlike a prefix scan."""
+    lines = text.splitlines()[: max(0, line - 1)]
+    preamble: list[str] = []
+    root: list[str] = []
+    stack: list[tuple[str, list[str]]] = []
+    in_comment = False
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        s = raw.strip()
+        i += 1
+        if in_comment:
+            in_comment = "-/" not in s
+            continue
+        if s.startswith("/-"):
+            in_comment = "-/" not in s[2:]
+            continue
+        if not s or s.startswith("--") or raw[:1] in (" ", "\t"):
+            continue
+        if s == "module" or s.startswith(("import ", "public import ", "meta import ")):
+            preamble.append(raw)
+            continue
+        if _SCOPE_END.match(s):
+            if stack:
+                stack.pop()
+            continue
+        if _SCOPE_OPEN.match(s) and not s.endswith(" in"):
+            stack.append((raw, []))
+            continue
+        if _SCOPED_DECL.match(s) and not re.search(r"\bin\s*$", s):
+            block = [raw]
+            while i < len(lines) and lines[i][:1] in (" ", "\t") and lines[i].strip():
+                block.append(lines[i])
+                i += 1
+            (stack[-1][1] if stack else root).extend(block)
+    imports = [l for l in preamble if l.strip() != "module"]
+    head = [l for l in preamble if l.strip() == "module"]
+    if len(imports) > max_imports:
+        imports = imports[:max_imports] + [f"-- ({len(imports) - max_imports} more imports)"]
+    out = head + imports + root
+    for opener, body in stack:
+        out.append(opener)
+        out.extend(body)
+    return "\n".join(out)
+
+
 def _strip_markdown_fence(raw: str) -> str:
     s = raw.strip()
     m = re.match(r"^```(?:lean4?|lean)?\s*\n(.*?)\n```\s*$", s, flags=re.DOTALL)
     return m.group(1) if m else s
+
+
+_ACCEPT_RULE = {
+    "simplify": "tactics and tokens must not increase and at least one must drop; heartbeats at most +5%",
+    "speed": "heartbeats must drop by at least 1%",
+    "pareto": "no metric may increase and at least one must drop",
+}
+
+
+def _clip(s: str, limit: int) -> str:
+    s = s.strip()
+    return s if len(s) <= limit else s[:limit].rstrip() + " …"
+
+
+def describe_attempt(
+    att: dict[str, Any], *, mode: str, start_line: int, max_error: int = 600, max_code_lines: int = 40
+) -> list[str]:
+    """Render one rejected attempt for the next prompt: why it failed in target terms
+    (target-relative line, the target's own metric deltas) and the candidate that was tried."""
+    reason = str(att.get("reason") or "")
+    kind = reason.split(":", 1)[0]
+    head = f"- Attempt {att.get('attempt')}"
+    if kind == "compile_error":
+        diags = att.get("diagnostics") or []
+        if diags:
+            d = diags[0]
+            ln = d.get("line")
+            where = f" at target line {ln - start_line + 1}" if isinstance(ln, int) else ""
+            msg = str(d.get("message") or "")
+        else:
+            where, msg = "", reason.split(":", 1)[-1]
+        out = [f"{head}: compile error{where}: {_clip(msg, max_error)}"]
+    elif kind.startswith("not_") and "delta_tactics" in att:
+        out = [
+            f"{head}: not accepted: tactics {att.get('delta_tactics', 0):+d}, tokens {att.get('delta_tokens', 0):+d}, "
+            f"heartbeats {att.get('delta_heartbeats', 0):+,} (rule: {_ACCEPT_RULE.get(mode, 'improve without regressing')})"
+        ]
+    else:
+        out = [f"{head}: {_clip(reason, 300)}"]
+    cand = att.get("candidate")
+    if isinstance(cand, str) and cand.strip():
+        code = cand.rstrip("\n").splitlines()
+        if len(code) > max_code_lines:
+            code = code[:max_code_lines] + [f"-- … ({len(code) - max_code_lines} more lines)"]
+        out += ["  Candidate tried:", "  ```lean", *code, "  ```"]
+    return out
 
 
 def format_target_prompt(
@@ -338,11 +442,9 @@ def format_target_prompt(
     if file_header:
         parts += ["", "File imports/context:", "```lean", file_header, "```"]
     if recent_attempts:
-        parts += ["", "Previous failed attempts on this target (learn from these):"]
+        parts += ["", "Previous failed attempts on this target (do not repeat them):"]
         for att in recent_attempts[-3:]:
-            parts.append(f"- Attempt {att.get('attempt')}: {att.get('reason')}")
-            for diag in (att.get("diagnostics") or [])[:3]:
-                parts.append(f"    L{diag.get('line')}: {diag.get('message')}")
+            parts += describe_attempt(att, mode=mode, start_line=start_line)
     parts += [
         "",
         "Current target Lean code (return ONLY the complete replacement Lean code for this command):",
@@ -583,7 +685,7 @@ def run_discover(
             start_line = int(target.get("start_line") or 1)
             end_line = int(target.get("end_line") or start_line)
             target_src = extract_lines(best_text, start_line, end_line)
-            header = extract_file_header(best_text)
+            header = extract_scope_header(best_text, start_line)
             metrics = {
                 "elab_ms": target.get("elab_ms"),
                 "heartbeats": target.get("heartbeats"),
@@ -686,6 +788,7 @@ def run_discover(
                     "delta_tactics": diff["delta_tactics"],
                     "delta_tokens": diff["delta_tokens"],
                     "diagnostics": err_diags,
+                    "candidate": (prop.replacement or "")[:6000] or None,
                 }
                 prior.append(rec)
                 if len(prior) >= max_attempts_per_target:
@@ -716,6 +819,7 @@ def run_discover(
                     ),
                     "note": prop.note,
                     "violations": fid["violations"],
+                    "candidate": (prop.replacement or "")[:6000] or None,
                 }
                 prior.append(rec)
                 if len(prior) >= max_attempts_per_target:

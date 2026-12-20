@@ -19,8 +19,11 @@ from leanboost.discover import (
     TargetContext,
     choose_mode,
     cold_verify,
+    describe_attempt,
     evaluate_objective,
     extract_lines,
+    extract_scope_header,
+    format_target_prompt,
     run_discover,
     select_targets,
     splice_command_lines,
@@ -155,6 +158,56 @@ class TestDiscoverHelpers(unittest.TestCase):
         self.assertEqual(extract_lines(src, 2, 3), "line2\nline3\n")
         spliced = splice_command_lines(src, 2, 3, "NEW2")
         self.assertEqual(spliced, "line1\nNEW2\nline4\n")
+
+
+class TestPromptContext(unittest.TestCase):
+    SRC = "\n".join(['module', 'public import Mathlib.Tactic', 'namespace A', 'variable {x : Nat}', 'namespace Closed', 'variable (gone : Nat)', 'end Closed', '/- a block comment', 'namespace Fake', '-/', 'section', 'variable [inst : Inhabited Nat]', '  (h : x = x)', 'open Nat in', 'theorem helper : True := trivial', 'open Nat', 'theorem target : True := by', '  trivial'])
+
+    def test_scope_header_keeps_open_scopes_and_drops_closed_ones(self) -> None:
+        hdr = extract_scope_header(self.SRC, 17)
+        self.assertIn("public import Mathlib.Tactic", hdr)
+        self.assertIn("namespace A", hdr)
+        self.assertIn("variable {x : Nat}", hdr)
+        self.assertIn("variable [inst : Inhabited Nat]\n  (h : x = x)", hdr)  # continuation kept
+        self.assertIn("open Nat", hdr)
+        self.assertNotIn("Closed", hdr)  # scope ended before the target
+        self.assertNotIn("gone", hdr)
+        self.assertNotIn("Fake", hdr)  # inside a block comment
+        self.assertNotIn("open Nat in", hdr)  # applies to one command only
+        self.assertLess(hdr.index("namespace A"), hdr.index("section"))
+
+    def test_scope_header_sees_variables_past_the_first_40_lines(self) -> None:
+        src = "namespace A\n" + "theorem t : True := trivial\n" * 50 + "variable [late : Inhabited Nat]\ntheorem u : True := trivial\n"
+        self.assertIn("late", extract_scope_header(src, 53))
+
+    def test_failed_attempt_shows_candidate_relative_line_and_target_deltas(self) -> None:
+        compile_fail = {
+            "attempt": 1, "reason": "compile_error: boom",
+            "diagnostics": [{"line": 12, "severity": "error", "message": "unknown identifier `foo`"}],
+            "candidate": "theorem t : True := by\n  exact foo\n",
+        }
+        text = "\n".join(describe_attempt(compile_fail, mode="simplify", start_line=11))
+        self.assertIn("compile error at target line 2: unknown identifier `foo`", text)
+        self.assertIn("exact foo", text)
+        self.assertEqual(text.count("unknown identifier"), 1)  # not repeated
+        not_simpler = {"attempt": 2, "reason": "not_pareto_simpler: tac 175->176, tok 2931->2939",
+                       "delta_tactics": 1, "delta_tokens": 8, "delta_heartbeats": -10}
+        text = "\n".join(describe_attempt(not_simpler, mode="simplify", start_line=11))
+        self.assertIn("tactics +1, tokens +8", text)
+        self.assertNotIn("175", text)  # whole-file totals are not shown
+        long_err = dict(compile_fail, diagnostics=[{"line": 12, "message": "x" * 5000}])
+        self.assertLess(len("\n".join(describe_attempt(long_err, mode="simplify", start_line=11))), 900)
+
+    def test_prompt_includes_rendered_attempts(self) -> None:
+        prompt = format_target_prompt(
+            mode="simplify", target_decl="t", start_line=11, end_line=12,
+            target_source="theorem t : True := trivial\n", file_header="namespace A",
+            target_metrics={"heartbeats": 1, "elab_ms": 1.0, "tactics": 1, "tokens": 5},
+            recent_attempts=[{"attempt": 1, "reason": "compile_error: boom", "diagnostics": [],
+                              "candidate": "theorem t : True := nope"}],
+        )
+        self.assertIn("Candidate tried:", prompt)
+        self.assertIn("theorem t : True := nope", prompt)
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
