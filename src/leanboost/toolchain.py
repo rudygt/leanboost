@@ -72,6 +72,29 @@ def find_lean_sysroot(project_dir: Path | None = None) -> Path:
     raise RuntimeError("Could not locate a Lean 4 toolchain (set LEAN_SYSROOT or install one with elan)")
 
 
+def project_lake(root: Path) -> str:
+    """The `lake` to build `root` with.
+
+    `lake` on PATH (normally elan's proxy, which runs the toolchain the project's `lean-toolchain` names),
+    else the project's own toolchain (`LEAN_SYSROOT`, else its `lean-toolchain`). Never the newest installed
+    toolchain: a Lake from another Lean version rebuilds the project's dependencies with that version and
+    breaks them, which is what happened to a daemon started without elan on PATH."""
+    if on_path := shutil.which("lake"):
+        return on_path
+    # Not find_lean_sysroot(root): without a lean-toolchain it falls back to the newest installed toolchain.
+    env_sysroot = os.environ.get("LEAN_SYSROOT")
+    if env_sysroot and _is_sysroot(Path(env_sysroot)):
+        sysroot = Path(env_sysroot)
+    elif (root / "lean-toolchain").is_file():
+        sysroot = toolchain_sysroot(root)
+    else:
+        raise RuntimeError(f"no `lake` for {root}: no lake on PATH, no LEAN_SYSROOT and no lean-toolchain")
+    lake = sysroot / "bin" / "lake"
+    if not lake.is_file():
+        raise RuntimeError(f"no `lake` for {root}: put elan on PATH or install the toolchain its lean-toolchain names")
+    return str(lake)
+
+
 def lean_version(sysroot: Path) -> str:
     """The toolchain's Lean version, e.g. `4.37.0-rc1`."""
     out = subprocess.run([str(sysroot / "bin" / "lean"), "--version"], capture_output=True, text=True, check=True)

@@ -46,7 +46,7 @@ from .toolchain import (
     dependency_dir,
     discover_native_preload,
     find_checkout,
-    find_lean_sysroot,
+    project_lake,
     resolve_project_env,
 )
 
@@ -168,7 +168,7 @@ def read_lakefile(root: Path | None) -> dict[str, Any]:
     cached = CACHE_ROOT / "lakefiles" / f"{key}.toml"
     if not cached.is_file():
         try:
-            lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+            lake = project_lake(root)
         except RuntimeError as exc:
             raise LakefileError(str(exc), source=lean.name) from exc
         with tempfile.TemporaryDirectory(prefix="leanboost-lakefile-") as tmp:
@@ -702,7 +702,10 @@ class FileSessionPool:
         return dict(sorted(stale.items())), fingerprints
 
     def _lake_build(self, modules: list[str], timeout: float) -> tuple[bool, str]:
-        lake = shutil.which("lake") or str(find_lean_sysroot() / "bin" / "lake")
+        try:
+            lake = project_lake(self.root)
+        except RuntimeError as exc:
+            return False, str(exc)
         env = dict(os.environ)
         # Keep Lake's artifact cache readable (restores/unpacks CI caches) without writing back:
         # leaving LAKE_ARTIFACT_CACHE unset avoids chmod/copy-up of read-only shared Mathlib
@@ -1549,7 +1552,7 @@ def cli_native(args: argparse.Namespace) -> int:
         print("leanboost-session native: this project does not depend on Mathlib (no `mathlib` among the Lake "
               "dependencies it has on disk)", file=sys.stderr)
         return 2
-    lake = shutil.which("lake") or str(find_lean_sysroot(root) / "bin" / "lake")
+    lake = project_lake(root)
     print("building Mathlib:shared (about 2 minutes on 16 cores) ...", file=sys.stderr, flush=True)
     t0 = time.monotonic()
     built = subprocess.run([lake, "build", "Mathlib:shared"], cwd=root, capture_output=True, text=True, check=False)
