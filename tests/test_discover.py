@@ -134,6 +134,16 @@ class TestProofRules(unittest.TestCase):
         ok, why = check_proof_rules(d, min_token_cut=5)
         self.assertFalse(ok)
         self.assertTrue(why.startswith("not_min_cut"), why)
+        # Minimum effect: a heartbeats-only step must save >= 1% of the proof's heartbeats.
+        hb_only = {"delta_heartbeats": -161, "delta_tokens": 0, "delta_tactics": 0}
+        ok, why = check_proof_rules(hb_only, target_heartbeats=100_000, min_hb_effect=0.01)
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith("below_min_effect"), why)
+        self.assertTrue(check_proof_rules(hb_only, target_heartbeats=10_000, min_hb_effect=0.01)[0])
+        self.assertTrue(check_proof_rules(hb_only, target_heartbeats=100_000)[0])  # off by default
+        # A step that also simplifies is not subject to it.
+        self.assertTrue(check_proof_rules(dict(hb_only, delta_tokens=-1), target_heartbeats=100_000,
+                                          min_hb_effect=0.01)[0])
 
     def _run(self, steps, **kw):
         with tempfile.TemporaryDirectory() as d:
@@ -155,6 +165,19 @@ class TestProofRules(unittest.TestCase):
         acc, rep = self._run([(-1, -10), (-3, -10), (-2, -10)], min_token_cut=3)
         self.assertEqual(acc, [False, True, False])
         self.assertTrue(rep["history"][0]["reason"].startswith("not_min_cut"))
+
+    def test_heartbeat_only_steps_need_a_minimum_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            # Pareto accepts any drop; -5 hb is 0.5% of the proof (noise), -20 hb is 2%.
+            rep = run_discover(f, StepBackend(), _scripted([(0, -5), (0, -20)]), mode="pareto", max_iters=2,
+                               max_accepts_per_target=0)
+            self.assertEqual([h["accepted"] for h in rep["history"]], [False, True])
+            self.assertTrue(rep["history"][0]["reason"].startswith("below_min_effect"), rep["history"][0])
+            rep = run_discover(f, StepBackend(), _scripted([(0, -5)]), mode="pareto", max_iters=1,
+                               min_hb_effect=0)
+            self.assertTrue(rep["history"][0]["accepted"])
 
     def test_accepted_steps_log_the_original_and_the_replacement(self) -> None:
         acc, rep = self._run([(-5, -30)])
@@ -199,6 +222,39 @@ class TestProposerErrors(unittest.TestCase):
             rep = run_discover(f, StepBackend(), CommandProposer("true"), mode="simplify", max_iters=3)
             self.assertIsNone(rep["stopped"])
             self.assertTrue(rep["history"][0]["reason"].startswith("no_proposal"))
+
+
+    def test_an_empty_replacement_is_a_decline_not_a_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            rep = run_discover(f, StepBackend(), CommandProposer("""echo '{"replacement": "  ", "note": "skip"}'"""),
+                               mode="simplify", max_iters=3)
+            self.assertIsNone(rep["stopped"])
+            self.assertEqual(len(rep["history"]), 1)  # declined, so retired
+            self.assertTrue(rep["history"][0]["reason"].startswith("no_proposal"), rep["history"][0])
+            self.assertEqual(f.read_text(encoding="utf-8"), "p 100 1000\n")
+
+    def test_an_unchanged_proof_retires_the_target_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\nq 50 500\n", encoding="utf-8")
+            rep = run_discover(f, StepBackend(), lambda ctx: Proposal(replacement=ctx.target_source), mode="simplify",
+                               max_iters=5)
+            self.assertEqual([h["reason"] for h in rep["history"]], ["no_change", "no_change"])
+            self.assertEqual(len({h["target"] for h in rep["history"]}), 2)
+
+    def test_a_baseline_that_fails_says_why(self) -> None:
+        class Broken(StepBackend):
+            def profile(self, file_path, *, fresh=False, timeout=120.0):
+                return {"ok": False, "diagnostics": [{"severity": "error", "line": 3,
+                                                      "message": "unknown identifier 'foo'"}]}
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            rep = run_discover(f, Broken(), _shrink, mode="simplify", max_iters=1)
+        self.assertFalse(rep["ok"])
+        self.assertIn("line 3: unknown identifier 'foo'", rep["error"])
 
 
 class TestTargetRotation(unittest.TestCase):

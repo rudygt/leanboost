@@ -354,22 +354,43 @@ _ACCEPT_RULE = {
 
 
 def check_proof_rules(
-    diff: dict[str, Any], *, hb_budget: str = "step", proof_hb_change: int = 0, min_token_cut: int = 0
+    diff: dict[str, Any],
+    *,
+    hb_budget: str = "step",
+    proof_hb_change: int = 0,
+    min_token_cut: int = 0,
+    target_heartbeats: int = 0,
+    min_hb_effect: float = 0.0,
 ) -> tuple[bool, str]:
     """Rules on top of the mode's objective, judged per proof rather than per step.
 
     hb_budget="proof": a step may raise heartbeats only while the proof's running total since the
     loop started stays <= 0 (a good idea that costs a little is kept if earlier steps paid for it).
     min_token_cut: each accepted step must remove at least this many tokens (a minimum effect size;
-    one- or two-token edits were mostly lateral)."""
+    one- or two-token edits were mostly lateral).
+    min_hb_effect: a step whose only gain is heartbeats (tactics and tokens unchanged) must save at least
+    this share of the proof's heartbeats; smaller savings are noise, not a better proof."""
     d_hb = int(diff.get("delta_heartbeats") or 0)
     d_tok = int(diff.get("delta_tokens") or 0)
+    d_tac = int(diff.get("delta_tactics") or 0)
+    if (min_hb_effect > 0 and target_heartbeats > 0 and d_tac == 0 and d_tok == 0
+            and -d_hb < min_hb_effect * target_heartbeats):
+        return False, (f"below_min_effect: only heartbeats changed ({d_hb:+,}), less than {min_hb_effect:.0%} "
+                       f"of this proof's {target_heartbeats:,}")
     if hb_budget == "proof" and proof_hb_change + d_hb > 0:
         return False, (f"not_proof_budget: this proof's heartbeats would be {proof_hb_change + d_hb:+,} since the start "
                        f"(this step {d_hb:+,}, earlier accepted steps {proof_hb_change:+,}); the total must stay <= 0")
     if min_token_cut > 0 and d_tok > -min_token_cut:
         return False, f"not_min_cut: tokens {d_tok:+d}; each step must remove at least {min_token_cut} tokens"
     return True, ""
+
+
+def _first_error(prof: dict[str, Any]) -> str:
+    """The first error a failed profile reports, for a message that says why."""
+    for d in prof.get("diagnostics") or []:
+        if d.get("severity") == "error":
+            return f"line {d.get('line')}: {_clip(str(d.get('message') or ''), 300)}"
+    return _clip(str(prof.get("error") or "no error message"), 300)
 
 
 def _clip(s: str, limit: int) -> str:
@@ -395,7 +416,7 @@ def describe_attempt(
         else:
             where, msg = "", reason.split(":", 1)[-1]
         out = [f"{head}: compile error{where}: {_clip(msg, max_error)}"]
-    elif kind in ("not_proof_budget", "not_min_cut"):
+    elif kind in ("not_proof_budget", "not_min_cut", "below_min_effect"):
         out = [f"{head}: not accepted: {reason.split(':', 1)[1].strip()}"]
     elif kind.startswith("not_") and "delta_tactics" in att:
         out = [
@@ -636,6 +657,7 @@ def run_discover(
     max_accepts_per_target: int = 2,
     hb_budget: str = "step",
     min_token_cut: int = 0,
+    min_hb_effect: float = 0.01,
     max_proposer_errors: int = 3,
     target_filter: str | None = None,
     min_hb_gain: float = 0.01,
@@ -669,7 +691,7 @@ def run_discover(
     if not base_prof.get("ok"):
         return {
             "ok": False,
-            "error": "baseline file failed to elaborate",
+            "error": "baseline file failed to elaborate: " + _first_error(base_prof),
             "baseline_profile": base_prof,
         }
     base_iface = backend.interface(work_path, timeout=timeout)
@@ -765,6 +787,9 @@ def run_discover(
                 prop = Proposal(replacement=raw_prop)
             else:
                 prop = raw_prop
+            if prop.full_text is None and prop.replacement is not None and not prop.replacement.strip():
+                # An empty replacement is a decline, not a request to delete the proof.
+                prop = Proposal(note=prop.note or "empty replacement")
 
             if prop.full_text is not None:
                 cand_text = prop.full_text
@@ -809,8 +834,9 @@ def run_discover(
                     "note": prop.note,
                 }
                 prior.append(rec)
-                if len(prior) >= max_attempts_per_target:
-                    exhausted.add(tkey)
+                # Returning the proof unchanged is a decline: retrying the same target rarely helps and
+                # invites noise edits, so retire it like no_proposal.
+                exhausted.add(tkey)
                 history.append(rec)
                 emit(rec)
                 continue
@@ -823,7 +849,8 @@ def run_discover(
             )
             if obj_ok:
                 rules_ok, rules_reason = check_proof_rules(
-                    diff, hb_budget=hb_budget, proof_hb_change=hb_by_target.get(tkey, 0), min_token_cut=min_token_cut
+                    diff, hb_budget=hb_budget, proof_hb_change=hb_by_target.get(tkey, 0), min_token_cut=min_token_cut,
+                    target_heartbeats=int(metrics.get("heartbeats") or 0), min_hb_effect=min_hb_effect,
                 )
                 if not rules_ok:
                     obj_ok, obj_reason = False, rules_reason
@@ -985,6 +1012,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--min-token-cut", type=int, default=0,
                    help="Each accepted step must remove at least this many tokens (default: 0)")
+    p.add_argument("--min-hb-effect", type=float, default=0.01,
+                   help="A step that changes only heartbeats must save at least this share of the proof's "
+                   "heartbeats (default: 0.01; 0 = off)")
     p.add_argument("--max-proposer-errors", type=int, default=3,
                    help="Stop after this many proposer failures in a row, e.g. out of quota (default: 3; 0 = never)")
     p.add_argument("--target", default=None, help="Only target declarations matching this substring")
@@ -1021,7 +1051,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         prof = backend.profile(f, fresh=True, timeout=args.timeout)
         if not prof.get("ok"):
-            print(f"leanboost-discover: baseline failed to elaborate", file=sys.stderr)
+            print(f"leanboost-discover: baseline failed to elaborate: {_first_error(prof)}\n"
+                  f"  (is the module and everything it imports built? try `lake build`)", file=sys.stderr)
             return 1
         resolved = choose_mode(prof, args.mode)
         targets = select_targets(prof, mode=resolved, target_filter=args.target, max_targets=5)
@@ -1088,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
         max_accepts_per_target=args.max_accepts_per_target,
         hb_budget=args.hb_budget,
         min_token_cut=args.min_token_cut,
+        min_hb_effect=args.min_hb_effect,
         max_proposer_errors=args.max_proposer_errors,
         target_filter=args.target,
         min_hb_gain=args.min_hb_gain,

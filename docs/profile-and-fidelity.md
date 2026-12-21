@@ -105,6 +105,10 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
   - `--min-token-cut N`: each accepted edit must remove at least `N` tokens.
   - `--max-accepts-per-target N` (default `2`): retire a proof after `N` accepted edits.
     Proofs with fewer accepted edits are tried first.
+  - `--min-hb-effect F` (default `0.01`): an edit that changes only heartbeats, with tactics and
+    tokens unchanged, must save at least the share `F` of the proof's heartbeats. In `pareto`
+    mode any drop is accepted otherwise, including noise such as replacing `unfold` with `delta`
+    to save 161 heartbeats of a 100,000-heartbeat proof. `0` turns it off.
 
   On one project, replaying 56 accepted edits against a human review of each changed proof,
   `--hb-budget proof --min-token-cut 3` would have raised the share of changed proofs that
@@ -115,7 +119,9 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
   `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, `rules`
   with the per-proof rules and the proof's running heartbeat change, and a ready-to-use
   `prompt`). Stdout may be raw/fenced replacement Lean code for the target command, or JSON
-  `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`). A proposer that exits
+  `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`). An empty answer, an empty
+  `replacement`, or the target returned unchanged is a decline: the proof is retired and the
+  loop moves on, instead of retrying it. A proposer that exits
   non-zero is a proposer error, not a rejected edit: after `--max-proposer-errors` errors in a
   row (default `3`) the run stops and exits with status 3, so an outage such as running out of
   quota does not use up the targets. The log records each accepted edit's original and
