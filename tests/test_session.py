@@ -920,6 +920,15 @@ class TestFileSession(unittest.TestCase):
                     self.assertEqual(self._diags(self.pool.check(f)), lean)
                 self.assertIn("'r1' depends on axioms: [Classical.choice]", [msg for _, _, msg in lean], lean)
 
+    def test_a_busy_worker_elaborates_the_first_proofs_itself(self) -> None:
+        # Requests that follow each other at once: the parent leaves the work for a next edit, except after the
+        # requests 1, 2, 4, 8, ... That work also builds the lookup tables every later child shares.
+        f = self.tmp / "Busy.lean"
+        f.write_text("theorem busy (n : Nat) : 0 + n = n := by simp\n", encoding="utf-8")
+        first, second = self.pool.check(f), self.pool.check(f)
+        self.assertEqual((first["ok"], first["cached_cmds"]), (True, 0), first)
+        self.assertEqual((second["ok"], second["cached_cmds"]), (True, 1), second)
+
     def test_blind_command_added_after_a_proof_edit_keeps_the_reused_commands(self) -> None:
         f, edited, reused = self._reused_after_proof_edit("StillReused")
         f.write_text(edited + "\ntheorem r4 : True := trivial\n", encoding="utf-8")

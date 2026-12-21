@@ -2095,8 +2095,7 @@ def ReadySession.fileBaseState (s : ReadySession) (modName : Name) : Command.Sta
   else { s.baseCmdState with env := s.baseCmdState.env.setMainModule modName }
 
 def postWaitMaintenance (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat) (cpid : UInt32) (st : UInt32)
-    (inputReady : IO Bool) : IO Unit := do
-  let tailBudgetNs : Nat := 10_000_000_000
+    (inputReady : IO Bool) (tailBudgetNs : Nat := 10_000_000_000) : IO Unit := do
   let mut stMut ← stateRef.get
   let maxFiles := stMut.maxFiles
   if let some job := stMut.tailJob? then
@@ -2645,6 +2644,7 @@ unsafe def main (_ : List String) : IO Unit := do
     stdout.putStrLn j.compress
     stdout.flush
 
+  let mut waits : Nat := 0  -- children waited for
   while true do
     let rawLine ← stdin.getLine
     if rawLine.isEmpty then
@@ -2661,8 +2661,16 @@ unsafe def main (_ : List String) : IO Unit := do
       reply (Json.mkObj [("waited", toJson cpid.toNat), ("status", toJson st.toNat)])
       -- The work for a next edit is for idle time. A client that sends one request after another needs some
       -- milliseconds between them, longer than a child that loaded a packed Mathlib takes to exit.
-      let busy ← leanboostStdinWait 50
-      postWaitMaintenance stateRef nextId cpid st (if busy then pure true else leanboostStdinReady)
+      waits := waits + 1
+      if !(← leanboostStdinWait 50) then
+        postWaitMaintenance stateRef nextId cpid st leanboostStdinReady
+      else if waits &&& (waits - 1) == 0 then
+        -- Elaborating a proof here also builds what Lean computes on first use, such as the discrimination trees of
+        -- `simp` and of instances, and every later child shares it. Without it each child builds its own: some 50 ms
+        -- per proof. So a busy parent does it too, for the requests 1, 2, 4, 8, ...: ten in the first thousand.
+        postWaitMaintenance stateRef nextId cpid st (pure false) (tailBudgetNs := 1_000_000_000)
+      else
+        postWaitMaintenance stateRef nextId cpid st (pure true)
       continue
     unless line.startsWith "CMD " do
       reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"unknown line {line}")])
