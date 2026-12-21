@@ -66,8 +66,8 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 ## Install
 
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.9.0
-# or: pip install git+https://github.com/rudygt/leanboost@v0.9.0
+uv tool install git+https://github.com/rudygt/leanboost@v0.9.1
+# or: pip install git+https://github.com/rudygt/leanboost@v0.9.1
 ```
 
 This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
@@ -170,7 +170,7 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.9.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.9.1 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
@@ -198,6 +198,9 @@ worker instead of a fork of it, and the `remote` engine as a client.
 `Client.try_many_stream` in Python), which a search can act on while slower candidates run;
 returns a forked request's result before its child exits; and makes `try` agree with the file
 on nested multi-line tactics and on errors inside a tactic.
+0.9.1 builds stale imports only with the project's own toolchain's Lake, never the newest
+installed one; and makes `check` stop at `maxErrors` and report module linters, the messages of
+realized declarations and a command's printed output, as `lean` does.
 The commands and options may still change before 1.0.
 
 ## Development
