@@ -25,7 +25,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +59,21 @@ def repl_tags(version: str) -> list[str]:
     return tags
 
 
+@contextlib.contextmanager
+def _build_lock(path: Path) -> Iterator[None]:
+    """Hold the lock file `path`: of several clients that need the same build, one makes it and the others wait."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _repl_built(repl_dir: Path) -> bool:
+    """Whether `lake build` finished in `repl_dir`. It links the `repl` executable last; the directory of the object
+    files is there from the start of the build, with only some of them in it."""
+    return (repl_dir / ".lake" / "build" / "bin" / "repl").is_file()
+
+
 def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
     """A build of the Lean REPL for this toolchain: `LEANBOOST_REPL_DIR`, or the REPL's tag for the toolchain's
     Lean version (`v4.37.0-rc1`, see `repl_tags`), cloned and built with the toolchain once under the cache."""
@@ -66,11 +81,11 @@ def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
         return Path(explicit)
     tags = repl_tags(lean_version(sysroot))
     repl_dir = (cache_dir or CACHE_ROOT / "repl") / tags[0]
-    if (repl_dir / ".lake" / "build" / "ir" / "REPL").is_dir():
+    if _repl_built(repl_dir):
         return repl_dir
-    repl_dir.parent.mkdir(parents=True, exist_ok=True)
-    with open(repl_dir.parent / f"{tags[0]}.lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _build_lock(repl_dir.parent / f"{tags[0]}.lock"):
+        if _repl_built(repl_dir):  # by the client that held the lock before
+            return repl_dir
         if not (repl_dir / "lakefile.toml").is_file() and not (repl_dir / "lakefile.lean").is_file():
             if shutil.which("git") is None:
                 raise RuntimeError("building the Lean REPL needs git, which is not on PATH")
@@ -112,7 +127,6 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     if not repl_objs:
         raise RuntimeError(f"No REPL .c.o.export objects found under {repl_ir}")
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256(b"leanboost-session-v1\0")
     h.update(SESSION_LEAN.read_bytes())
     h.update(NORM_SCAN_LEAN.read_bytes())
@@ -128,21 +142,30 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
         return bin_path
 
     build_dir = cache_dir / f"build-session-{key}"
+    with _build_lock(cache_dir / f"{build_dir.name}.lock"):
+        if not bin_path.is_file():  # else built by the client that held the lock before
+            _build_session_binary(resolved_sysroot, build_dir, repl_lib, repl_objs, bin_path)
+    return bin_path
+
+
+def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_objs: list[Path],
+                          bin_path: Path) -> None:
+    """Compile and link the worker in `build_dir`, which the caller has locked, and move it to `bin_path`."""
     build_dir.mkdir(parents=True, exist_ok=True)
-    _, env = resolve_project_env(project_dir=None, sysroot=resolved_sysroot)
-    env["LEAN_PATH"] = f"{build_dir}:{repl_lib}:{resolved_sysroot / 'lib' / 'lean'}"
+    _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
+    env["LEAN_PATH"] = f"{build_dir}:{repl_lib}:{sysroot / 'lib' / 'lean'}"
     lean_copy = build_dir / "Session.lean"
     c_path = build_dir / "Session.c"
     o_path = build_dir / "Session.o"
     runtime_o = build_dir / "runtime.o"
     tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
 
-    norm_scan_o = compile_module(resolved_sysroot, NORM_SCAN_LEAN, build_dir, env)
+    norm_scan_o = compile_module(sysroot, NORM_SCAN_LEAN, build_dir, env)
     shutil.copy2(SESSION_LEAN, lean_copy)
-    cc = shutil.which("cc") or shutil.which("gcc") or str(resolved_sysroot / "bin" / "leanc")
+    cc = shutil.which("cc") or shutil.which("gcc") or str(sysroot / "bin" / "leanc")
     cc_cmd = [cc, "-O2", "-c", "-fPIC"]
     if Path(cc).name != "leanc":
-        cc_cmd.append(f"-I{resolved_sysroot / 'include'}")
+        cc_cmd.append(f"-I{sysroot / 'include'}")
     cc_cmd += [str(RUNTIME_C), "-o", str(runtime_o)]
     subprocess.run(
         cc_cmd,
@@ -151,20 +174,19 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
         check=True,
     )
     subprocess.run(
-        [str(resolved_sysroot / "bin" / "lean"), "-c", str(c_path), "Session.lean"],
+        [str(sysroot / "bin" / "lean"), "-c", str(c_path), "Session.lean"],
         cwd=build_dir,
         env=env,
         check=True,
     )
     subprocess.run(
-        [str(resolved_sysroot / "bin" / "leanc"), "-c", "-O2", str(c_path), "-o", str(o_path)],
+        [str(sysroot / "bin" / "leanc"), "-c", "-O2", str(c_path), "-o", str(o_path)],
         cwd=build_dir,
         env=env,
         check=True,
     )
-    link_lean_dynamic(resolved_sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o], tmp_bin, env=env)
+    link_lean_dynamic(sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o], tmp_bin, env=env)
     os.replace(tmp_bin, bin_path)
-    return bin_path
 
 
 class ParentTimeout(RuntimeError):
