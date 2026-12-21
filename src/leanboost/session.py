@@ -37,6 +37,7 @@ from . import procinfo, progress
 from .config import setting
 from .engine import Engine, Worker, WorkerSpec, default_engine
 from .header import scan_header
+from .pack import cli_pack
 from .pool import DEFAULT_REPLICAS, MAX_FILES, Lease, WorkerPool
 from .statements import QUERY_NAME, statement_sources, strip_covered_imports
 from .toolchain import (
@@ -1052,6 +1053,7 @@ class FileSessionPool:
                 "busy": busy,
                 "dirty_mib": round(w.parent_dirty_kib() / 1024.0, 1),
                 "native": w.native,
+                "pack_files": w.ready_info.get("pack_files", 0),
                 "startup_s": w.startup_s,
             }
             for k, w, busy in self._pool.workers()
@@ -1811,6 +1813,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_native.add_argument("--root", default=None)
     p_native.add_argument("--session-dir", default=None)
 
+    p_pack = sub.add_parser("pack", help="Prototype (Linux): put the dependencies' .olean files in one file, for "
+                                         "faster requests; about 9 GB for Mathlib")
+    p_pack.add_argument("--root", default=None)
+    p_pack.add_argument("--session-dir", default=None)
+
     p_status = sub.add_parser("status", help="Show warm workers in the session daemon")
     p_status.add_argument("--session-dir", default=None)
     p_status.add_argument("--root", default=None)
@@ -1952,6 +1959,12 @@ def _main(args: argparse.Namespace) -> int:
         return 0
     if args.cmd == "native":
         return cli_native(args)
+    if args.cmd == "pack":
+        root = _resolve_root(args.root)
+        code = cli_pack(root)
+        if code == 0:  # the daemon's workers started without the pack
+            stop_daemon(Path(args.session_dir) if args.session_dir else default_session_dir(root))
+        return code
     if args.cmd == "status":
         root = _resolve_root(args.root)
         sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)

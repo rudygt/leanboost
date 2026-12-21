@@ -145,6 +145,13 @@ extern char *strncpy(char * dst, const char *src, size_t sz);
    parent's heap shared with its children or Firecracker clones (persistent marking, heap sealing), and
    serve length-prefixed requests over AF_VSOCK or AF_UNIX without touching Lean's heap for .olean uploads. */
 
+/* Files Lean has read from the `.olean` pack (pack.c). */
+extern uint32_t leanboost_pack_count(void);
+LEAN_EXPORT lean_obj_res leanboost_pack_files(lean_obj_arg w) {
+    (void)w;
+    return lean_io_result_mk_ok(lean_box_uint32(leanboost_pack_count()));
+}
+
 /* fork(), waitpid() and _exit(), so a child can run one request and leave the parent untouched. */
 LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     (void)w;
@@ -337,6 +344,13 @@ LEAN_EXPORT lean_obj_res leanboost_fd_ready(uint32_t fd, lean_obj_arg w) {
 
 LEAN_EXPORT lean_obj_res leanboost_stdin_ready(lean_obj_arg w) {
     return leanboost_fd_ready(0, w);
+}
+
+/* `leanboost_stdin_ready`, after waiting up to `ms` milliseconds for it. */
+LEAN_EXPORT lean_obj_res leanboost_stdin_wait(uint32_t ms, lean_obj_arg w) {
+    (void)w;
+    struct pollfd p = {.fd = 0, .events = POLLIN};
+    return lean_io_result_mk_ok(lean_box(poll(&p, 1, (int)ms) > 0));
 }
 
 LEAN_EXPORT lean_obj_res leanboost_exit(uint32_t code, lean_obj_arg w) {

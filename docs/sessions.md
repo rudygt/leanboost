@@ -117,6 +117,22 @@ Native code speeds up Mathlib's own tactics (`norm_num`, `positivity`, `linarith
 extensions), not Lean's elaborator, which is compiled already. Every new worker starts faster,
 which matters whenever a file's imports change.
 
+## `pack` (prototype, Linux)
+
+`leanboost-session pack` copies the `.olean` files of a project's dependencies, the toolchain's included, into one
+file under `~/.cache/leanboost/packs`: about 9 GB and 10 seconds for Mathlib. Workers of the local engine started
+afterwards map that one file instead of 55,000, so each request's `fork()` costs less: about 40 ms per request on a
+14-core PC. A worker starts as fast as before.
+
+- The project's own modules are not in it.
+- A dependency module that changed since loads from its own files. After updating Mathlib, run `pack` again; the
+  pack is one file per set of dependency directories, and the new one replaces it.
+- `leanboost-session status` shows how many files each worker read from the pack (`pack_files`).
+- `LEANBOOST_NO_PACK=1` keeps new workers from using it. Deleting the `.pack` file undoes it.
+- Lake, the editor and other Lean processes still read the original files. `import Mathlib` reads 6 to 7 GB of either
+  copy, so with 16 GB of memory the two push each other out of the disk cache, and the next start of the other kind takes
+  10 to 20 s instead of 3.
+
 ## The daemon
 
 - The first command starts a background daemon for the project. It keeps workers warm for up

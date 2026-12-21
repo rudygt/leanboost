@@ -21,6 +21,8 @@ open Lean Elab
 @[extern "leanboost_exit"] opaque leanboostExitNow (code : UInt32) : IO Unit
 @[extern "leanboost_reset_task_manager"] opaque leanboostResetTaskManager : IO Unit
 @[extern "leanboost_seal_heap"] opaque leanboostSealHeap : IO Bool
+/-- How many files Lean has read from the `.olean` pack (worker/pack.c). -/
+@[extern "leanboost_pack_files"] opaque leanboostPackFiles : IO UInt32
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeep (env : @& Environment) : IO UInt64
 @[extern "leanboost_mark_deep"] opaque leanboostMarkDeepAll (envs : @& Array Environment) : IO UInt64
 
@@ -33,6 +35,7 @@ def noForkMode : IO Bool := return (← IO.getEnv "LEANBOOST_NO_FORK") == some "
 it elaborates check it (`Core.checkInterrupted`, in every `whnf`, `isDefEq` and `simp` step) and stop. -/
 initialize requestCancelRef : IO.Ref (Option IO.CancelToken) ← IO.mkRef none
 @[extern "leanboost_stdin_ready"] opaque leanboostStdinReady : IO Bool
+@[extern "leanboost_stdin_wait"] opaque leanboostStdinWait (ms : UInt32) : IO Bool
 @[extern "leanboost_fd_ready"] opaque leanboostFdReady (fd : UInt32) : IO Bool
 @[extern "leanboost_vsock_listen"] opaque leanboostVsockListen (port : UInt32) : IO UInt32
 @[extern "leanboost_unix_listen"] opaque leanboostUnixListen (path : @& String) : IO UInt32
@@ -2080,7 +2083,8 @@ unsafe def initSession (cfg : HeaderConfig) : IO ReadySession := do
     -- `goals` and `try` replies carry only their command's diagnostics; a failed import shows here.
     ("header_errors", toJson ((headerDiags.filter (·.severity == "error")).map (·.message))),
     ("marked", toJson marked0),
-    ("sealed", Json.bool sealed0)
+    ("sealed", Json.bool sealed0),
+    ("pack_files", toJson (← leanboostPackFiles).toNat)
   ]
   let baseCmdState := cleanStateForCache (Command.mkState baseEnv {} parentOpts)
   let allowSplice := (← IO.getEnv "LEANBOOST_CHECK_EXACT") != some "1"
@@ -2655,7 +2659,10 @@ unsafe def main (_ : List String) : IO Unit := do
       let cpid := (line.drop 5).trimAscii.toString.toNat!.toUInt32
       let st ← leanboostWaitpid cpid
       reply (Json.mkObj [("waited", toJson cpid.toNat), ("status", toJson st.toNat)])
-      postWaitMaintenance stateRef nextId cpid st leanboostStdinReady
+      -- The work for a next edit is for idle time. A client that sends one request after another needs some
+      -- milliseconds between them, longer than a child that loaded a packed Mathlib takes to exit.
+      let busy ← leanboostStdinWait 50
+      postWaitMaintenance stateRef nextId cpid st (if busy then pure true else leanboostStdinReady)
       continue
     unless line.startsWith "CMD " do
       reply (Json.mkObj [("forked", Json.bool false), ("error", Json.str s!"unknown line {line}")])

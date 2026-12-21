@@ -31,6 +31,7 @@ from typing import Any
 
 from . import procinfo
 from .engine import WorkerSpec
+from .pack import PACK_C, find_pack
 from .toolchain import (
     CACHE_ROOT,
     PRELOAD_VAR,
@@ -131,6 +132,7 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     h.update(SESSION_LEAN.read_bytes())
     h.update(NORM_SCAN_LEAN.read_bytes())
     h.update(RUNTIME_C.read_bytes())
+    h.update(PACK_C.read_bytes())
     h.update(str(resolved_sysroot).encode("utf-8"))
     for obj in repl_objs:
         st = obj.stat()
@@ -157,7 +159,7 @@ def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_o
     lean_copy = build_dir / "Session.lean"
     c_path = build_dir / "Session.c"
     o_path = build_dir / "Session.o"
-    runtime_o = build_dir / "runtime.o"
+    runtime_o, pack_o = build_dir / "runtime.o", build_dir / "pack.o"
     tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
 
     norm_scan_o = compile_module(sysroot, NORM_SCAN_LEAN, build_dir, env)
@@ -166,13 +168,8 @@ def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_o
     cc_cmd = [cc, "-O2", "-c", "-fPIC"]
     if Path(cc).name != "leanc":
         cc_cmd.append(f"-I{sysroot / 'include'}")
-    cc_cmd += [str(RUNTIME_C), "-o", str(runtime_o)]
-    subprocess.run(
-        cc_cmd,
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
+    for source, obj in ((RUNTIME_C, runtime_o), (PACK_C, pack_o)):
+        subprocess.run([*cc_cmd, str(source), "-o", str(obj)], cwd=build_dir, env=env, check=True)
     subprocess.run(
         [str(sysroot / "bin" / "lean"), "-c", str(c_path), "Session.lean"],
         cwd=build_dir,
@@ -185,7 +182,7 @@ def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_o
         env=env,
         check=True,
     )
-    link_lean_dynamic(sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o], tmp_bin, env=env)
+    link_lean_dynamic(sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o, pack_o], tmp_bin, env=env)
     os.replace(tmp_bin, bin_path)
 
 
@@ -281,6 +278,8 @@ class LocalForkWorker:
             if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):
                 env[PRELOAD_VAR] = preload
 
+        if pack := find_pack(sysroot, lean_path, project_dir):
+            env["LEANBOOST_PACK_FILE"] = str(pack)
         self.native = bool(env.get(PRELOAD_VAR))
         self._stderr_path = self.tmp_dir / "stderr.log"
         self._stderr_fp = self._stderr_path.open("wb")

@@ -15,6 +15,7 @@
 | `LEANBOOST_MEMORY_PERCENT` | share of the machine's memory (or the container's limit) a project's warm workers may hold together (default 50); past it, idle workers are closed, least recently used first, and no extra worker starts for a set of imports (also `leanboost-session serve --memory-percent`) |
 | `LEANBOOST_NATIVE_PRELOAD` | colon-separated native libraries to load into workers |
 | `LEANBOOST_NO_NATIVE=1` | never load native libraries |
+| `LEANBOOST_NO_PACK=1` | never use the `.olean` pack that `leanboost-session pack` made (prototype, Linux) |
 | `LEANBOOST_NO_FORK` | `1` runs each request in the warm worker itself instead of a `fork()` of it: the default on macOS, where forking a worker that has imported Mathlib takes a second or more. A request stops at its timeout through Lean's cancel token; code that never checks it (`sleep`, a native loop) takes the worker down, and the next request starts another. `0` forks, the default elsewhere |
 | `LEANBOOST_NATIVE_HINT=0` | never suggest `leanboost-session native` (for setups that build native code their own way) |
 | `LEANBOOST_CHECK_FIX=1` | `check` applies Lean's fixes without `--fix` (`--no-fix` turns them off) |
