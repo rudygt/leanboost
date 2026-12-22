@@ -136,7 +136,9 @@ Elaborates the file (or `text` overlay) and returns a frozen `CheckResult`:
 ### `goals(path, line, *, col=None, text=None, timeout=60.0) -> GoalsResult`
 
 Inspects the tactic state at 1-based `line` (and optional 0-based `col`) and returns a frozen
-`GoalsResult`:
+`GoalsResult`. `line` can also be a declaration's name, here and in the `try_*` methods, with `sorry=N` for
+its N-th `sorry` (see [sessions](sessions.md)); `decl` and `place` (`"sorry"`, `"first error"` or
+`"first tactic"`) then say what was found:
 
 - `goals: tuple[str, ...]` — focused open goals before the tactic at `(line, col)`, in worker
   order.

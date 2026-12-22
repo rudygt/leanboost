@@ -115,6 +115,8 @@ class GoalsResult:
     end_col: int | None = None
     tactic: str | None = None
     is_sorry: bool = False
+    decl: str | None = None  # the declaration, when the request named one, and which place of it this is
+    place: str | None = None
     path: str | None = None
     elab_ms: float | None = None
     wall_ms: float | None = None
@@ -268,7 +270,7 @@ def _optional_diagnostics(raw: dict[str, Any], context: str) -> tuple[Diagnostic
 
 def _raise_goal_not_found_if_applicable(raw: dict[str, Any], context: str) -> None:
     error = _optional_str(raw, "error", context)
-    if error and error.startswith(_GOAL_NOT_FOUND_PREFIXES):
+    if error and (raw.get("no_place") is True or error.startswith(_GOAL_NOT_FOUND_PREFIXES)):
         diags = _optional_diagnostics(raw, context)
         raise GoalNotFoundError(error, diagnostics=diags)
     if raw.get("has_errors") is True and "diagnostics" in raw and not error:
@@ -427,6 +429,8 @@ def parse_goals_result(raw: Any) -> GoalsResult:
         end_col=_optional_int(obj, "end_col", "goals"),
         tactic=_optional_str(obj, "tactic", "goals"),
         is_sorry=bool(is_sorry) if is_sorry is not None else False,
+        decl=_optional_str(obj, "decl", "goals"),
+        place=_optional_str(obj, "place", "goals"),
         path=_optional_str(obj, "rel_path", "goals"),
         elab_ms=_optional_float(obj, "elab_ms", "goals"),
         wall_ms=_optional_float(obj, "wall_ms", "goals"),

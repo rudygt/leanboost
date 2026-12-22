@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from leanboost.places import describe
 from leanboost.session import (
     FileSessionPool,
     ensure_daemon,
@@ -165,6 +166,67 @@ class TestFileSession(unittest.TestCase):
             self.assertEqual(k1["norm_key"], k_plain["norm_key"])
         finally:
             plain_pool.close()
+
+    def test_goals_and_try_take_a_declaration_by_name(self) -> None:
+        f = self.tmp / "ByName.lean"
+        f.write_text(
+            "namespace A\n\n"
+            "theorem two (p q : Prop) (hp : p) (hq : q) : p ∧ q := by\n"
+            "  constructor\n"
+            "  · sorry\n"
+            "  · sorry\n\n"
+            "theorem bad (n : Nat) : n + 0 = n := by\n"
+            "  have h : n = n := rfl\n"
+            "  exact h.nope\n\n"
+            "theorem short (n : Nat) : 0 + n = n := by\n"
+            "  have h : n = n := rfl\n\n"
+            "theorem fine (p : Prop) (hp : p) : p := by\n"
+            "  exact hp\n\n"
+            "theorem term : True := sorry\n\n"
+            "theorem mixed : True ∧ True := by\n"
+            "  exact ⟨sorry, by sorry⟩\n\n"
+            "mutual\n"
+            "theorem m1 (a : Nat) : a = a := by\n  rfl\n"
+            "theorem m2 (b : Nat) : b = b := by\n  sorry\n"
+            "end\n\n"
+            "end A\n", encoding="utf-8")
+
+        def at(res: dict) -> tuple:
+            self.assertTrue(res.get("ok"), res)
+            return res["decl"], res["place"], res["line"], res["col"]
+
+        g = self.pool.goals(f, "two")
+        self.assertEqual(at(g), ("A.two", "sorry", 5, 4))
+        self.assertEqual((g["sorry"], g["sorries"]), (1, [[5, 4], [6, 4]]))
+        self.assertTrue(g["goals_before"][0].endswith("⊢ p"), g)
+        self.assertEqual(describe(g), "A.two, sorry 1 of 2 (others at 6:4)")
+        g = self.pool.goals(f, "A.two", sorry=2)
+        self.assertEqual(at(g), ("A.two", "sorry", 6, 4))
+        self.assertTrue(g["goals_before"][0].endswith("⊢ q"), g)
+        self.assertEqual(at(self.pool.goals(f, "bad")), ("A.bad", "first error", 10, 2))
+        self.assertEqual(at(self.pool.goals(f, "fine")), ("A.fine", "first tactic", 16, 2))
+        self.assertEqual(at(self.pool.goals(f, "mixed")), ("A.mixed", "sorry", 21, 19))
+        g = self.pool.goals(f, "m2")  # Lean reads the `mutual` block as one command
+        self.assertEqual(at(g), ("A.m2", "sorry", 27, 2))
+        self.assertTrue(g["goals_before"][0].endswith("⊢ b = b"), g)
+        self.assertEqual(at(self.pool.goals(f, "m1")), ("A.m1", "first tactic", 25, 2))
+
+        for name, sorry, why in (("short", None, "unsolved goals"), ("term", None, "write `by sorry`"),
+                                 ("mixed", 1, "write `by sorry`"), ("two", 3, "has 2 `sorry`, no number 3"),
+                                 ("twoo", None, "did you mean A.two (line 3)?"), ("sorry", None, "several `sorry`")):
+            res = self.pool.goals(f, name, sorry=sorry)
+            self.assertFalse(res["ok"], (name, res))
+            self.assertIn(why, res["error"], name)
+
+        t = self.pool.try_tactic(f, "two", "exact hq", sorry=2)
+        self.assertEqual((at(t), t["status"]), (("A.two", "sorry", 6, 4), "proved"), t)
+        t = self.pool.try_many(f, "two", ["exact hq", "exact hp"])
+        self.assertEqual((at(t), t["proved_tactic"]), (("A.two", "sorry", 5, 4), "exact hp"), t)
+        self.assertEqual(self.pool.try_many(f, "nope", ["rfl"])["results"], [])
+
+        # The name still finds the proof after an edit above it moved every line.
+        f.write_text("-- one\n-- two\n" + f.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(at(self.pool.goals(f, "two", sorry=2)), ("A.two", "sorry", 8, 4))
 
     def test_try_accepts_semicolon_and_multiline_tactic_sequences(self) -> None:
         f = self.tmp / "TrySeq.lean"

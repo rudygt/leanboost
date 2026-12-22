@@ -877,6 +877,7 @@ class RemoteSessionHub:
                 for extra_k in (
                     "line",
                     "col",
+                    "decl",
                     "tactic",
                     "tactics",
                     "tactic_timeout_ms",

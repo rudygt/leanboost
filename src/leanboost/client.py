@@ -48,12 +48,22 @@ def _validate_timeout(timeout: float) -> float:
     return value
 
 
-def _validate_line(line: int) -> int:
+def _validate_line(line: int | str) -> int | str:
+    if isinstance(line, str):
+        if not line.strip():
+            raise ValueError("line must be a line number or a declaration's name, got an empty string")
+        return line.strip()
     if isinstance(line, bool) or not isinstance(line, int):
-        raise TypeError(f"line must be an int >= 1, got {type(line).__name__}")
+        raise TypeError(f"line must be an int >= 1 or a declaration's name, got {type(line).__name__}")
     if line < 1:
         raise ValueError(f"line must be >= 1 (1-based), got {line}")
     return line
+
+
+def _validate_sorry(sorry: int | None) -> int | None:
+    if sorry is not None and (isinstance(sorry, bool) or not isinstance(sorry, int)):
+        raise TypeError(f"sorry must be an int >= 1, got {type(sorry).__name__}")
+    return sorry
 
 
 def _validate_col(col: int | None) -> int | None:
@@ -309,13 +319,18 @@ class Client:
     def goals(
         self,
         path: str | os.PathLike[str],
-        line: int,
+        line: int | str,
         *,
         col: int | None = None,
+        sorry: int | None = None,
         text: str | None = None,
         timeout: float = DEFAULT_GOALS_TIMEOUT,
     ) -> GoalsResult:
         """Return the focused open goals at 1-based `line` (and optional 0-based `col`).
+
+        `line` can also be a declaration's name, with or without its namespaces: the goals are then those at its
+        first `sorry` (or number `sorry`, from 1), else at its first error, else at its first tactic. `try_tactic`,
+        `try_many` and `try_many_stream` take the same places.
 
         Raises `GoalNotFoundError` when no command or tactic goal state exists at that position,
         distinguishing an unavailable goal from a successful result with empty `goals`.
@@ -324,20 +339,22 @@ class Client:
         target = self._resolve_path(path)
         line_no = _validate_line(line)
         col_no = _validate_col(col)
+        sorry_no = _validate_sorry(sorry)
         overlay = _validate_text(text)
         limit = _validate_timeout(timeout)
         raw = self._call_pool(
-            lambda: self._pool.goals(target, line_no, col=col_no, timeout=limit, text=overlay)
+            lambda: self._pool.goals(target, line_no, col=col_no, sorry=sorry_no, timeout=limit, text=overlay)
         )
         return parse_goals_result(raw)
 
     def try_tactic(
         self,
         path: str | os.PathLike[str],
-        line: int,
+        line: int | str,
         tactic: str,
         *,
         col: int | None = None,
+        sorry: int | None = None,
         text: str | None = None,
         timeout: float = DEFAULT_TRY_TIMEOUT,
     ) -> TacticAttempt:
@@ -351,22 +368,25 @@ class Client:
         target = self._resolve_path(path)
         line_no = _validate_line(line)
         col_no = _validate_col(col)
+        sorry_no = _validate_sorry(sorry)
         if not isinstance(tactic, str):
             raise TypeError(f"tactic must be str, got {type(tactic).__name__}")
         overlay = _validate_text(text)
         limit = _validate_timeout(timeout)
         raw = self._call_pool(
-            lambda: self._pool.try_tactic(target, line_no, tactic, col=col_no, timeout=limit, text=overlay)
+            lambda: self._pool.try_tactic(
+                target, line_no, tactic, col=col_no, sorry=sorry_no, timeout=limit, text=overlay)
         )
         return parse_try_result(raw, tactic)
 
     def try_many(
         self,
         path: str | os.PathLike[str],
-        line: int,
+        line: int | str,
         tactics: Iterable[str],
         *,
         col: int | None = None,
+        sorry: int | None = None,
         max_parallel: int = 4,
         stop_on_proved: bool = True,
         text: str | None = None,
@@ -383,6 +403,7 @@ class Client:
         target = self._resolve_path(path)
         line_no = _validate_line(line)
         col_no = _validate_col(col)
+        sorry_no = _validate_sorry(sorry)
         tac_list = _validate_tactics(tactics)
         if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or max_parallel < 1:
             raise ValueError(f"max_parallel must be an int >= 1, got {max_parallel!r}")
@@ -394,6 +415,7 @@ class Client:
                 line_no,
                 tac_list,
                 col=col_no,
+                sorry=sorry_no,
                 timeout=limit,
                 stop_on_proved=bool(stop_on_proved),
                 max_parallel=max_parallel,
@@ -405,10 +427,11 @@ class Client:
     def try_many_stream(
         self,
         path: str | os.PathLike[str],
-        line: int,
+        line: int | str,
         tactics: Iterable[str],
         *,
         col: int | None = None,
+        sorry: int | None = None,
         max_parallel: int = 4,
         stop_on_proved: bool = True,
         text: str | None = None,
@@ -433,6 +456,7 @@ class Client:
         target = self._resolve_path(path)
         line_no = _validate_line(line)
         col_no = _validate_col(col)
+        sorry_no = _validate_sorry(sorry)
         tac_list = _validate_tactics(tactics)
         if isinstance(max_parallel, bool) or not isinstance(max_parallel, int) or max_parallel < 1:
             raise ValueError(f"max_parallel must be an int >= 1, got {max_parallel!r}")
@@ -446,6 +470,7 @@ class Client:
                     line_no,
                     tac_list,
                     col=col_no,
+                    sorry=sorry_no,
                     timeout=limit,
                     stop_on_proved=bool(stop_on_proved),
                     max_parallel=max_parallel,
