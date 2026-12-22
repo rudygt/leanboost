@@ -50,6 +50,8 @@ DEFAULT_VSOCK_PORT = 5001
 DEFAULT_VCPUS = int(os.environ.get("LEANBOOST_FC_VCPUS", str(min(4, max(2, os.cpu_count() or 2)))))
 DEFAULT_MEM_MIB = int(os.environ.get("LEANBOOST_FC_MEM_MIB", "5120"))
 DEFAULT_MAX_CTX_SNAPS = int(os.environ.get("LEANBOOST_FC_MAX_SNAPS", "20"))
+# A context snapshot takes 1 to 5 GB, so their number alone does not keep them from filling a disk.
+DEFAULT_MIN_FREE_PERCENT = float(os.environ.get("LEANBOOST_FC_MIN_FREE_PERCENT", "15"))
 DEFAULT_MAX_IMAGES = int(os.environ.get("LEANBOOST_FC_MAX_IMAGES", "3"))
 DEFAULT_FC_MAX_BUILDS = int(os.environ.get("LEANBOOST_FC_MAX_BUILDS", "2"))
 DEFAULT_FC_WORK = Path(os.environ.get("LEANBOOST_FC_DIR") or CACHE_ROOT / "firecracker")
@@ -1022,6 +1024,8 @@ class FirecrackerEngine:
         self._snap_hits = 0
         self._snap_misses = 0
         self._snap_evictions = 0
+        self._booting: set[_Builder] = set()
+        self._closing = False
         self._image_evictions = 0
         self._snapshot_errors = 0
         self._last_snapshot_error: str | None = None
@@ -1222,9 +1226,15 @@ class FirecrackerEngine:
         return removed
 
     def prune_context_snapshots(self, *, keep: Path | None = None) -> int:
-        """LRU-evict oldest `ctx-*` snapshot directories past `self.max_ctx_snaps` (keeps `preimport-*`)."""
+        """LRU-evict oldest `ctx-*` snapshot directories past `self.max_ctx_snaps`, and then while less than
+        `DEFAULT_MIN_FREE_PERCENT` of the disk is free (keeps `preimport-*` and `keep`)."""
         if self.max_ctx_snaps <= 0:
             return 0
+
+        def disk_low() -> bool:
+            usage = shutil.disk_usage(self.snaps_dir)
+            return usage.free * 100 < usage.total * DEFAULT_MIN_FREE_PERCENT
+
         keep_resolved = keep.resolve() if keep is not None else None
         with self._work_lock():
             snaps: list[tuple[int, Path]] = []
@@ -1237,10 +1247,9 @@ class FirecrackerEngine:
                 except OSError:
                     continue
                 snaps.append((mtime_ns, p))
-            if len(snaps) <= self.max_ctx_snaps:
-                return 0
             snaps.sort(key=lambda item: item[0], reverse=True)
             removed = 0
+            surviving: list[Path] = []
             kept = 0
             for _, p in snaps:
                 if keep_resolved is not None and p.resolve() == keep_resolved:
@@ -1248,8 +1257,12 @@ class FirecrackerEngine:
                     continue
                 if kept < self.max_ctx_snaps:
                     kept += 1
+                    surviving.append(p)
                     continue
                 shutil.rmtree(p, ignore_errors=True)
+                removed += 1
+            while surviving and disk_low():
+                shutil.rmtree(surviving.pop(), ignore_errors=True)  # the oldest
                 removed += 1
         if removed:
             with self._stats_lock:
@@ -1567,7 +1580,10 @@ class FirecrackerEngine:
         t0 = time.monotonic()
         tmp_dir = Path(tempfile.mkdtemp(prefix=f"ctxbuild-{os.getpid()}-", dir=str(self.clones_dir)))
         b = _Builder(tmp_dir, ctx.pre_dir, ctx.native)
+        self._booting.add(b)
         try:
+            if self._closing:
+                raise RuntimeError("the engine is shutting down")
             b.log_fp = (tmp_dir / "fc.log").open("wb")
             b.proc = _spawn_pinned(
                 [str(fc_bin), "--api-sock", str(b.api_sock)],
@@ -1625,6 +1641,16 @@ class FirecrackerEngine:
         except BaseException:
             b.kill()
             raise
+        finally:
+            self._booting.discard(b)
+
+    def interrupt(self) -> None:
+        """Kill the VMs that are still loading imports, which can take minutes, and start no more: the engine is
+        shutting down, and closing the pool waits for the starts in progress."""
+        self._closing = True
+        for b in list(self._booting):
+            if b.proc is not None and b.proc.poll() is None:
+                b.proc.kill()
 
     def _snapshot_builder(self, b: _Builder, ctx_dir: Path) -> None:
         """Publish `b`'s memory as `ctx_dir`: its `Diff` merged onto a reflink copy of `preimport/mem`.

@@ -1179,6 +1179,8 @@ class RemoteSessionHub:
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
+        if interrupt := getattr(self.engine, "interrupt", None):
+            interrupt()
         self._pool.close()
         if close_engine := getattr(self.engine, "close", None):
             close_engine()
