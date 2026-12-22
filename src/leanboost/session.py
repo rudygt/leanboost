@@ -407,6 +407,7 @@ class FileSessionPool:
         self._own_sources: dict[str, Path] = {}  # this package's modules found by `_stale_imports`, kept between walks
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
+        self._since = time.time()
 
     def _resolve_context(self, imports: tuple[str, ...]) -> tuple[Path, tuple[str, ...]]:
         if self.root is not None and (self.root / "lean-toolchain").is_file() and (self.root / ".lake").is_dir():
@@ -786,7 +787,7 @@ class FileSessionPool:
     def remote_build(self, targets: list[str], base: str, *, timeout: float = 7200.0) -> dict[str, Any]:
         """`lake build` of the checkout's `targets` on the remote server, the outputs put into the Lake cache here:
         `lake build` then restores them. `base` is a commit of the project's public repository; the server gets the
-        files that differ from it."""
+        files that differ from it, and what this machine compiled since the session started."""
         from .remote_build import BuildError, remote_build
 
         transport = getattr(self.engine, "transport", None)
@@ -794,7 +795,7 @@ class FileSessionPool:
             return {"ok": False, "error": "this session has no remote server"}
         try:
             return remote_build(transport, self.root, targets, base, lake=project_lake(self.root), timeout=timeout,
-                                note=progress.note)
+                                since=self._since, note=progress.note)
         except (BuildError, RuntimeError, OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 

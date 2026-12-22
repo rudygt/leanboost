@@ -371,6 +371,9 @@ class RemoteTransport:
         """A JSON request whose reply is not JSON."""
         return self._request(method, path, json.dumps(body).encode("utf-8"), content_type="application/json", timeout=timeout)
 
+    def send_bytes(self, path: str, data: bytes, *, timeout: float = 60.0) -> tuple[int, bytes]:
+        return self._request("POST", path, data, content_type="application/octet-stream", timeout=timeout)
+
     def _request(
         self, method: str, path: str, raw: bytes | None, *, content_type: str | None, timeout: float
     ) -> tuple[int, bytes]:

@@ -84,7 +84,8 @@ A session on the remote engine can also build modules there (op `build` of the s
 `FileSessionPool.remote_build` in Python). It takes the target modules and a commit of the
 project's public repository. The server checks that commit out in its own clone of `origin`,
 writes the files you changed, runs `lake build`, and sends back the outputs that the project's
-cache does not have. They go into your Lake cache with `lake cache unstage`, so your own
+cache does not have. Modules your machine compiled since the session started are sent along, so
+the server does not compile them again. They go into your Lake cache with `lake cache unstage`, so your own
 `lake build` restores them. That build is still the one to trust: it compiles whatever
 the server did not deliver, and it prints the errors.
 

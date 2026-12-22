@@ -121,6 +121,34 @@ class RemoteBuild(unittest.TestCase):
         res = self.pool.remote_build(["+P.New", "+P.Old"], self.base)
         self.assertEqual((res["ok"], res.get("rc")), (True, 0), res)
 
+    def test_what_this_machine_compiled_is_not_compiled_again_there(self) -> None:
+        (self.root / "P" / "A.lean").write_text("module\npublic def a := 5\n")
+        (self.root / "P" / "New.lean").write_text("import P.B\ntheorem t : b = b := rfl\n")
+        self.assertIn("Built P.B", self.lake("+P.A", "+P.B")[1])
+        res = self.pool.remote_build(["+P.A", "+P.B", "+P.New"], self.base)
+        self.assertEqual((res.get("rc"), res.get("sent"), res.get("built"), res.get("installed")), (0, 2, 1, 1), res)
+        rc, out = self.lake("+P.A", "+P.B", "+P.New")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Built P.", out)
+        # What the server compiled is not sent back to it, nor is anything from before the session.
+        self.assertIsNone(remote_build.compiled_here(self.root, time.time() + 60))
+        with tarfile.open(fileobj=io.BytesIO(remote_build.compiled_here(self.root, 0.0) or b"")) as tar:
+            rows = tar.extractfile("outputs.jsonl").read().decode().splitlines()  # type: ignore[union-attr]
+        self.assertEqual(len(rows), 3)  # the version, P.A and P.B
+
+    def test_a_changed_module_is_compiled_there_even_when_an_old_one_was_sent(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        self.lake("+P.A", "+P.B")
+        (self.root / "P" / "A.lean").write_text("def a := 6\n")
+        res = self.pool.remote_build(["+P.A", "+P.B"], self.base)
+        self.assertEqual((res.get("rc"), res.get("built"), res.get("installed")), (0, 2, 2), res)
+
+    def test_compiled_modules_that_cannot_be_used_are_left_out(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        with mock.patch.object(remote_build, "compiled_here", return_value=b"not an archive"):
+            res = self.pool.remote_build(["+P.A"], self.base)
+        self.assertEqual((res.get("rc"), res.get("sent"), res.get("built")), (0, 0, 1), res)
+
     def test_what_compiled_comes_back_when_a_module_fails(self) -> None:
         (self.root / "P" / "A.lean").write_text("def a := 5\n")
         (self.root / "P" / "Bad.lean").write_text("import P.B\ntheorem t : b = 7 := rfl\n")

@@ -1310,6 +1310,10 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                     self._send_json(200, {"ok": True, "stored": stored})
                     return
 
+                if path == remote_build.COMPILED_PATH:
+                    self._send_json(200, hub.builds.compiled(self._read_body(remote_build.MAX_COMPILED_BYTES)))
+                    return
+
                 if ctype != "application/json":
                     self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
                     return

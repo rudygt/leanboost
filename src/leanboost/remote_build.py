@@ -3,7 +3,8 @@
 The server keeps a clone of the project's public repository. For a build it checks out the client's base commit, writes
 the files the client changed, and runs `lake build` with the dependencies of the project's manifest. The client gets
 back the outputs its project's public Lake cache does not have, one small archive a module, and puts them in its own
-Lake cache. Its own `lake build` then restores them instead of compiling: Lake finds outputs by the hash of a module's
+Lake cache. Its own `lake build` then restores them instead of compiling. In the other direction the client first sends
+the modules it has compiled itself, so that neither machine repeats the other's work. Lake finds outputs by the hash of a module's
 inputs, so a file that differs between the two machines is compiled on the client, and the verdict is always the
 client's."""
 
@@ -34,6 +35,7 @@ START_PATH = "/api/v1/build/start"
 STATUS_PATH = "/api/v1/build/status"
 OUTPUTS_PATH = "/api/v1/build/outputs"
 CANCEL_PATH = "/api/v1/build/cancel"
+COMPILED_PATH = "/api/v1/build/compiled"
 
 MAX_MIB = int(setting("LEANBOOST_REMOTE_BUILD_MAX_MIB", "30720") or 30720)
 CLIENT_GONE_S = 90.0  # a build whose client stopped asking for it is stopped
@@ -46,6 +48,9 @@ _URL = re.compile(r"(?:https|file)://[^\s@]+")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _MODULE = re.compile(r"\+?[^\s\-+/][^\s/]*")
 _ARCHIVE = re.compile(r"[0-9a-f]{16}\.ltar")
+_OUTPUT = re.compile(r"[0-9a-f]{16}\.[a-z]+(?:\.[a-z]+)*")
+_MAP_VERSION = '"2026-03-17"'  # the first line of Lake's input-to-output maps; another version is a warning there
+MAX_COMPILED_BYTES = 128 * 1024 * 1024
 _ROW = re.compile(r'^\["([0-9a-f]{16})","([0-9a-f]{16}\.ltar)"\]\s*$')
 _LIBC = ctypes.CDLL(None) if os.name == "posix" else None
 
@@ -66,6 +71,23 @@ def _safe_path(name: str) -> str:
     if not name or name.startswith("/") or "\0" in name or any(p in ("", ".", "..") for p in parts) or parts[0] in (".git", ".lake"):
         raise ValueError(f"not a source path of the project: {name!r}")
     return name
+
+
+def _output_names(outputs: Any) -> list[str]:
+    """The files in a module's `outputs`, as a Lake trace or map lists them."""
+    if isinstance(outputs, str):
+        return [outputs]
+    if isinstance(outputs, (list, dict)):
+        return [n for o in (outputs.values() if isinstance(outputs, dict) else outputs) for n in _output_names(o)]
+    return []
+
+
+def _unpack(data: bytes, into: Path, name_ok: Callable[[str], Any]) -> None:
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        for entry in tar:
+            if not entry.isfile() or not (entry.name == "outputs.jsonl" or name_ok(entry.name)):
+                raise BuildError(f"unexpected file in the build's outputs: {entry.name!r}")
+            (into / entry.name).write_bytes(tar.extractfile(entry).read())  # type: ignore[union-attr]
 
 
 # ---- server
@@ -134,10 +156,18 @@ class Builds:
         self.manifests = manifests
         self._lock = threading.Lock()
         self._job: _Job | None = None
+        self._compiled: tuple[str, bytes] | None = None  # sent ahead of the build that names it
 
     def busy(self) -> bool:
         job = self._job
         return job is not None and not job.done.is_set()
+
+    def compiled(self, data: bytes) -> dict[str, Any]:
+        """Keep the modules a client compiled for the build it starts next."""
+        key = hashlib.sha256(data).hexdigest()
+        with self._lock:
+            self._compiled = (key, data)
+        return {"ok": True, "compiled": key}
 
     def start(self, req: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         url, base = str(req.get("url") or ""), str(req.get("base") or "")
@@ -154,7 +184,9 @@ class Builds:
                 return 409, {"ok": False, "error": "another build is running"}
             self.root.mkdir(parents=True, exist_ok=True)
             job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
-            job = self._job = _Job(job_id, {**req, "url": url, "base": base, "targets": targets, "files": files},
+            sent, self._compiled = self._compiled, None
+            compiled = sent[1] if sent and sent[0] == req.get("compiled") else None
+            job = self._job = _Job(job_id, {**req, "compiled": compiled, "url": url, "base": base, "targets": targets, "files": files},
                                    self.root / "build.log")
             threading.Thread(target=self._run, args=(job,), name="remote-build", daemon=True).start()
         return 200, {"ok": True, "id": job_id}
@@ -261,6 +293,7 @@ class Builds:
         lake = str(sysroot / "bin" / "lake")
         if cache := req.get("cache"):
             self._cache_maps(job, lake, cache, src, ws, env)
+        sent = self._take_compiled(job, lake, src, env)
         job.phase = "building"
         mapping = ws / "outputs.jsonl"
         mapping.unlink(missing_ok=True)
@@ -273,7 +306,8 @@ class Builds:
             "rc": rc,
             "build_seconds": round(time.monotonic() - began, 1),
             "built": len(re.findall(r"^. \[\d+/\d+\] Built ", log, re.MULTILINE)),
-            "modules": self._pack(mapping, lake_dir),
+            "modules": self._pack(mapping, lake_dir, sent),
+            "taken": len(sent),
             **({"log": log[-4000:]} if rc else {}),
         }
 
@@ -320,11 +354,29 @@ class Builds:
                             "--max-revs=100"], cwd=src, env=env)
         have.write_text(want, encoding="utf-8")
 
-    def _pack(self, mapping: Path, lake_dir: Path) -> int:
-        """The outputs the project's cache does not have, as `lake cache unstage` reads them, in `outputs.tar`."""
+    def _take_compiled(self, job: _Job, lake: str, src: Path, env: dict[str, str]) -> set[str]:
+        """Put the modules the client compiled into the Lake cache here; the hashes of their inputs. A build without
+        them is only slower, so what cannot be used is left out."""
+        data = job.req.pop("compiled", None)
+        if not data:
+            return set()
+        with tempfile.TemporaryDirectory(prefix="compiled-", dir=self.root) as tmp:
+            try:
+                _unpack(data, Path(tmp), _OUTPUT.fullmatch)
+                self._command(job, [lake, "cache", "unstage", tmp], cwd=src, env=env)
+                return {json.loads(row)[0] for row in (Path(tmp) / "outputs.jsonl").read_text(encoding="utf-8").splitlines()[1:]}
+            except (BuildError, OSError, ValueError, EOFError, tarfile.TarError) as exc:
+                if job.cancelled.is_set():
+                    raise
+                with job.log.open("a", encoding="utf-8") as log:
+                    log.write(f"the client's compiled modules are not used: {exc}\n")
+                return set()
+
+    def _pack(self, mapping: Path, lake_dir: Path, sent: set[str]) -> int:
+        """The outputs neither the project's cache nor the client (`sent`) has, as `lake cache unstage` reads them, in `outputs.tar`."""
         if not mapping.is_file():
             return 0
-        published: set[str] = set()
+        published = set(sent)
         for path in (lake_dir / "revisions").rglob("*.jsonl"):
             published.update(re.findall(r'^\["([0-9a-f]{16})"', path.read_text(encoding="utf-8"), re.MULTILINE))
         header, *rows = mapping.read_text(encoding="utf-8").splitlines()
@@ -412,14 +464,71 @@ def build_request(root: Path, targets: list[str], base: str) -> dict[str, Any]:
     }
 
 
+def compiled_here(root: Path, since: float) -> bytes | None:
+    """The modules of the project this machine compiled after `since` and its public cache does not have, as `lake cache unstage` reads
+    them. Lake writes a module's trace after all its outputs, so one with a trace is complete."""
+    lib, ir = root / ".lake" / "build" / "lib" / "lean", root / ".lake" / "build" / "ir"
+    published: set[str] = set()
+    if cache := os.environ.get("LAKE_CACHE_DIR"):
+        for path in (Path(cache) / "revisions").rglob("*.jsonl"):
+            with contextlib.suppress(OSError):
+                published.update(re.findall(r'^\["([0-9a-f]{16})"', path.read_text(encoding="utf-8"), re.MULTILINE))
+    rows: list[str] = []
+    files: dict[str, Path] = {}
+    size = 0
+    for trace in _newest_traces(lib, since):
+        try:
+            info = json.loads(trace.read_text(encoding="utf-8"))
+            key, outputs = info["depHash"], info["outputs"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        # A trace without a log is of a module that was unpacked, not compiled.
+        if not info.get("log") or not re.fullmatch(r"[0-9a-f]{16}", str(key)) or key in published:
+            continue
+        stem = trace.relative_to(lib).with_suffix("")
+        found: dict[str, Path] = {}
+        for name in _output_names(outputs):
+            if not _OUTPUT.fullmatch(name):
+                break
+            ext = name.split(".", 1)[1]
+            path = next((p for d in (lib, ir) if (p := d / f"{stem}.{ext}").is_file()), None)
+            if path is None:
+                break
+            found[name] = path
+        else:
+            size += sum(p.stat().st_size for p in found.values())
+            if size > MAX_COMPILED_BYTES:
+                break
+            files.update(found)
+            rows.append(json.dumps([key, outputs], separators=(",", ":")))
+    if not rows:
+        return None
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tar:
+        text = "\n".join([_MAP_VERSION, *rows]).encode("utf-8") + b"\n"
+        entry = tarfile.TarInfo("outputs.jsonl")
+        entry.size = len(text)
+        tar.addfile(entry, io.BytesIO(text))
+        for name, path in files.items():
+            tar.add(path.resolve(), arcname=name)
+    return buf.getvalue()
+
+
+def _newest_traces(lib: Path, since: float) -> list[Path]:
+    """The traces under `lib` written after `since`, the last one first."""
+    found = []
+    for folder, _, names in os.walk(lib):
+        for name in names:
+            if name.endswith(".trace"):
+                with contextlib.suppress(OSError):
+                    found.append((os.stat(os.path.join(folder, name)).st_mtime, os.path.join(folder, name)))
+    return [Path(p) for t, p in sorted(found, reverse=True) if t >= since]
+
+
 def install(data: bytes, root: Path, lake: str) -> int:
     """Put a build's outputs into this machine's Lake cache; how many modules."""
     with tempfile.TemporaryDirectory(prefix="leanboost-build-") as tmp:
-        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-            for entry in tar:
-                if not entry.isfile() or not (entry.name == "outputs.jsonl" or _ARCHIVE.fullmatch(entry.name)):
-                    raise BuildError(f"unexpected file in the build's outputs: {entry.name!r}")
-                (Path(tmp) / entry.name).write_bytes(tar.extractfile(entry).read())  # type: ignore[union-attr]
+        _unpack(data, Path(tmp), _ARCHIVE.fullmatch)
         res = subprocess.run([lake, "cache", "unstage", tmp], cwd=root, capture_output=True, text=True, check=False)
         if res.returncode:
             raise BuildError(f"lake cache unstage: {(res.stderr or res.stdout).strip()[-400:]}")
@@ -427,7 +536,7 @@ def install(data: bytes, root: Path, lake: str) -> int:
 
 
 def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, lake: str, timeout: float,
-                 note: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
+                 since: float = 0.0, note: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
     """Build `targets` on the server and install the outputs here. Raises `BuildError` when that cannot be done."""
     deadline = time.monotonic() + timeout
 
@@ -437,7 +546,15 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
             raise BuildError(str(res.get("error") or f"the server answered {code}"))
         return res
 
-    job = ask(START_PATH, build_request(root, targets, base))["id"]
+    request = build_request(root, targets, base)
+    try:
+        if data := compiled_here(root, since):
+            code, raw = transport.send_bytes(COMPILED_PATH, data, timeout=600.0)
+            if code == 200:
+                request["compiled"] = json.loads(raw)["compiled"]
+    except (OSError, ValueError, KeyError) as exc:
+        note(f"remote build: the modules compiled here could not be sent ({exc})")
+    job = ask(START_PATH, request)["id"]
     finished = False
     try:
         phase = ""
@@ -463,5 +580,5 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
         if code != 200:
             raise BuildError(f"the server answered {code} for the build's outputs")
         installed = install(data, root, lake)
-    return {"ok": True, "rc": res["rc"], "built": res["built"], "installed": installed, "seconds": res["seconds"],
+    return {"ok": True, "rc": res["rc"], "built": res["built"], "installed": installed, "sent": res.get("taken", 0), "seconds": res["seconds"],
             **({"log": res["log"]} if res.get("log") else {})}
