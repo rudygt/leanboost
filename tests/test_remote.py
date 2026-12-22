@@ -745,6 +745,19 @@ class TestRemoteHardening(unittest.TestCase):
             with patch("leanboost.firecracker_engine.shutil.disk_usage", return_value=SimpleNamespace(total=100, free=0)):
                 self.assertEqual((engine.prune_context_snapshots(keep=engine.snaps_dir / "ctx-d"), left()), (2, "d"))
 
+    def test_a_file_list_is_kept_only_under_its_own_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hub = RemoteSessionHub(Path(td) / "state", engine=UnixSocketEngine())
+            self.addCleanup(hub.close)
+            files = [{"path": "Pkg/A.olean", "sha256": "0" * 64}]
+            key = hashlib.sha256(json.dumps(files).encode("utf-8")).hexdigest()
+            self.assertIsNone(hub._env_files({"env_key": key}))
+            with self.assertRaises(ValueError):
+                hub._env_files({"env_key": key, "env_files": []})
+            self.assertIsNone(hub._env_files({"env_key": key}))
+            self.assertEqual(hub._env_files({"env_key": key, "env_files": files}), files)
+            self.assertEqual(hub._env_files({"env_key": key}), files)
+
     def test_shutdown_kills_a_vm_that_is_still_loading_imports(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             engine = FirecrackerEngine(work_dir=Path(td) / "fc")
