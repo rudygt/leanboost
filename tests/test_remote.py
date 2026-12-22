@@ -245,9 +245,10 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
                 client.kill()
                 client.wait()
             deadline = time.monotonic() + 5
-            while Path(f"/proc/{pid}").exists() and ") Z " not in Path(f"/proc/{pid}/stat").read_text():
-                self.assertLess(time.monotonic(), deadline, "the tunnel outlived its client")
-                time.sleep(0.02)
+            with contextlib.suppress(OSError):  # reading the status of a process that is gone
+                while ") Z " not in Path(f"/proc/{pid}/stat").read_text():
+                    self.assertLess(time.monotonic(), deadline, "the tunnel outlived its client")
+                    time.sleep(0.02)
 
     def test_remote_daemon_build_replaces_daemon_when_explicit_engine_differs(self) -> None:
         fake_health = {"ok": True, "build": BUILD_ID, "engine": "unix_socket"}
