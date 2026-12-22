@@ -15,8 +15,8 @@ The Python `Client` API is new in 0.6.0. Install it into your application's own 
 environment:
 
 ```sh
-uv add "leanboost @ git+https://github.com/rudygt/leanboost@v0.9.1"
-# or: pip install "git+https://github.com/rudygt/leanboost@v0.9.1"
+uv add "leanboost @ git+https://github.com/rudygt/leanboost@v0.10.0"
+# or: pip install "git+https://github.com/rudygt/leanboost@v0.10.0"
 
 # From a local checkout:
 uv add --editable /path/to/leanboost
