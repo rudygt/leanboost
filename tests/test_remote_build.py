@@ -1,0 +1,159 @@
+"""`lake build` on the remote server: the outputs land in the client's Lake cache, and its own build restores them."""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from leanboost import remote_build
+from leanboost.remote_engine import RemoteEngine
+from leanboost.remote_server import RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
+from leanboost.session import FileSessionPool
+from leanboost.toolchain import find_lean_sysroot
+
+SYSROOT = find_lean_sysroot(None)
+LAKE = str(SYSROOT / "bin" / "lake")
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=root, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class Pure(unittest.TestCase):
+    def test_the_url_sent_has_no_credentials(self) -> None:
+        for url in ("https://user:secret@example.org/a/b.git", "git@example.org:a/b.git", "ssh://git@example.org/a/b.git",
+                    "https://example.org/a/b.git?token=secret"):
+            self.assertEqual(remote_build.public_url(url), "https://example.org/a/b.git")
+        with self.assertRaises(remote_build.BuildError):
+            remote_build.public_url("/srv/project")
+
+    def test_the_cache_of_a_project_from_its_artifact_url(self) -> None:
+        self.assertEqual(remote_build.cache_endpoints("https://c.example.org/x/artifacts/Own/Repo/"),
+                         {"artifacts": "https://c.example.org/x/artifacts", "revisions": "https://c.example.org/x/revisions",
+                          "repo": "Own/Repo"})
+        self.assertIsNone(remote_build.cache_endpoints("https://c.example.org/Own/Repo"))
+
+    def test_only_source_paths_are_written(self) -> None:
+        for bad in ("/etc/x", "../x", "a/../../x", ".git/hooks/post-checkout", ".lake/build/x", "a//b", ""):
+            with self.assertRaises(ValueError):
+                remote_build._safe_path(bad)
+        self.assertEqual(remote_build._safe_path("A/B.lean"), "A/B.lean")
+
+    def test_outputs_with_another_file_are_refused(self) -> None:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            entry = tarfile.TarInfo("../evil")
+            entry.size = 1
+            tar.addfile(entry, io.BytesIO(b"x"))
+        with self.assertRaises(remote_build.BuildError):
+            remote_build.install(buf.getvalue(), Path("/"), "/nonexistent/lake")
+
+
+class RemoteBuild(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="lb-rb-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        origin = self.tmp / "origin"
+        (origin / "P").mkdir(parents=True)
+        (origin / "lakefile.toml").write_text('name = "P"\ndefaultTargets = ["P"]\nplatformIndependent = true\n\n'
+                                              '[[lean_lib]]\nname = "P"\nglobs = ["P.*"]\n')
+        (origin / "lean-toolchain").write_text(f"{SYSROOT}\n")
+        (origin / ".gitignore").write_text("/.lake\n/lake-manifest.json\n")
+        (origin / "P" / "A.lean").write_text("def a := 1\n")
+        (origin / "P" / "B.lean").write_text("import P.A\ndef b := a + 1\n")
+        (origin / "P" / "Old.lean").write_text("def old := 0\n")
+        git(origin, "init", "-q", "-b", "main")
+        git(origin, "config", "uploadpack.allowFilter", "true")
+        git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        git(origin, "add", ".")
+        git(origin, "commit", "-qm", "base")
+        self.root = self.tmp / "client"
+        subprocess.run(["git", "clone", "-q", f"file://{origin}", str(self.root)], check=True)
+        self.origin, self.base = origin, git(origin, "rev-parse", "HEAD")
+        env = mock.patch.dict(os.environ, {"LAKE_CACHE_DIR": str(self.tmp / "client-lake"), "LEANBOOST_REMOTE_ARTIFACTS": "",
+                                           "PATH": f"{SYSROOT / 'bin'}:{os.environ['PATH']}"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("LAKE_ARTIFACT_CACHE", None)
+        self.hub = RemoteSessionHub(self.tmp / "server", engine_mode="local")
+        self.addCleanup(self.hub.close)
+        resolve = mock.patch.object(self.hub.manifests, "resolve_sysroot", return_value=SYSROOT)
+        resolve.start()
+        self.addCleanup(resolve.stop)
+        sock = self.tmp / "s.sock"
+        srv = ThreadingUnixHTTPServer(str(sock), make_handler(self.hub, [0.0], threading.Event()))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.pool = FileSessionPool(root=self.root, engine=RemoteEngine(f"unix://{sock}"))
+        self.addCleanup(self.pool.close)
+
+    def lake(self, *targets: str) -> tuple[int, str]:
+        res = subprocess.run([LAKE, "build", "--iofail", *targets], cwd=self.root, capture_output=True, text=True, check=False)
+        return res.returncode, res.stdout + res.stderr
+
+    def test_a_changed_checkout_is_built_there_and_restored_here(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        (self.root / "P" / "New.lean").write_text("import P.B\ntheorem t : b = 6 := rfl\n")
+        (self.root / "P" / "Old.lean").unlink()
+        res = self.pool.remote_build(["+P.A", "+P.B", "+P.New"], self.base)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["rc"], res["built"], res["installed"]), (0, 3, 3), res)
+        rc, out = self.lake("+P.A", "+P.B", "+P.New")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Built P.", out)
+        (self.root / "P" / "New.lean").write_text("import P.B\ntheorem u : b = 6 := rfl\n")
+        self.assertIn("Built P.New", self.lake("+P.New")[1])  # what a module compiled here looks like
+        # The next build has its own files, not the last one's.
+        git(self.root, "checkout", "-q", "--", ".")
+        (self.root / "P" / "New.lean").write_text("import P.B\ntheorem t : b = 2 := rfl\n")
+        res = self.pool.remote_build(["+P.New", "+P.Old"], self.base)
+        self.assertEqual((res["ok"], res.get("rc")), (True, 0), res)
+
+    def test_what_compiled_comes_back_when_a_module_fails(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        (self.root / "P" / "Bad.lean").write_text("import P.B\ntheorem t : b = 7 := rfl\n")
+        res = self.pool.remote_build(["+P.A", "+P.B", "+P.Bad"], self.base)
+        self.assertTrue(res["ok"], res)
+        self.assertNotEqual(res["rc"], 0)
+        self.assertEqual(res["installed"], 2, res)
+        self.assertIn("P.Bad", res["log"])
+        rc, out = self.lake("+P.A", "+P.B", "+P.Bad")
+        self.assertNotEqual(rc, 0)  # the client's own verdict, with Lean's message
+        self.assertIn("Bad.lean:2:", out)
+        self.assertNotIn("Built P.B", out)
+
+    def test_a_build_nobody_waits_for_is_stopped(self) -> None:
+        (self.root / "P" / "Slow.lean").write_text("#eval IO.sleep 60000\n")
+        req = remote_build.build_request(self.root, ["+P.Slow"], self.base)
+        with mock.patch.object(remote_build, "CLIENT_GONE_S", 3.0):
+            code, _ = self.hub.builds.start(req)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.hub.builds.start(req)[0], 409)
+            job = self.hub.builds._job
+            began = time.monotonic()
+            self.assertTrue(job.done.wait(30.0))
+            self.assertLess(time.monotonic() - began, 25.0)
+        self.assertIn("client is gone", job.result["error"])
+        self.assertFalse(self.hub.is_busy())
+
+    def test_a_build_stops_before_memory_runs_out(self) -> None:
+        (self.root / "P" / "Slow.lean").write_text("#eval IO.sleep 60000\n")
+        with mock.patch.object(remote_build, "memory_used", return_value=0.97):
+            res = self.pool.remote_build(["+P.Slow"], self.base)
+        self.assertFalse(res["ok"])
+        self.assertIn("memory", res["error"])
+
+    def test_a_session_without_a_server_says_so(self) -> None:
+        self.pool.engine = mock.Mock(spec=["close"])
+        self.assertIn("no remote server", self.pool.remote_build(["+P.A"], self.base)["error"])

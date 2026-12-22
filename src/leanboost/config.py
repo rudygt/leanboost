@@ -35,6 +35,7 @@ SETTINGS: dict[str, tuple[str, ...]] = {
     "LEANBOOST_REMOTE_BACKEND": ("remote", "backend"),
     "LEANBOOST_REMOTE_ARTIFACTS": ("remote", "artifacts"),
     "LEANBOOST_REMOTE_CAS_MAX_MIB": ("server", "cache_mib"),
+    "LEANBOOST_REMOTE_BUILD_MAX_MIB": ("server", "build_mib"),
     "LEANBOOST_REMOTE_IDLE": ("server", "idle"),
 }
 

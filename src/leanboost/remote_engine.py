@@ -364,6 +364,16 @@ class RemoteTransport:
         content_type: str | None = None,
         timeout: float = 60.0,
     ) -> tuple[int, dict[str, Any]]:
+        status, data = self._request(method, path, raw, content_type=content_type, timeout=timeout)
+        return status, json.loads(data.decode("utf-8"))
+
+    def request_bytes(self, method: str, path: str, body: dict[str, Any], *, timeout: float = 60.0) -> tuple[int, bytes]:
+        """A JSON request whose reply is not JSON."""
+        return self._request(method, path, json.dumps(body).encode("utf-8"), content_type="application/json", timeout=timeout)
+
+    def _request(
+        self, method: str, path: str, raw: bytes | None, *, content_type: str | None, timeout: float
+    ) -> tuple[int, bytes]:
         last_exc: Exception | None = None
         for attempt in range(2):
             sock_path = self.ensure_connected()
@@ -376,8 +386,7 @@ class RemoteTransport:
             try:
                 conn.request(method, path, body=raw, headers=headers)
                 resp = conn.getresponse()
-                resp_bytes = resp.read()
-                return resp.status, json.loads(resp_bytes.decode("utf-8"))
+                return resp.status, resp.read()
             except TimeoutError:
                 # Never retry or tear down the shared SSH tunnel on a slow request timeout.
                 raise

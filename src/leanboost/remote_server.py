@@ -38,7 +38,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
-from . import artifacts
+from . import artifacts, remote_build
 from .config import setting
 from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
@@ -701,6 +701,7 @@ class RemoteSessionHub:
         self.engine = engine or select_backend_engine(engine_mode, fc_dir=self.state_dir / "firecracker")
         self.cas = CASStore(self.state_dir)
         self.manifests = ManifestStore(self.state_dir, default_project=default_project)
+        self.builds = remote_build.Builds(self.state_dir / "builds", self.manifests)
         self._pool = WorkerPool(
             max_open=max_open or (6 if self.engine.name == "firecracker" else 2),
             replicas=replicas or DEFAULT_REPLICAS,
@@ -732,7 +733,7 @@ class RemoteSessionHub:
     def is_busy(self) -> bool:
         with self._inflight_lock:
             busy = self._inflight_active > 0 or self._manifest_ops > 0
-        return busy or bool(self.manifests.building_ids())
+        return busy or bool(self.manifests.building_ids()) or self.builds.busy()
 
     def remember_text(self, text: str) -> str:
         sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -1179,6 +1180,7 @@ class RemoteSessionHub:
 
     def close(self) -> None:
         self._executor.shutdown(wait=False)
+        self.builds.close()
         if interrupt := getattr(self.engine, "interrupt", None):
             interrupt()
         self._pool.close()
@@ -1328,6 +1330,24 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                     got = hub.cas.fetch(str(body.get("url") or ""), list(body.get("archives") or []),
                                         sysroot / "bin" / "leantar")
                     self._send_json(200, {"ok": True, "stored": got})
+                    return
+                if path == remote_build.START_PATH:
+                    code, res = hub.builds.start(body)
+                    self._send_json(code, res)
+                    return
+                if path == remote_build.STATUS_PATH:
+                    self._send_json(200, hub.builds.status(str(body.get("id")), float(body.get("wait") or 0.0)))
+                    return
+                if path == remote_build.CANCEL_PATH:
+                    self._send_json(200, hub.builds.cancel(str(body.get("id"))))
+                    return
+                if path == remote_build.OUTPUTS_PATH:
+                    data = hub.builds.outputs(str(body.get("id")))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 if path == "/api/v1/manifests/ensure":
                     with hub.track_manifest_op():

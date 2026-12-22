@@ -66,6 +66,35 @@ forwarded or local. For dry-run
 overlays on an existing socket, run a server version that supports overlays. Older servers
 reject overlay requests and can still serve regular disk checks.
 
+### Projects with a Lake cache
+
+When your project's CI publishes its outputs with `lake cache put`, the server can download them
+instead of getting them from you, which helps on a slow uplink:
+
+```sh
+export LEANBOOST_REMOTE_ARTIFACTS=https://cache.example.org/artifacts/owner/repo
+```
+
+leanboost finds a module's archive through the revision maps that `lake cache get` left on your
+machine. The server keeps only files whose SHA-256 you asked for; you upload the rest.
+
+### `lake build` on the server
+
+A session on the remote engine can also build modules there (op `build` of the session daemon,
+`FileSessionPool.remote_build` in Python). It takes the target modules and a commit of the
+project's public repository. The server checks that commit out in its own clone of `origin`,
+writes the files you changed, runs `lake build`, and sends back the outputs that the project's
+cache does not have. They go into your Lake cache with `lake cache unstage`, so your own
+`lake build` restores them. That build is still the one to trust: it compiles whatever
+the server did not deliver, and it prints the errors.
+
+- `origin` must be readable without a login. A user name or token in its URL is not sent.
+- Run `remote setup` first: a build does not fetch the project's dependencies.
+- One build runs at a time. It stops when its client is gone for 90 seconds, or when 90 % of the
+  server's memory is in use.
+- Set `LEANBOOST_REMOTE_ARTIFACTS` for a large project; without it the server compiles every
+  module the targets import.
+
 ### Manage the server
 
 ```sh
@@ -160,6 +189,12 @@ engine = "remote"
 target = "my-server"              # LEANBOOST_REMOTE
 ssh = "ssh -i ~/.ssh/my-key"      # LEANBOOST_REMOTE_SSH
 backend = "auto"                  # LEANBOOST_REMOTE_BACKEND
+artifacts = "https://..."         # LEANBOOST_REMOTE_ARTIFACTS
+
+[server]                          # on the server; numbers are quoted too
+cache_mib = "4096"                # LEANBOOST_REMOTE_CAS_MAX_MIB
+build_mib = "30720"               # LEANBOOST_REMOTE_BUILD_MAX_MIB
+idle = "3600"                     # LEANBOOST_REMOTE_IDLE
 ```
 
 Each key stands in for the variable next to it; a variable that is set and not empty wins.
@@ -167,7 +202,7 @@ Tokens are never read from the file: keep `LEANBOOST_REMOTE_TOKEN` in the enviro
 
 ## Variables
 
-Client (each of the first four can also come from the [config file](#config-file)):
+Client (each of the first five can also come from the [config file](#config-file)):
 
 | Variable | Effect |
 |---|---|
@@ -175,6 +210,7 @@ Client (each of the first four can also come from the [config file](#config-file
 | `LEANBOOST_REMOTE` | SSH target, or `unix:///path/to/server.sock`, for `remote` |
 | `LEANBOOST_REMOTE_SSH` | SSH command and flags for `remote` (for example `ssh -i /path/to/key`) |
 | `LEANBOOST_REMOTE_BACKEND` | how the server runs workers: `auto` (default), `firecracker`, `local` or `unix_socket` |
+| `LEANBOOST_REMOTE_ARTIFACTS` | the project's public Lake cache, `<base>/artifacts/<owner>/<repo>`, for the server to download from |
 | `LEANBOOST_REMOTE_TOKEN` | bearer token sent to the server (`LEAN_SERVER_API_KEY` also works) |
 
 Server (read from the server's environment):
@@ -187,6 +223,8 @@ Server (read from the server's environment):
 | `LEANBOOST_REMOTE_MEMORY_PERCENT` | share of the server's memory its workers may hold together (default 65) |
 | `LEANBOOST_REPLICAS`, `LEANBOOST_MAX_FILES` | workers per set of imports and files each worker keeps checkpoints for, as for local workers ([Configuration](configuration.md)) |
 | `LEANBOOST_REMOTE_CAS_MAX_MIB` | disk cap for uploaded `.olean` files, least recently used dropped first (default 4096) |
+| `LEANBOOST_REMOTE_BUILD_MAX_MIB` | disk cap for the server's clone and Lake cache of a project; past it, the cache and build outputs are deleted after a build (default 30720) |
+| `LEANBOOST_FC_MIN_FREE_PERCENT` | Firecracker snapshots are dropped while less of the disk is free (default 15) |
 
 Firecracker:
 
