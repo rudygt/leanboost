@@ -18,11 +18,18 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 from leanboost.engine import WorkerSpec
-from leanboost.firecracker_engine import UnixHTTPConnection, UnixSocketEngine, merge_diff_sparse
+from leanboost.firecracker_engine import (
+    FirecrackerEngine,
+    UnixHTTPConnection,
+    UnixSocketEngine,
+    _Builder,
+    merge_diff_sparse,
+)
 from leanboost.remote_engine import RemoteEngine, RemoteTransport, _pack_cas_upload, collect_project_cone
 from leanboost.remote_server import (
     CASStore,
@@ -659,6 +666,43 @@ class TestRemoteHardening(unittest.TestCase):
             self.assertEqual(missing, ["Foo.Bar"])
             pool.close()
             self.assertEqual(closed, [True])
+
+    def test_snapshots_are_evicted_oldest_first_while_the_disk_is_low(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            engine = FirecrackerEngine(work_dir=Path(td) / "fc", max_ctx_snaps=4)
+            for age, name in enumerate("abcde"):  # `a` is the newest
+                d = engine.snaps_dir / f"ctx-{name}"
+                d.mkdir()
+                (d / "ready.json").write_text("{}")
+                os.utime(d / "ready.json", (1000 - age, 1000 - age))
+
+            def left() -> str:
+                return "".join(sorted(p.name[-1] for p in engine.snaps_dir.glob("ctx-*")))
+
+            def usage(_: Any) -> Any:  # each snapshot takes a quarter of the disk
+                return SimpleNamespace(total=100, free=100 - 25 * len(left()))
+
+            with patch("leanboost.firecracker_engine.shutil.disk_usage", return_value=SimpleNamespace(total=100, free=50)):
+                self.assertEqual((engine.prune_context_snapshots(), left()), (1, "abcd"))
+            with patch("leanboost.firecracker_engine.shutil.disk_usage", side_effect=usage):
+                self.assertEqual((engine.prune_context_snapshots(keep=engine.snaps_dir / "ctx-d"), left()), (1, "abd"))
+            with patch("leanboost.firecracker_engine.shutil.disk_usage", return_value=SimpleNamespace(total=100, free=0)):
+                self.assertEqual((engine.prune_context_snapshots(keep=engine.snaps_dir / "ctx-d"), left()), (2, "d"))
+
+    def test_shutdown_kills_a_vm_that_is_still_loading_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            engine = FirecrackerEngine(work_dir=Path(td) / "fc")
+            hub = RemoteSessionHub(Path(td) / "state", engine=engine)
+            tmp = Path(td) / "vm"
+            tmp.mkdir()
+            builder = _Builder(tmp, tmp, False)
+            builder.proc = subprocess.Popen(["sleep", "60"])
+            self.addCleanup(builder.kill)
+            engine._booting.add(builder)
+            t0 = time.monotonic()
+            hub.close()
+            self.assertIsNotNone(builder.proc.wait(timeout=5))
+            self.assertLess(time.monotonic() - t0, 5)
 
     def test_lazy_firecracker_worker_answers_from_builder_then_moves_to_clone(self) -> None:
         from leanboost import firecracker_engine as fe
