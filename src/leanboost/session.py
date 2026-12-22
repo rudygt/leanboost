@@ -1862,6 +1862,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--no-fix", dest="fix", action="store_false")
     p_check.add_argument("--no-start", action="store_true",
                          help="use only a running session daemon; exit 3 if there is none")
+    p_check.add_argument("--try-command", metavar="CMD", default=None,
+                         help="After a failed proof, print a line that tries tactics there: CMD FILE THEOREM 'TACTIC' ...")
     p_check.add_argument("--warning-as-error", action="store_true",
                          help="exit 1 when a file has a warning, as `lean -DwarningAsError=true` does")
     _add_overlay_args(p_check)

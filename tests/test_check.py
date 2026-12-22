@@ -119,6 +119,82 @@ class TestCheckCommand(unittest.TestCase):
         self.assertTrue(any(n["message"].startswith("starting a local worker for ") for n in notes), notes)
 
 
+HINTS = """namespace N
+/-- Not a proof: `theorem no : sorry`. -/
+theorem rewrites (a b : Nat) (h : a = b) : b = a := by
+  rw [Nat.add_comm]
+
+theorem primed' (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
+  constructor
+  · exact hp
+  · skip
+
+theorem fine : 1 = 1 := rfl
+
+theorem holds (a : Nat) : a + 0 = a := by
+  sorry
+
+theorem wrongName (a : Nat) : a = a := by
+  exact Nat.no_such_name a
+end N
+
+theorem M.rewrites : 1 + 1 = 2 := rfl
+"""
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestTryHints(unittest.TestCase):
+    """A failed proof is followed by the command that tries tactics there, and that command goes there."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-hints-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = self.tmp / "proj"
+        (self.root / ".lake").mkdir(parents=True)
+        (self.root / "lean-toolchain").write_text(f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n")
+        self.addCleanup(stop_daemon, self.tmp / "session")
+
+    def run_main(self, *args: str) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(out):
+            session_main([args[0], str(self.root / "H.lean"), *args[1:], "--root", str(self.root),
+                          "--session-dir", str(self.tmp / "session")])
+        return out.getvalue()
+
+    def hints(self, source: str) -> list[str]:
+        (self.root / "H.lean").write_text(source, encoding="utf-8")
+        out = self.run_main("check", "--try-command", "mytry", "--no-fix")
+        return [line.removeprefix("leanboost-check: ") for line in out.splitlines() if " mytry " in line]
+
+    def test_each_kind_of_failed_proof(self) -> None:
+        parts = HINTS.split("\n\n")
+        whole = self.hints(HINTS)
+        self.assertEqual(whole, [  # the first two only; `rewrites` alone would be ambiguous
+            "to try other tactics at line 4: mytry H.lean N.rewrites 'TACTIC' 'TACTIC' ...",
+            "write `sorry` at the missing step, then: mytry H.lean \"primed'\" 'TACTIC' 'TACTIC' ..."])
+        self.assertEqual(self.hints("\n\n".join(parts[2:4])),
+                         ["to try tactics at its `sorry`: mytry H.lean holds 'TACTIC' 'TACTIC' ..."])
+        self.assertEqual(self.hints("\n\n".join([parts[2], parts[4].replace("end N", "")])), [])  # a wrong name
+        self.assertEqual(self.hints(parts[2]), [])
+        self.assertNotIn("TACTIC", self.run_main("check"))  # only on request
+
+    def test_the_commands_go_to_the_places_named(self) -> None:
+        self.hints(HINTS)
+        self.assertIn("PROVED", self.run_main("try-many", "N.rewrites", "exact h.symm", "omega"))
+        self.assertIn("PROVED", self.run_main("try-many", "holds", "simp"))
+        self.hints(HINTS.replace("· skip", "· sorry"))
+        self.assertIn("PROVED", self.run_main("try-many", "primed'", "exact hq"))
+
+    def test_the_first_error_decides(self) -> None:
+        # `try` would go to the unknown name, not to the rewrite after it.
+        self.assertEqual(self.hints("theorem t (a b : Nat) (h : a = b) : b = a := by\n"
+                                    "  have : a = a := Nat.no_such_name a\n  rw [Nat.add_comm]\n"), [])
+
+    def test_json_lists_them(self) -> None:
+        self.hints(HINTS)
+        self.assertEqual(len(json.loads(self.run_main("check", "--json", "--try-command", "mytry"))["try_hints"]), 2)
+
+
 class TestUncheckedExitStatus(unittest.TestCase):
     """A file the session could not check at all exits 3, apart from Lean errors (1), so callers can fall back."""
 
