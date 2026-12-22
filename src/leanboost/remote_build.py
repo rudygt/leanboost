@@ -41,7 +41,8 @@ MAX_MIB = int(setting("LEANBOOST_REMOTE_BUILD_MAX_MIB", "30720") or 30720)
 CLIENT_GONE_S = 90.0  # a build whose client stopped asking for it is stopped
 MEMORY_STOP = 0.9  # of the memory limit: past it the kernel would choose what to kill
 MIN_FREE_DISK = 0.15
-STATUS_WAIT_S = 20.0
+STATUS_WAIT_S = 5.0
+BUSY_WAIT_S = 2.0
 CACHE_SERVICE = "leanboost-project"
 
 _URL = re.compile(r"(?:https|file)://[^\s@]+")
@@ -448,7 +449,7 @@ def changed_files(root: Path, base: str) -> dict[str, str | None]:
     return out
 
 
-def build_request(root: Path, targets: list[str], base: str) -> dict[str, Any]:
+def build_request(root: Path, targets: list[str], base: str, iofail: bool = True) -> dict[str, Any]:
     try:
         manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -458,6 +459,7 @@ def build_request(root: Path, targets: list[str], base: str) -> dict[str, Any]:
         "base": _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").strip(),
         "files": changed_files(root, base),
         "targets": targets,
+        "iofail": iofail,
         "toolchain": (root / "lean-toolchain").read_text(encoding="utf-8").strip(),
         "lake_manifest": manifest,
         "cache": cache_endpoints(setting("LEANBOOST_REMOTE_ARTIFACTS") or ""),
@@ -536,8 +538,11 @@ def install(data: bytes, root: Path, lake: str) -> int:
 
 
 def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, lake: str, timeout: float,
-                 since: float = 0.0, note: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
-    """Build `targets` on the server and install the outputs here. Raises `BuildError` when that cannot be done."""
+                 since: float = 0.0, iofail: bool = True, gone: Callable[[], bool] = lambda: False,
+                 note: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
+    """Build `targets` on the server and install the outputs here. Raises `BuildError` when that cannot be done.
+
+    The server runs one build at a time: this waits for its turn. It stops when `gone` says nobody waits for it."""
     deadline = time.monotonic() + timeout
 
     def ask(path: str, body: dict[str, Any], wait: float = 60.0) -> dict[str, Any]:
@@ -546,7 +551,7 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
             raise BuildError(str(res.get("error") or f"the server answered {code}"))
         return res
 
-    request = build_request(root, targets, base)
+    request = build_request(root, targets, base, iofail)
     try:
         if data := compiled_here(root, since):
             code, raw = transport.send_bytes(COMPILED_PATH, data, timeout=600.0)
@@ -554,7 +559,20 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
                 request["compiled"] = json.loads(raw)["compiled"]
     except (OSError, ValueError, KeyError) as exc:
         note(f"remote build: the modules compiled here could not be sent ({exc})")
-    job = ask(START_PATH, request)["id"]
+    waiting = False
+    while True:
+        code, res = transport.request_json("POST", START_PATH, request, timeout=60.0)
+        if code != 409:
+            break
+        if gone() or time.monotonic() > deadline:
+            raise BuildError(str(res.get("error")))
+        if not waiting:
+            note("remote build: waiting for another build to finish")
+            waiting = True
+        time.sleep(BUSY_WAIT_S)
+    if code != 200 or not res.get("ok"):
+        raise BuildError(str(res.get("error") or f"the server answered {code}"))
+    job = res["id"]
     finished = False
     try:
         phase = ""
@@ -566,6 +584,8 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
             if res["state"] != phase:
                 phase = res["state"]
                 note(f"remote build: {phase}")
+            if gone():
+                raise BuildError("stopped: nobody waits for it")
             if time.monotonic() > deadline:
                 raise BuildError(f"not finished after {timeout:.0f} s")
     finally:

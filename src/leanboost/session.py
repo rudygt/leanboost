@@ -784,7 +784,8 @@ class FileSessionPool:
             res["build_s"] = round(took, 2)
         return res
 
-    def remote_build(self, targets: list[str], base: str, *, timeout: float = 7200.0) -> dict[str, Any]:
+    def remote_build(self, targets: list[str], base: str, *, timeout: float = 7200.0, iofail: bool = True,
+                     gone: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """`lake build` of the checkout's `targets` on the remote server, the outputs put into the Lake cache here:
         `lake build` then restores them. `base` is a commit of the project's public repository; the server gets the
         files that differ from it, and what this machine compiled since the session started."""
@@ -795,7 +796,7 @@ class FileSessionPool:
             return {"ok": False, "error": "this session has no remote server"}
         try:
             return remote_build(transport, self.root, targets, base, lake=project_lake(self.root), timeout=timeout,
-                                since=self._since, note=progress.note)
+                                since=self._since, iofail=iofail, gone=gone, note=progress.note)
         except (BuildError, RuntimeError, OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1323,6 +1324,14 @@ def _start_daemon(session_dir: Path, root: Path | None, sock_path: Path, *, max_
         raise DaemonStartError(f"the session daemon was not ready within 300s; see {log_path}")
 
 
+def _hung_up(conn: socket.socket) -> bool:
+    """Whether the client of a request that is still being answered has gone (killed, or interrupted)."""
+    try:
+        return bool(select.select([conn], [], [], 0)[0]) and conn.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
+
+
 def serve_daemon(
     session_dir: Path,
     *,
@@ -1392,15 +1401,17 @@ def serve_daemon(
                     stop_event.set()
                     return
                 elif op == "build":
-                    if building.acquire(blocking=False):
-                        try:
-                            res = pool.remote_build([str(t) for t in req["targets"]], str(req["base"]),
-                                                    timeout=float(req.get("timeout", 7200.0)))
-                        finally:
-                            last_activity[0] = time.monotonic()
-                            building.release()
-                    else:
-                        res = {"ok": False, "error": "another remote build of this session is running"}
+                    while not (mine := building.acquire(timeout=1.0)) and not _hung_up(conn):
+                        pass
+                    if not mine:
+                        return
+                    try:
+                        res = pool.remote_build([str(t) for t in req["targets"]], str(req["base"]),
+                                                timeout=float(req.get("timeout", 7200.0)),
+                                                iofail=bool(req.get("iofail", True)), gone=lambda: _hung_up(conn))
+                    finally:
+                        last_activity[0] = time.monotonic()
+                        building.release()
                 elif op == "check":
                     res = pool.check(Path(req["file_path"]), timeout=float(req.get("timeout", 300.0)), text=text)
                 elif op == "goals":

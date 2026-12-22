@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.server
 import io
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -15,10 +17,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from leanboost import remote_build
+from leanboost import lake, remote_build
 from leanboost.remote_engine import RemoteEngine
 from leanboost.remote_server import RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
-from leanboost.session import FileSessionPool
+from leanboost.session import FileSessionPool, daemon_socket
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
 SYSROOT = find_lean_sysroot(None)
@@ -49,6 +51,17 @@ class Pure(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote_build._safe_path(bad)
         self.assertEqual(remote_build._safe_path("A/B.lean"), "A/B.lean")
+
+    def test_which_lake_commands_are_builds_of_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "P" / "Q").mkdir(parents=True)
+            for name in ("P.lean", "P/A.lean", "P/Q/B'.lean"):
+                (root / name).write_text("")
+            for args, targets in (("build P.A", ["+P.A"]), ("build --iofail +P.A P/Q/B'.lean -q", ["+P.A", "+P.Q.B'"]),
+                                  ("build", None), ("build P", None), ("build P.A P.Gone", None), ("build P.A:olean", None),
+                                  ("build -d x P.A", None), ("env lean P/A.lean", None), ("exe P.A", None), ("", None)):
+                self.assertEqual(lake.build_targets(args.split(), root), targets, args)
 
     def test_outputs_with_another_file_are_refused(self) -> None:
         buf = io.BytesIO()
@@ -91,7 +104,7 @@ class RemoteBuild(unittest.TestCase):
         resolve = mock.patch.object(self.hub.manifests, "resolve_sysroot", return_value=SYSROOT)
         resolve.start()
         self.addCleanup(resolve.stop)
-        sock = self.tmp / "s.sock"
+        sock = self.sock = self.tmp / "s.sock"
         srv = ThreadingUnixHTTPServer(str(sock), make_handler(self.hub, [0.0], threading.Event()))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
@@ -211,3 +224,64 @@ class RemoteBuild(unittest.TestCase):
     def test_a_session_without_a_server_says_so(self) -> None:
         self.pool.engine = mock.Mock(spec=["close"])
         self.assertIn("no remote server", self.pool.remote_build(["+P.A"], self.base)["error"])
+
+    def daemon(self) -> Path:
+        """A session daemon of the checkout whose engine is the server."""
+        session = self.tmp / "session"
+        env = {**os.environ, "LEANBOOST_ENGINE": "remote", "LEANBOOST_REMOTE": f"unix://{self.sock}"}
+        proc = subprocess.Popen([sys.executable, "-m", "leanboost.session", "serve", "--session-dir", str(session), "--root",
+                                 str(self.root)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        deadline = time.monotonic() + 30
+        while not daemon_socket(session).exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        return session
+
+    def stand_in(self, session: Path, *args: str, **env: str) -> subprocess.Popen[str]:
+        return subprocess.Popen([sys.executable, "-m", "leanboost.lake", "--session-dir", str(session), "--lake", LAKE, "--", *args],
+                                cwd=self.root, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_lake_build_is_compiled_on_the_server(self) -> None:
+        session = self.daemon()
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        run = self.stand_in(session, "build", "P.B")
+        out = run.communicate(timeout=60)[0]
+        self.assertEqual(run.returncode, 0, out)
+        self.assertIn("leanboost-lake: 2 compiled there", out)
+        self.assertIn("Build completed successfully", out)
+        self.assertNotIn("Built P.", out)
+        (self.root / "P" / "Bad.lean").write_text("import P.B\ntheorem t : b = 7 := rfl\n")
+        run = self.stand_in(session, "build", "P.Bad")
+        out = run.communicate(timeout=60)[0]
+        self.assertEqual(run.returncode, 1, out)
+        self.assertIn("Bad.lean:2:", out)  # Lean's message, from the real lake
+        (self.root / "P" / "A.lean").write_text("def a := 6\n")
+        out = self.stand_in(session, "build", "P.A", LEANBOOST_LAKE="local").communicate(timeout=60)[0]
+        self.assertNotIn("leanboost-lake", out)
+        self.assertIn("Built P.A", out)
+        out = self.stand_in(self.tmp / "nowhere", "build", "P.B").communicate(timeout=60)[0]  # no session at all
+        self.assertIn("Build completed successfully", out)
+
+    def test_a_killed_build_stops_there_and_the_next_one_waits_for_its_turn(self) -> None:
+        session = self.daemon()
+        (self.root / "P" / "Slow.lean").write_text("#eval IO.sleep 60000\n")
+        slow = self.stand_in(session, "build", "P.Slow")
+        deadline = time.monotonic() + 30
+        while not (self.hub.builds.busy() and self.hub.builds._job.phase == "building"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        (self.root / "P" / "Slow.lean").unlink()
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        with concurrent.futures.ThreadPoolExecutor() as ex:
+            waiting = ex.submit(self.pool.remote_build, ["+P.A"], self.base)  # of another session
+            queued = self.stand_in(session, "build", "P.A")
+            time.sleep(1.0)
+            self.assertFalse(waiting.done())
+            slow.kill()
+            slow.communicate()
+            out = queued.communicate(timeout=30)[0]
+            self.assertEqual(waiting.result(timeout=30).get("rc"), 0)
+        self.assertEqual(queued.returncode, 0, out)
+        self.assertNotIn("building here", out)

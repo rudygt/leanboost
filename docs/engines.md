@@ -89,9 +89,15 @@ the server does not compile them again. They go into your Lake cache with `lake 
 `lake build` restores them. That build is still the one to trust: it compiles whatever
 the server did not deliver, and it prints the errors.
 
+To send every `lake build` there, for example an agent's, put a script called `lake` in front of the
+real one on its PATH: `exec python -m leanboost.lake --session-dir DIR --lake /path/to/lake -- "$@"`.
+`lake build` of named modules is then compiled on the server first, and the real `lake` runs after
+it with the same arguments. Everything else goes straight to the real `lake`; so do builds with
+`LEANBOOST_LAKE=local` set.
+
 - `origin` must be readable without a login. A user name or token in its URL is not sent.
 - Run `remote setup` first: a build does not fetch the project's dependencies.
-- One build runs at a time. It stops when its client is gone for 90 seconds, or when 90 % of the
+- One build runs at a time, and others wait for it. It stops when its client is gone, or when 90 % of the
   server's memory is in use.
 - Set `LEANBOOST_REMOTE_ARTIFACTS` for a large project; without it the server compiles every
   module the targets import.
