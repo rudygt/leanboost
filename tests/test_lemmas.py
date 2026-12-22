@@ -193,6 +193,28 @@ class TestWithLean(unittest.TestCase):
         self.assertEqual(rc, 2)  # not "0 theorems restate one": nothing of it was looked at
         self.assertIn("Demo.Unbuilt not in the index", out)
 
+    def test_an_olean_left_from_another_lean_version_is_not_read(self) -> None:
+        """After a toolchain bump Lake leaves the old files in place until it rebuilds each module."""
+        self.lemmas("index")
+        lib = self.root / ".lake" / "build" / "lib" / "lean" / "Demo"
+        built = (lib / "Basic.olean").read_bytes()
+        left = built[:40] + b"0" * 40 + built[80:]  # the commit of the Lean that wrote it
+
+        def restore() -> None:
+            (lib / "Left.olean").unlink()
+            (lib / "Basic.olean").write_bytes(built)
+
+        self.addCleanup(restore)
+        for name in ("Basic", "Left"):
+            (lib / f"{name}.olean").unlink(missing_ok=True)
+            (lib / f"{name}.olean").write_bytes(left)
+        rc, out = self.lemmas("index", "--json")
+        report = json.loads(out)
+        self.assertEqual((rc, report["scanned"], report["other_lean"], report["dropped"]), (0, 0, 2, 0), report)
+        rc, out = self.lemmas("lookup", "--name", "swap_add")
+        self.assertIn("demo\tDemo.swap_add\tDemo.Basic", out)  # as it was before the bump
+        self.assertNotIn("Demo.Left", out)
+
     def test_lookup_also_searches_other_catalogs_after_the_checkouts_own(self) -> None:
         self.lemmas("index")
         rc, out = self.lemmas("lookup", "(x y : Nat) : x + y = y + x", "--import", "Init", "--json")
