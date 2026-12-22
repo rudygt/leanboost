@@ -46,9 +46,8 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
   and checks the file again. The edits stay only if the re-check shows no new problem; `check`
   then lists each fix and says the file changed on disk. Otherwise the file is put back as it
   was.
-- `check --try-command 'leanboost-session try-many'` ends the report of a failed proof with a command
-  to copy, for the first two proofs that `try` can help with: those with a failed tactic, an unsolved goal or a
-  `sorry`. It names the theorem, not a line: `... MyProject/Foo.lean foo 'TACTIC' 'TACTIC' ...`
+- `check --goals` also shows the goal at a `sorry`, and at a failed tactic whose message does not
+  show it, right below the message: up to three a file, long ones without their first hypotheses.
 - If the file imports a module of your project that is missing, older than its source, or
   built before you last switched commits (checkout, pull, rebase), the check runs `lake build`
   for it first. Lake rebuilds only what is out of date, so after a switch the first check of

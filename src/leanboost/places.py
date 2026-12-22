@@ -76,8 +76,8 @@ def mask(text: str) -> str:
     return "".join(out)
 
 
-def has_sorry(masked: str) -> bool:
-    return _SORRY.search(masked) is not None
+def sorry_columns(masked_line: str) -> list[int]:
+    return [m.start() for m in _SORRY.finditer(masked_line)]
 
 
 def _line_starts(text: str) -> list[int]:
