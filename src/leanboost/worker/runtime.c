@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <lean/lean.h>
+#include <lean/version.h>
 
 #if __has_include(<sys/socket.h>)
 #include <arpa/inet.h>
@@ -48,6 +49,8 @@ extern int *__errno_location(void);
 
 #define RTLD_NEXT ((void *)-1L)
 extern void *dlsym(void *handle, const char *symbol);
+typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
+extern int dladdr(const void *addr, Dl_info *info);
 
 #define CLOCK_MONOTONIC 1
 struct timespec { long tv_sec; long tv_nsec; };
@@ -77,6 +80,7 @@ extern long syscall(long number, ...);
 #endif
 
 #define PROT_READ 0x1
+#define PROT_READ 0x1
 #define PROT_WRITE 0x2
 #define MAP_PRIVATE 0x02
 #define MAP_ANONYMOUS 0x20
@@ -85,6 +89,7 @@ extern long syscall(long number, ...);
 extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
 extern int munmap(void *addr, size_t length);
 
+#define O_RDONLY 0
 #define O_WRONLY 01
 #define O_CREAT 0100
 #define O_TRUNC 01000
@@ -92,6 +97,8 @@ extern int open(const char *pathname, int flags, ...);
 extern ssize_t read(int fd, void *buf, size_t count);
 extern ssize_t write(int fd, const void *buf, size_t count);
 extern int close(int fd);
+extern long lseek(int fd, long offset, int whence);
+#define SEEK_END 2
 extern int unlink(const char *pathname);
 extern int rename(const char *oldpath, const char *newpath);
 extern int mkdir(const char *pathname, unsigned int mode);
@@ -146,13 +153,115 @@ extern char *strncpy(char * dst, const char *src, size_t sz);
    serve length-prefixed requests over AF_VSOCK or AF_UNIX without touching Lean's heap for .olean uploads. */
 
 /* fork(), waitpid() and _exit(), so a child can run one request and leave the parent untouched. */
+#if defined(__linux__) && (LEAN_VERSION_MAJOR > 4 || (LEAN_VERSION_MAJOR == 4 && LEAN_VERSION_MINOR >= 38))
+/* What leanboost_reset_task_manager needs from Lean 4.38 and later and the runtime does not export: the variables
+   `static task_manager * g_task_manager` and `event_loop global_ev`, and `void event_loop::start()`. Their addresses
+   are read from the symbol table of the library that holds the runtime, once. */
+#define LEANBOOST_RUNTIME_SYMBOLS 1
+static void **leanboost_task_manager_var = NULL;
+static void *leanboost_event_loop = NULL;
+static void (*leanboost_event_loop_start)(void *) = NULL;
+/* Set in a forked child until it resets the task manager. */
+static bool leanboost_forked = false;
+
+struct leanboost_elf_header {
+    unsigned char ident[16];
+    uint16_t type, machine;
+    uint32_t version;
+    uint64_t entry, phoff, shoff;
+    uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+struct leanboost_elf_section {
+    uint32_t name, type;
+    uint64_t flags, addr, offset, size;
+    uint32_t link, info;
+    uint64_t addralign, entsize;
+};
+struct leanboost_elf_symbol {
+    uint32_t name;
+    unsigned char info, other;
+    uint16_t shndx;
+    uint64_t value, size;
+};
+
+static bool leanboost_find_runtime_symbols(void) {
+    if (leanboost_task_manager_var != NULL && leanboost_event_loop != NULL && leanboost_event_loop_start != NULL) {
+        return true;
+    }
+    Dl_info lib;
+    void *init = dlsym((void *)0, "lean_init_task_manager");
+    if (init == NULL || dladdr(init, &lib) == 0) {
+        return false;
+    }
+    int fd = open(lib.dli_fname, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    long size = lseek(fd, 0, SEEK_END);
+    char *file = size > 0 ? mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (file == MAP_FAILED) {
+        return false;
+    }
+    const struct leanboost_elf_header *elf = (const void *)file;
+    if ((size_t)size > sizeof(*elf) && memcmp(elf->ident, "\177ELF\2", 5) == 0 &&
+        elf->shoff + (uint64_t)elf->shnum * sizeof(struct leanboost_elf_section) <= (uint64_t)size) {
+        const struct leanboost_elf_section *sections = (const void *)(file + elf->shoff);
+        for (unsigned i = 0; i < elf->shnum; i++) {
+            const struct leanboost_elf_section *table = &sections[i];
+            if (table->type != 2 /* SHT_SYMTAB */ || table->link >= elf->shnum) {
+                continue;
+            }
+            const struct leanboost_elf_section *names = &sections[table->link];
+            if (table->offset + table->size > (uint64_t)size || names->offset + names->size > (uint64_t)size) {
+                continue;
+            }
+            const struct leanboost_elf_symbol *symbols = (const void *)(file + table->offset);
+            for (uint64_t k = 0; k < table->size / sizeof(*symbols); k++) {
+                unsigned type = symbols[k].info & 0xf;
+                if ((type != 1 /* STT_OBJECT */ && type != 2 /* STT_FUNC */) || symbols[k].name >= names->size) {
+                    continue;
+                }
+                const char *name = file + names->offset + symbols[k].name;
+                void *address = (char *)lib.dli_fbase + symbols[k].value;
+                if (strcmp(name, "_ZN4leanL14g_task_managerE") == 0) {
+                    leanboost_task_manager_var = address;
+                } else if (strcmp(name, "_ZN4lean9global_evE") == 0) {
+                    leanboost_event_loop = address;
+                } else if (strcmp(name, "_ZN4lean10event_loop5startEv") == 0) {
+                    leanboost_event_loop_start = (void (*)(void *))address;
+                }
+            }
+        }
+    }
+    munmap(file, (size_t)size);
+    return leanboost_task_manager_var != NULL && leanboost_event_loop != NULL && leanboost_event_loop_start != NULL;
+}
+
+static lean_obj_res leanboost_no_runtime_symbols(void) {
+    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(
+        "leanboost does not support this version of Lean: its runtime has no g_task_manager, global_ev or event_loop::start symbol")));
+}
+#endif
+
 LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     (void)w;
+#ifdef LEANBOOST_RUNTIME_SYMBOLS
+    if (!leanboost_find_runtime_symbols()) {
+        return leanboost_no_runtime_symbols();
+    }
+#endif
     fflush(NULL);
     pid_t pid = fork();
     if (pid < 0) {
         return lean_io_result_mk_ok(lean_box_uint32(0xffffffffu));
     }
+#ifdef LEANBOOST_RUNTIME_SYMBOLS
+    if (pid == 0) {
+        leanboost_forked = true;
+    }
+#endif
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)pid));
 }
 
@@ -347,10 +456,27 @@ LEAN_EXPORT lean_obj_res leanboost_exit(uint32_t code, lean_obj_arg w) {
 
 /* For a child forked after the parent has run tasks. fork() keeps only the calling thread, but the task manager
    still counts the parent's worker threads as idle, so it would queue the child's tasks for them forever. A new
-   manager starts its own workers on demand; the old one is leaked. */
+   manager starts its own workers on demand; the old one is leaked.
+
+   Since Lean 4.38, lean_init_task_manager keeps a manager that exists, so the old one is forgotten first. It also
+   takes the lock of libuv's event loop, and starting a process needs that loop's thread. A child has neither: the
+   parent's loop thread, which it does not have, holds the lock. So it first starts a loop of its own over the old
+   one, which is leaked too. */
 LEAN_EXPORT lean_obj_res leanboost_reset_task_manager(lean_obj_arg w) {
     (void)w;
+#ifdef LEANBOOST_RUNTIME_SYMBOLS
+    if (!leanboost_find_runtime_symbols()) {
+        return leanboost_no_runtime_symbols();
+    }
+    *leanboost_task_manager_var = NULL;
+    if (leanboost_forked) {
+        leanboost_forked = false;
+        leanboost_event_loop_start(leanboost_event_loop);
+    }
     lean_init_task_manager();
+#else
+    lean_init_task_manager();
+#endif
     return lean_io_result_mk_ok(lean_box(0));
 }
 

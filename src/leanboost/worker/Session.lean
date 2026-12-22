@@ -1013,10 +1013,65 @@ instance : MonadEnv (StateM Environment) where
   getEnv := get
   modifyEnv := modify
 
-/-- `collectAxioms` takes an imported declaration's axioms from what its module recorded, so it also sees
-through the statement-only stubs that a `module` file imports theorems as. -/
+/-- How `declAxioms` lists a constant whose body is not loaded: its axioms are unknown, and it must not pass for
+axiom-free. `resolveAxioms` replaces it by the axioms. -/
+def unresolvedPrefix : String := "unresolved import "
+
+-- `axiomNames n`: the axioms `n` depends on. Up to Lean 4.37 each module records the axioms of its declarations,
+-- and `collectAxioms` reads them, so it also sees through the statement-only stubs that a `module` file imports
+-- theorems as. Lean 4.38 records nothing and collects from the bodies that are loaded.
+-- `importedAxioms env fileName consts`: the axioms of each of `consts`, whose bodies are not loaded, from
+-- `lake collect-axioms`, which loads them in a process of its own (as `#print axioms` does). Lean 4.38 and later.
+open Elab Command in
+run_cmd do
+  let axiomNames := mkIdent `axiomNames
+  let importedAxioms := mkIdent `importedAxioms
+  if (← getEnv).contains `Lean.collectAxiomsCore then
+    elabCommand (← `(def $axiomNames:ident : Name → StateM Environment (Array String) := fun n => do
+      let r ← collectAxiomsCore n
+      return r.axioms.map toString ++ r.unresolved.map fun c => unresolvedPrefix ++ toString c))
+    elabCommand (← `(def $importedAxioms:ident (env : Environment) (fileName : String) (consts : Array Name) :
+        IO (Array (Array Name)) := do
+      let req : CollectAxioms.Request :=
+        { imports := env.header.imports, searchPath := (← searchPathRef.get).toArray, consts }
+      let out ← IO.Process.output (input? := some ((toJson req).compress ++ "\n")) {
+        cmd := ((← findSysroot) / "bin" / "lake").toString
+        args := #["collect-axioms", fileName, "--no-build", "--no-cache"] }
+      if out.exitCode != 0 then
+        throw <| IO.userError s!"`lake collect-axioms` failed: {out.stderr}"
+      IO.ofExcept (Json.parse out.stdout >>= fromJson?)))
+  else
+    elabCommand (← `(def $axiomNames:ident : Name → StateM Environment (Array String) := fun n => do
+      return (← collectAxioms n).map toString))
+    elabCommand (← `(def $importedAxioms:ident (_ : Environment) (_ : String) (_ : Array Name) :
+        IO (Array (Array Name)) := return #[]))
+
 def declAxioms (env : Environment) (n : Name) : Array String :=
-  (Id.run ((collectAxioms n : StateM Environment (Array Name)).run' env)).map toString |>.qsort (· < ·)
+  (Id.run ((axiomNames n).run' env)).qsort (· < ·)
+
+/-- `decls` (`extractInterface`) with the axioms of the imported constants that `declAxioms` could not see into.
+They stay listed as unresolved when Lake cannot tell, for example because an import is out of date. -/
+def resolveAxioms (env : Environment) (fileName : String) (decls : Array Json) : IO (Array Json) := do
+  let axiomsOf (d : Json) : Array String := (d.getObjValAs? (Array String) "axioms").toOption.getD #[]
+  let mut consts : Array Name := #[]
+  for d in decls do
+    for a in axiomsOf d do
+      if a.startsWith unresolvedPrefix then
+        let c := ((a.splitOn unresolvedPrefix).getD 1 "").toName
+        if env.contains c && !consts.contains c then
+          consts := consts.push c
+  if consts.isEmpty then
+    return decls
+  let found ← try importedAxioms env fileName consts catch ex => IO.eprintln s!"fidelity: {ex}"; pure #[]
+  if found.size != consts.size then
+    return decls
+  let mut known : Std.HashMap String (Array String) := {}
+  for c in consts, axs in found do
+    known := known.insert (unresolvedPrefix ++ toString c) (axs.map toString)
+  return decls.map fun d =>
+    let all := (axiomsOf d).flatMap fun a => known.getD a #[a]
+    let unique := all.foldl (init := #[]) fun acc a => if acc.contains a then acc else acc.push a
+    d.setObjVal! "axioms" (toJson (unique.qsort (· < ·)))
 
 /-- The state right after the command that declared `c`, given the state after each command of the file in
 order: the first of `envs` holding `c`. A command only adds constants, so bisection finds it. -/
@@ -1167,7 +1222,7 @@ def runInterfaceChild
     else
       for n in names do
         attrsOf := attrsOf.insert n (attrsOf.getD n #[] ++ attrs)
-  let decls := extractInterface baseEnv envs attrsOf
+  let decls ← resolveAxioms baseEnv ictx.fileName (extractInterface baseEnv envs attrsOf)
   let t1 ← IO.monoNanosNow
   let hasErr := allDiags.any (fun d => d.severity == "error")
   writeResponse respPath <| Json.mkObj [
