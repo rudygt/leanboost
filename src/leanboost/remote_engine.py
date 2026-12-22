@@ -32,7 +32,7 @@ from typing import Any
 from . import artifacts, progress
 from .config import config_path, setting
 from .engine import WorkerSpec
-from .firecracker_engine import UnixHTTPConnection
+from .firecracker_engine import UnixHTTPConnection, _preexec_pdeathsig, _spawn_pinned
 from .header import scan_header
 from .remote_server import OVERLAY_EXECUTE_PATH, extract_snippet_header
 from .session import BUILD_ID, _resolve_root, read_lakefile
@@ -304,11 +304,14 @@ class RemoteTransport:
                 f"{local_sock}:{remote_sock}",
                 self.ssh_host,
             ]
-            proc = subprocess.Popen(
+            # The tunnel ends with this process, also when it is killed: left behind, it would hold the project's
+            # directory in use.
+            proc = _spawn_pinned(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                preexec_fn=_preexec_pdeathsig,
             )
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:

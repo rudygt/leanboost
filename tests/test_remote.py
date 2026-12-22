@@ -225,6 +225,30 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
         self.assertTrue(len(calls[1][1]) > 100)
         self.assertIn("python3 -c", calls[0][0][-1])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "a child follows its parent's death on Linux only")
+    def test_the_tunnel_ends_with_a_client_that_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "ssh"  # stands in for ssh: never opens its socket
+            fake.write_text(f"#!/bin/sh\necho $$ > {td}/pid\nexec sleep 60\n")
+            fake.chmod(0o755)
+            code = ("import sys\nfrom leanboost.remote_engine import RemoteTransport\n"
+                    "t = RemoteTransport('worker@example.invalid', ssh_cmd=sys.argv[1])\n"
+                    "t._ensure_remote_deployed = lambda: '/nowhere.sock'\nt.ensure_connected()\n")
+            client = subprocess.Popen([sys.executable, "-c", code, str(fake)])
+            try:
+                deadline = time.monotonic() + 15
+                while not (Path(td) / "pid").is_file() or not (Path(td) / "pid").read_text().strip():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                pid = int((Path(td) / "pid").read_text())
+            finally:
+                client.kill()
+                client.wait()
+            deadline = time.monotonic() + 5
+            while Path(f"/proc/{pid}").exists() and ") Z " not in Path(f"/proc/{pid}/stat").read_text():
+                self.assertLess(time.monotonic(), deadline, "the tunnel outlived its client")
+                time.sleep(0.02)
+
     def test_remote_daemon_build_replaces_daemon_when_explicit_engine_differs(self) -> None:
         fake_health = {"ok": True, "build": BUILD_ID, "engine": "unix_socket"}
         with patch("leanboost.remote_server._remote_http", return_value=fake_health):
