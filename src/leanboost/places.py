@@ -76,6 +76,10 @@ def mask(text: str) -> str:
     return "".join(out)
 
 
+def has_sorry(masked: str) -> bool:
+    return _SORRY.search(masked) is not None
+
+
 def _line_starts(text: str) -> list[int]:
     return [0, *(m.end() for m in re.finditer("\n", text))]
 
