@@ -797,6 +797,77 @@ def pickCandidate (cands : Array TacticCandidate) (line : Nat) (col? : Option Na
       return some c
   return none
 
+/-- A declaration a request names instead of a line. `leanboost/places.py` finds it in the file's text, with the
+positions of its `sorry`s. -/
+structure DeclPlace where
+  name     : String
+  lastLine : Nat
+  sorries  : Array (Nat × Nat)
+  /-- Which `sorry`, from 1; the first one with open goals if none is asked for. -/
+  sorry?   : Option Nat
+
+/-- Where a `goals` or `try` request points: at a line, or at a declaration, whose first line `line` is then. -/
+structure Place where
+  line  : Nat
+  col?  : Option Nat
+  decl? : Option DeclPlace
+
+def Place.ofJson (req : Json) (line : Nat) : Place where
+  line
+  col? := (req.getObjValAs? Nat "col").toOption
+  decl? := do
+    let d ← (req.getObjVal? "decl").toOption
+    return {
+      name := ← (d.getObjValAs? String "name").toOption
+      lastLine := ← (d.getObjValAs? Nat "last_line").toOption
+      sorries := (d.getObjValAs? (Array (Nat × Nat)) "sorries").toOption.getD #[]
+      sorry? := (d.getObjValAs? Nat "sorry").toOption }
+
+/-- The tactic at `p`, and the fields that say which place of a named declaration it is: a `sorry`, else the first
+error, else the first tactic. -/
+def Place.locate (p : Place) (target : TargetElab) : Except String (TacticCandidate × List (String × Json)) := do
+  let cands := collectCandidates target.trees
+  let some d := p.decl?
+    | match pickCandidate cands p.line p.col? with
+      | some c => return (c, [])
+      | none => throw s!"No tactic goal state at line {p.line} (command spans lines {target.startLine}-{target.endLine})"
+  let inside (line : Nat) : Bool := p.line <= line && line <= d.lastLine
+  let own := cands.filter fun c => inside c.startLine && !c.info.goalsBefore.isEmpty
+  let result (c : TacticCandidate) (place : String) (more : List (String × Json) := []) :=
+    (c, [("decl", Json.str d.name), ("place", Json.str place), ("sorries", toJson d.sorries)] ++ more)
+  let sorryAt (pos : Nat × Nat) : Option TacticCandidate :=
+    own.find? fun c => c.isSorry && c.startLine == pos.1 && c.startCol == pos.2
+  let errors := target.diags.filter fun e => e.severity == "error" && inside e.line
+    && !e.message.startsWith "declaration uses"
+  let noGoals (pos : Nat × Nat) : String :=
+    s!"No tactic goal state at the `sorry` at {pos.1}:{pos.2} of `{d.name}`: " ++
+      match errors.find? fun e => e.line < pos.1 || (e.line == pos.1 && e.col < pos.2) with
+      | some e => s!"the error at {e.line}:{e.col} may keep Lean from reaching it"
+      | none => "it stands for a term; write `by sorry` to see its goal"
+  if let some n := d.sorry? then
+    let pos := d.sorries.getD (n - 1) (0, 0)
+    match sorryAt pos with
+    | some c => return result c "sorry" [("sorry", toJson n)]
+    | none => throw (noGoals pos)
+  for h : i in [0:d.sorries.size] do
+    if let some c := sorryAt d.sorries[i] then
+      return result c "sorry" [("sorry", toJson (i + 1))]
+  let unsolved (e : DiagEntry) : Bool := e.message.startsWith "unsolved goals"
+  if let some e := errors.find? (!unsolved ·) then
+    if let some c := pickCandidate own e.line (some e.col) then
+      return result c "first error"
+  if let some e := errors.find? unsolved then
+    throw s!"No tactic goal state for the {e.message}\nat {e.line}:{e.col} of `{d.name}`: write `sorry` where the missing step belongs"
+  if let some pos := d.sorries[0]? then
+    throw (noGoals pos)
+  let before (a b : TacticCandidate) : Bool :=
+    a.startLine < b.startLine || (a.startLine == b.startLine && a.startCol < b.startCol)
+  let first? := (own.filter (·.substantive)).foldl (init := none) fun best? c =>
+    if best?.all (before c ·) then some c else best?
+  match first? <|> own[0]? with
+  | some c => return result c "first tactic"
+  | none => throw s!"No tactic goal state in `{d.name}`: its proof has no tactics"
+
 def formatGoalsBefore (c : TacticCandidate) : IO (Array String) := do
   let fmts ← c.info.goalState c.ctx
   return fmts.toArray.map (fun f => (toString f).trimAscii.toString)
@@ -1400,25 +1471,24 @@ def elaborateTarget (ictx : Parser.InputContext) (fullText cacheKey : String) (p
   let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate staleProofs nextId
   return some (TargetElab.ofCheckpoint ictx cacheKey prevId cstate.env cp trees)
 
-def runGoalsChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
+def runGoalsChild (target : TargetElab) (place : Place)
     (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
-  let cands := collectCandidates target.trees
-  let out ← match pickCandidate cands targetLine targetCol? with
-    | none =>
+  let out ← match place.locate target with
+    | .error msg =>
       pure <| Json.mkObj [
         ("ok", Json.bool false),
         ("cmd_start_line", toJson target.startLine),
         ("cmd_end_line", toJson target.endLine),
-        ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
+        ("error", Json.str msg),
         ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson))
       ]
-    | some cand => do
+    | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
       let gAfter ← formatGoalsAfter cand
       let tacStr := Format.pretty (← cand.info.pp cand.ctx)
       let t1 ← IO.monoNanosNow
-      pure <| Json.mkObj [
+      pure <| Json.mkObj <| where_ ++ [
         ("ok", Json.bool true),
         ("line", toJson cand.startLine),
         ("col", toJson cand.startCol),
@@ -1568,25 +1638,25 @@ def evalSingleTactic (snap : REPL.ProofSnapshot) (cand : TacticCandidate) (gBefo
       ("elab_ms", toJson (← elapsed))
     ]
 
-def runTryChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat) (tacticSrc : String)
+def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
     (respPath : System.FilePath) : IO Unit := do
-  let cands := collectCandidates target.trees
-  let out ← match pickCandidate cands targetLine targetCol? with
-    | none =>
+  let out ← match place.locate target with
+    | .error msg =>
       pure <| Json.mkObj [
         ("ok", Json.bool false),
         ("status", Json.str "error"),
-        ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
+        ("error", Json.str msg),
         ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson))
       ]
-    | some cand => do
+    | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
       let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
       let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
       let snap := match ← requestCancelRef.get with
         | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
         | none => snap
-      evalSingleTactic snap cand gBefore tacticSrc
+      let res ← evalSingleTactic snap cand gBefore tacticSrc
+      pure <| where_.foldl (fun r (k, v) => r.setObjVal! k v) res
   writeResponse respPath out
 
 /-- A tactic of a `try_many` that is still running: in a forked sub-child (`pid`), or, in no-fork mode, as a task
@@ -1653,7 +1723,7 @@ def streamResultLine (item : Json) (tMs : Float) : Json :=
 With `stream`, each tactic's result is appended to `{respPath}.stream` as it is known, after a first `start`
 line with the goals; every tactic gets exactly one line, cancelled ones included. While it runs, a file at
 `{respPath}.cancel` stops the tactics still running and leaves the rest unstarted, all reported `cancelled`. -/
-def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Option Nat)
+def runTryManyChild (target : TargetElab) (place : Place)
     (tactics : Array String) (perTacticTimeoutMs : Nat) (stopOnProved : Bool) (maxParallel : Nat)
     (respPath : System.FilePath) (stream : Bool := false) : IO Unit := do
   let noFork ← noForkMode
@@ -1661,15 +1731,17 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
   unless noFork do
     leanboostSetpgidSelf
   let t0 ← IO.monoNanosNow
-  let cands := collectCandidates target.trees
-  let some cand := pickCandidate cands targetLine targetCol?
-    | writeResponse respPath <| Json.mkObj [
+  let (cand, where_) ← match place.locate target with
+    | .ok found => pure found
+    | .error msg =>
+      writeResponse respPath <| Json.mkObj [
         ("ok", Json.bool false),
         ("status", Json.str "error"),
-        ("error", Json.str s!"No tactic goal state at line {targetLine} (command spans lines {target.startLine}-{target.endLine})"),
+        ("error", Json.str msg),
         ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson)),
         ("results", Json.arr #[])
       ]
+      return
   if tactics.isEmpty then
     writeResponse respPath <| Json.mkObj [
       ("ok", Json.bool false),
@@ -1827,7 +1899,7 @@ def runTryManyChild (target : TargetElab) (targetLine : Nat) (targetCol? : Optio
     else if allTimeout then "timeout"
     else "error"
   let t1 ← IO.monoNanosNow
-  writeResponse respPath <| Json.mkObj [
+  writeResponse respPath <| Json.mkObj <| where_ ++ [
     ("ok", Json.bool (provedIdx?.isSome || anyOk)),
     ("status", Json.str overallStatus),
     ("line", toJson cand.startLine),
@@ -2436,12 +2508,12 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         return Json.mkObj [("forked", Json.bool false), ("done", Json.bool true)]
     stMut := { stMut with target? := some target }
     stateRef.set stMut
-    let colNo? := (reqJson.getObjValAs? Nat "col").toOption
+    let place := Place.ofJson reqJson lineNo
     let cpid ← runChild respPath timeoutMs do
       if op == "goals" then
-        runGoalsChild target lineNo colNo? respPath
+        runGoalsChild target place respPath
       else if op == "try" then
-        runTryChild target lineNo colNo? (str "tactic") respPath
+        runTryChild target place (str "tactic") respPath
       else
         let tacs := match reqJson.getObjVal? "tactics" with
           | .ok (.arr xs) => xs.filterMap fun x => (x.getStr?).toOption
@@ -2450,7 +2522,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         let stopOnProved := (reqJson.getObjValAs? Bool "stop_on_proved").toOption.getD true
         let maxPar := (reqJson.getObjValAs? Nat "max_parallel").toOption.getD 4
         let stream := (reqJson.getObjValAs? Bool "stream").toOption.getD false
-        runTryManyChild target lineNo colNo? tacs perMs stopOnProved maxPar respPath stream
+        runTryManyChild target place tacs perMs stopOnProved maxPar respPath stream
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid ([("target_cached", Json.bool targetHit)] ++ counts)

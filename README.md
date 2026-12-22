@@ -83,6 +83,7 @@ Run the commands anywhere inside your Lake project.
 leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
 leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
+leanboost-session goals MyProject/Foo.lean add_swap # or at the first sorry or error of a theorem
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
 leanboost-session try-many MyProject/Foo.lean 42 "rfl" "simp" "omega" "ring"
 leanboost-session native                            # once: Mathlib's tactics as native code
@@ -107,7 +108,9 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
   `lake env lean`. Exit 0: no errors. Exit 1: errors, listed as file:line:col.
   Exit 3: the file was not checked; run `lake build` instead.
 - When `check` lists fixes, it has edited the file. Read the file again before you edit it.
-- See the goals at a line: `leanboost-session goals FILE.lean LINE`.
+- See the goals at a line: `leanboost-session goals FILE.lean LINE`. A theorem's name works in
+  place of LINE, here and in `try` and `try-many`: it means the proof's first `sorry`, else its
+  first error, and stays right when an edit moves the lines (`--sorry 2`: its second `sorry`).
 - Try a tactic without editing the file: `leanboost-session try FILE.lean LINE "TACTIC"`, or
   race several candidates in parallel: `leanboost-session try-many FILE.lean LINE "t1" "t2" "t3"`.
   It prints PROVED, or the goals that remain.

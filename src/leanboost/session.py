@@ -33,7 +33,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import procinfo, progress
+from . import places, procinfo, progress
 from .config import setting
 from .engine import Engine, Worker, WorkerSpec, default_engine
 from .header import scan_header
@@ -813,17 +813,32 @@ class FileSessionPool:
             res["header_errors"] = header_errors
         return res
 
+    @staticmethod
+    def _place(p: Path, line: int | str, col: int | None, sorry: int | None, text: str | None) -> dict[str, Any]:
+        """The request fields for a place: a line, or a declaration's name, looked up in the file as it is now."""
+        if isinstance(line, str) and not line.isdecimal():
+            if col is not None:
+                raise places.PlaceError("a column goes with a line, not with a declaration's name")
+            return places.resolve(text if text is not None else p.read_text(encoding="utf-8"), line, sorry)
+        if sorry is not None:
+            raise places.PlaceError("the number of a `sorry` goes with a declaration's name, not with a line")
+        return {"line": int(line)} if col is None else {"line": int(line), "col": int(col)}
+
+    @staticmethod
+    def _no_place(exc: places.PlaceError) -> dict[str, Any]:
+        return {"ok": False, "status": "error", "error": str(exc), "no_place": True, "diagnostics": [], "results": []}
+
     def goals(
-        self, file_path: Path, line: int, *, col: int | None = None, timeout: float = 60.0, text: str | None = None
+        self, file_path: Path, line: int | str, *, col: int | None = None, sorry: int | None = None,
+        timeout: float = 60.0, text: str | None = None,
     ) -> dict[str, Any]:
+        """The goals at `line`, or in the declaration it names: at its `sorry` (the first one, or number `sorry`),
+        else at its first error, else at its first tactic."""
         p = file_path.resolve()
-        payload: dict[str, Any] = {
-            "op": "goals",
-            "file_path": str(p),
-            "line": int(line),
-        }
-        if col is not None:
-            payload["col"] = int(col)
+        try:
+            payload = {"op": "goals", "file_path": str(p), **self._place(p, line, col, sorry, text)}
+        except places.PlaceError as exc:
+            return self._no_place(exc)
         if text is not None:
             payload["text"] = text
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
@@ -831,22 +846,19 @@ class FileSessionPool:
     def try_tactic(
         self,
         file_path: Path,
-        line: int,
+        line: int | str,
         tactic: str,
         *,
         col: int | None = None,
+        sorry: int | None = None,
         timeout: float = 10.0,
         text: str | None = None,
     ) -> dict[str, Any]:
         p = file_path.resolve()
-        payload: dict[str, Any] = {
-            "op": "try",
-            "file_path": str(p),
-            "line": int(line),
-            "tactic": tactic,
-        }
-        if col is not None:
-            payload["col"] = int(col)
+        try:
+            payload = {"op": "try", "file_path": str(p), "tactic": tactic, **self._place(p, line, col, sorry, text)}
+        except places.PlaceError as exc:
+            return self._no_place(exc)
         if text is not None:
             payload["text"] = text
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
@@ -854,10 +866,11 @@ class FileSessionPool:
     def try_many(
         self,
         file_path: Path,
-        line: int,
+        line: int | str,
         tactics: list[str] | tuple[str, ...],
         *,
         col: int | None = None,
+        sorry: int | None = None,
         timeout: float = 10.0,
         stop_on_proved: bool = True,
         max_parallel: int = 4,
@@ -879,17 +892,19 @@ class FileSessionPool:
         par = max(1, min(8, int(max_parallel)))
         batches = max(1, (len(tac_list) + par - 1) // par)
         outer_timeout = min(300.0, float(timeout) * batches + 10.0)
+        try:
+            place = self._place(p, line, col, sorry, text)
+        except places.PlaceError as exc:
+            return self._no_place(exc)
         payload: dict[str, Any] = {
             "op": "try_many",
             "file_path": str(p),
-            "line": int(line),
+            **place,
             "tactics": tac_list,
             "tactic_timeout_ms": max(100, int(float(timeout) * 1000.0)),
             "stop_on_proved": bool(stop_on_proved),
             "max_parallel": par,
         }
-        if col is not None:
-            payload["col"] = int(col)
         if text is not None:
             payload["text"] = text
         if on_event is None and cancel is None:
@@ -1364,26 +1379,29 @@ def serve_daemon(
                 elif op == "goals":
                     res = pool.goals(
                         Path(req["file_path"]),
-                        int(req["line"]),
+                        req["line"] if isinstance(req["line"], str) else int(req["line"]),
                         col=int(req["col"]) if req.get("col") is not None else None,
+                        sorry=int(req["sorry"]) if req.get("sorry") is not None else None,
                         timeout=float(req.get("timeout", 60.0)),
                         text=text,
                     )
                 elif op == "try":
                     res = pool.try_tactic(
                         Path(req["file_path"]),
-                        int(req["line"]),
+                        req["line"] if isinstance(req["line"], str) else int(req["line"]),
                         str(req["tactic"]),
                         col=int(req["col"]) if req.get("col") is not None else None,
+                        sorry=int(req["sorry"]) if req.get("sorry") is not None else None,
                         timeout=float(req.get("timeout", 10.0)),
                         text=text,
                     )
                 elif op == "try_many":
                     res = pool.try_many(
                         Path(req["file_path"]),
-                        int(req["line"]),
+                        req["line"] if isinstance(req["line"], str) else int(req["line"]),
                         [str(t) for t in req.get("tactics") or []],
                         col=int(req["col"]) if req.get("col") is not None else None,
+                        sorry=int(req["sorry"]) if req.get("sorry") is not None else None,
                         timeout=float(req.get("timeout", 10.0)),
                         stop_on_proved=bool(req.get("stop_on_proved", True)),
                         max_parallel=int(req.get("max_parallel", 4)),
@@ -1612,6 +1630,7 @@ def cli_goals(args: argparse.Namespace) -> int:
         "file_path": str(f),
         "line": args.line,
         "col": args.col,
+        "sorry": args.sorry,
         "timeout": args.timeout,
     }
     if text is not None:
@@ -1629,6 +1648,8 @@ def cli_goals(args: argparse.Namespace) -> int:
     gb = res.get("goals_before") or []
     ga = res.get("goals_after") or []
     print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')} ({res.get('elab_ms', 0):.0f} ms) — tactic: {res.get('tactic', '').splitlines()[0] if res.get('tactic') else '?'}")
+    if at := places.describe(res):
+        print(f"# in {at}")
     for i, g in enumerate(gb, 1):
         if len(gb) > 1:
             print(f"--- goal {i}/{len(gb)} ---")
@@ -1659,6 +1680,7 @@ def cli_try(args: argparse.Namespace) -> int:
         "file_path": str(f),
         "line": args.line,
         "col": args.col,
+        "sorry": args.sorry,
         "tactic": args.tactic,
         "timeout": args.timeout,
     }
@@ -1671,6 +1693,8 @@ def cli_try(args: argparse.Namespace) -> int:
 
     status = res.get("status", "error")
     ms = res.get("elab_ms") or res.get("wall_ms") or 0.0
+    if at := places.describe(res):
+        print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')} in {at}")
     if status == "proved":
         print(f"PROVED ({ms:.0f} ms): no goals remaining")
         return 0
@@ -1713,6 +1737,7 @@ def cli_try_many(args: argparse.Namespace) -> int:
         "file_path": str(f),
         "line": args.line,
         "col": args.col,
+        "sorry": args.sorry,
         "tactics": list(args.tactics),
         "timeout": args.timeout,
         "stop_on_proved": not bool(args.all),
@@ -1742,6 +1767,8 @@ def cli_try_many(args: argparse.Namespace) -> int:
     if err := res.get("error"):
         print(f"ERROR ({ms:.0f} ms): {err}", file=sys.stderr)
         return 1
+    if at := places.describe(res):
+        print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')} in {at}")
     results = res.get("results") or []
     proved_tac = res.get("proved_tactic")
     if proved_tac is not None:
@@ -1769,6 +1796,14 @@ def _try_item_line(item: dict[str, Any]) -> str:
         if msg:
             extra = f": {str(msg).splitlines()[0][:100]}"
     return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}"
+
+
+def _add_place_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("line", metavar="PLACE",
+                   help="a line; or a declaration's name, with or without its namespaces: its first `sorry`, else its "
+                        "first error, else its first tactic; or `sorry`, for the only one in the file")
+    p.add_argument("--col", type=int, default=None, help="with a line: the column, from 0")
+    p.add_argument("--sorry", type=int, default=None, metavar="N", help="with a name: its N-th `sorry`, from 1")
 
 
 def _add_overlay_args(p: argparse.ArgumentParser) -> None:
@@ -1831,21 +1866,19 @@ def build_parser() -> argparse.ArgumentParser:
                          help="exit 1 when a file has a warning, as `lean -DwarningAsError=true` does")
     _add_overlay_args(p_check)
 
-    p_goals = sub.add_parser("goals", help="Show open proof goals at <file> <line> [col]")
+    p_goals = sub.add_parser("goals", help="Show the open goals at a line, or in a declaration given by name")
     p_goals.add_argument("file")
-    p_goals.add_argument("line", type=int)
-    p_goals.add_argument("--col", type=int, default=None)
+    _add_place_args(p_goals)
     p_goals.add_argument("--root", default=None)
     p_goals.add_argument("--session-dir", default=None)
     p_goals.add_argument("--timeout", type=float, default=60.0)
     p_goals.add_argument("--json", action="store_true")
     _add_overlay_args(p_goals)
 
-    p_try = sub.add_parser("try", help="Try a tactic at <file> <line> in an isolated forked child without editing <file>")
+    p_try = sub.add_parser("try", help="Try a tactic at a line, or in a declaration given by name, without editing the file")
     p_try.add_argument("file")
-    p_try.add_argument("line", type=int)
+    _add_place_args(p_try)
     p_try.add_argument("tactic")
-    p_try.add_argument("--col", type=int, default=None)
     p_try.add_argument("--timeout", type=float, default=10.0)
     p_try.add_argument("--root", default=None)
     p_try.add_argument("--session-dir", default=None)
@@ -1854,12 +1887,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_try_many = sub.add_parser(
         "try-many",
-        help="Try multiple candidate tactics in parallel at <file> <line> without editing <file>",
+        help="Try multiple candidate tactics in parallel at a line, or in a declaration, without editing the file",
     )
     p_try_many.add_argument("file")
-    p_try_many.add_argument("line", type=int)
+    _add_place_args(p_try_many)
     p_try_many.add_argument("tactics", nargs="+", help="One or more candidate tactics to test in parallel")
-    p_try_many.add_argument("--col", type=int, default=None)
     p_try_many.add_argument("--timeout", type=float, default=10.0, help="Per-tactic timeout in seconds (default 10)")
     p_try_many.add_argument("--all", action="store_true", help="Evaluate all tactics even after one closes all goals")
     p_try_many.add_argument("--parallel", type=int, default=4, help="Max concurrent forked tactic children (1-8)")

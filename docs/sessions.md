@@ -65,6 +65,14 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
   proof state. It stops the others as soon as one closes all goals; `--all` runs every
   candidate. `--parallel` sets how many run at once (default 4, at most 8) and `--timeout`
   the limit per tactic (default 10 s).
+- `FILE THEOREM` works in place of `FILE LINE` in all three, and still means the same proof after an edit
+  moved every line: `goals Foo.lean add_swap`, `try-many Foo.lean add_swap "simp" "omega"`. It is the
+  proof's first `sorry`, else its first error, else its first tactic; the output says which, and lists the
+  other `sorry`s. `--sorry 2` takes the second one.
+  - The name can leave out its namespaces. If two declarations fit, both are listed and nothing runs.
+  - The name is looked up in the file's text, so it works while the file, or the statement itself, has
+    errors. A theorem an attribute generates (`foo_assoc` of `@[reassoc]`) gives the one it is written on.
+  - `sorry` as the name is the only `sorry` of the file, for an `example` or an unnamed instance.
 - `try-many --stream` prints each tactic's result as soon as it finishes, with when it finished
   (`@12 ms` from the start of the batch), and the summary at the end. With `--json` it prints a
   `{"event": "start", "goals_before": ...}` line, one `{"event": "result", "t_ms": ...}` line per
