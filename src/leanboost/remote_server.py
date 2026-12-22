@@ -38,6 +38,8 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any
 
+from . import artifacts
+from .config import setting
 from .engine import Engine, Worker, WorkerSpec
 from .firecracker_engine import DEFAULT_FC_WORK, FirecrackerEngine, UnixHTTPConnection, UnixSocketEngine
 from .local_engine import LocalForkEngine
@@ -54,9 +56,9 @@ from .toolchain import (
 )
 
 DEFAULT_REMOTE_DIR = Path(os.environ.get("LEANBOOST_REMOTE_DIR") or CACHE_ROOT / "remote")
-DEFAULT_REMOTE_IDLE = float(os.environ.get("LEANBOOST_REMOTE_IDLE", "3600"))
+DEFAULT_REMOTE_IDLE = float(setting("LEANBOOST_REMOTE_IDLE", "3600") or 3600)
 DEFAULT_REMOTE_MEM_PCT = float(os.environ.get("LEANBOOST_REMOTE_MEMORY_PERCENT", "65"))
-DEFAULT_REMOTE_CAS_MAX_MIB = int(os.environ.get("LEANBOOST_REMOTE_CAS_MAX_MIB", "4096"))
+DEFAULT_REMOTE_CAS_MAX_MIB = int(setting("LEANBOOST_REMOTE_CAS_MAX_MIB", "4096") or 4096)
 DEFAULT_REMOTE_MAX_ENVS = int(os.environ.get("LEANBOOST_REMOTE_MAX_ENVS", "32"))
 MAX_JSON_BODY_BYTES = 16 << 20
 MAX_REQUEST_TIMEOUT_S = 86400.0
@@ -183,6 +185,8 @@ class CASStore:
         self._digests_hit = 0
         self._uploads = 0
         self._bytes_uploaded = 0
+        self._fetched = 0
+        self._bytes_fetched = 0
         self._evicted_blobs = 0
         self._evicted_envs = 0
         self._since_prune_uploads = 0
@@ -269,10 +273,32 @@ class CASStore:
                 raise ValueError(f"CAS upload exceeds total decompressed size cap ({MAX_CAS_TOTAL_DECOMPRESSED_BYTES} bytes)")
             self.put_bytes(digest, raw)
             stored += 1
-        should_prune = False
         with self._stats_lock:
             self._uploads += stored
             self._bytes_uploaded += total_raw
+        self._prune_if_due(stored)
+        return stored
+
+    def fetch(self, url: str, archives: list[dict[str, Any]], leantar: Path) -> list[str]:
+        """Store the files of these Lake cache archives that the client asked for; the digests stored."""
+        stored: list[str] = []
+        size = 0
+        for digest, path in artifacts.fetch(url, archives, leantar=leantar, work=self.objs_dir):
+            dst = self.path_for(digest)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            size += path.stat().st_size
+            os.replace(path, dst)
+            os.utime(dst, None)  # unpacked with an old date, which would make it the first to be evicted
+            stored.append(digest)
+        with self._stats_lock:
+            self._fetched += len(stored)
+            self._bytes_fetched += size
+        self._prune_if_due(len(stored))
+        return stored
+
+    def _prune_if_due(self, stored: int) -> None:
+        should_prune = False
+        with self._stats_lock:
             self._since_prune_uploads += stored
             now = time.monotonic()
             if self.max_bytes > 0 and (self._since_prune_uploads >= 256 or now - self._last_prune_at >= 300.0):
@@ -281,7 +307,6 @@ class CASStore:
                 should_prune = True
         if should_prune:
             self.prune(min_age_s=CAS_PRUNE_MIN_AGE_S)
-        return stored
 
     def prune(
         self,
@@ -352,6 +377,8 @@ class CASStore:
                 "hit_rate": hit_rate,
                 "uploads": self._uploads,
                 "uploaded_mib": round(self._bytes_uploaded / (1 << 20), 2),
+                "fetched": self._fetched,
+                "fetched_mib": round(self._bytes_fetched / (1 << 20), 2),
                 "evicted_blobs": self._evicted_blobs,
                 "evicted_envs": self._evicted_envs,
             }
@@ -688,6 +715,7 @@ class RemoteSessionHub:
         self._inflight_lock = threading.Lock()
         self._texts_lock = threading.Lock()
         self._texts: OrderedDict[str, str] = OrderedDict()
+        self._env_lists: OrderedDict[str, list[dict[str, str]]] = OrderedDict()
         self._metrics = RemoteMetrics()
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=max(4, self.max_inflight * 2))
 
@@ -721,6 +749,23 @@ class RemoteSessionHub:
             if txt is not None:
                 self._texts.move_to_end(sha)
             return txt
+
+    def _env_files(self, req: dict[str, Any]) -> list[dict[str, str]] | None:
+        """The request's list of built files, or the one sent before under its `env_key`; None when that is gone."""
+        key = str(req.get("env_key") or "")
+        files = req.get("env_files")
+        with self._texts_lock:
+            if files is None and key:
+                files = self._env_lists.get(key)
+                if files is None:
+                    return None
+            files = list(files or [])
+            if key:
+                self._env_lists[key] = files
+                self._env_lists.move_to_end(key)
+                while len(self._env_lists) > 128:
+                    self._env_lists.popitem(last=False)
+        return files
 
     def _worker_key(
         self, sysroot: Path, manifest_id: str, env_id: str, header_src: str, lean_options: dict[str, str]
@@ -781,7 +826,9 @@ class RemoteSessionHub:
         op = str(req.get("op") or "")
         toolchain = str(req.get("toolchain") or "")
         lake_manifest = req.get("lake_manifest")
-        env_files = list(req.get("env_files") or [])
+        env_files = self._env_files(req)
+        if env_files is None:
+            return 409, {"ok": False, "need_env": True}
         workspace_id = str(req.get("workspace_id") or "default")
         rel_path = str(req.get("rel_path") or "<remote>")
         module_name = str(req.get("module_name") or "")
@@ -923,6 +970,8 @@ class RemoteSessionHub:
                 )
                 if header_errors := w.ready_info.get("header_errors"):
                     out.setdefault("header_errors", header_errors)
+                if env_key := req.get("env_key"):
+                    out["env_key"] = env_key
                 return 200, out
             except Exception as exc:
                 self._metrics.record(op, cold=cold, wall_ms=(time.monotonic() - t_exec0) * 1000.0, ok=False)
@@ -1271,6 +1320,12 @@ def make_handler(hub: RemoteSessionHub, last_activity: list[float], stop_event: 
                 if path == "/api/v1/cas/missing":
                     missing = hub.cas.missing([str(d) for d in body.get("digests") or []])
                     self._send_json(200, {"ok": True, "missing": missing})
+                    return
+                if path == "/api/v1/cas/fetch":
+                    sysroot = hub.manifests.resolve_sysroot(str(body.get("toolchain") or ""))
+                    got = hub.cas.fetch(str(body.get("url") or ""), list(body.get("archives") or []),
+                                        sysroot / "bin" / "leantar")
+                    self._send_json(200, {"ok": True, "stored": got})
                     return
                 if path == "/api/v1/manifests/ensure":
                     with hub.track_manifest_op():

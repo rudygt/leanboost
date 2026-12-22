@@ -29,7 +29,7 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from . import progress
+from . import artifacts, progress
 from .config import config_path, setting
 from .engine import WorkerSpec
 from .firecracker_engine import UnixHTTPConnection
@@ -546,6 +546,9 @@ class RemoteWorker:
         self.lake_manifest = lake_manifest
         self._cone_by_sha: dict[str, Path] = {sha: p for _, p, sha in cone}
         self._env_files = [{"path": rel, "sha256": sha} for rel, _, sha in cone]
+        # A large project has thousands of files: the list goes once, then only its digest.
+        self._env_key = hashlib.sha256(json.dumps(self._env_files).encode("utf-8")).hexdigest() if cone else ""
+        self._env_known = False
         ws_seed = str(spec.project_dir or os.getcwd())
         self.workspace_id = hashlib.sha256(ws_seed.encode("utf-8")).hexdigest()[:12]
         self._sent_shas: set[str] = set()
@@ -569,7 +572,10 @@ class RemoteWorker:
         missing = [str(d) for d in res.get("missing") or []]
         if not missing:
             return
-        to_send = [(d, self._cone_by_sha[d]) for d in missing if d in self._cone_by_sha]
+        wanted = {d: self._cone_by_sha[d] for d in missing if d in self._cone_by_sha}
+        for d in self._fetch_on_server(wanted):
+            wanted.pop(d, None)
+        to_send = list(wanted.items())
         if to_send:
             progress.note(f"remote {getattr(self.transport, 'target', 'server')}: uploading {len(to_send)} built file(s) of this project")
         # Upload in bounded batches of up to 64 files so frames stay crisp
@@ -584,6 +590,29 @@ class RemoteWorker:
             )
             if ucode != 200 or not ures.get("ok"):
                 raise RuntimeError(f"remote CAS upload failed ({ucode}): {ures}")
+
+    def _fetch_on_server(self, wanted: dict[str, Path]) -> set[str]:
+        """Have the server take what it can from the project's public Lake cache; the digests it then has."""
+        url = setting("LEANBOOST_REMOTE_ARTIFACTS")
+        if not url or not wanted:
+            return set()
+        archives = artifacts.archives_for(wanted, artifacts.revision_dirs(self.spec.sysroot))
+        stored: set[str] = set()
+        if archives:
+            progress.note(f"remote {self.transport.target}: fetching {len(archives)} built module(s) from the project's cache")
+        for i in range(0, len(archives), artifacts.MAX_ARCHIVES):
+            try:
+                code, res = self.transport.request_json(
+                    "POST", "/api/v1/cas/fetch",
+                    {"url": url, "toolchain": self.toolchain, "archives": archives[i : i + artifacts.MAX_ARCHIVES]},
+                    timeout=300.0)
+            except (OSError, http.client.HTTPException) as exc:
+                code, res = 0, {"error": str(exc)}
+            if code != 200 or not res.get("ok"):  # an older server has no such route: upload instead
+                progress.note(f"remote {self.transport.target}: no files from the project's cache ({res.get('error') or code})")
+                break
+            stored.update(str(d) for d in res.get("stored") or [])
+        return stored
 
     def alive(self) -> bool:
         return self._alive
@@ -611,7 +640,7 @@ class RemoteWorker:
             "op": op,
             "toolchain": self.toolchain,
             "lake_manifest": self.lake_manifest,
-            "env_files": self._env_files,
+            "env_key": self._env_key,
             "workspace_id": self.workspace_id,
             "rel_path": str(payload.get("rel_path") or file_path_str or "<lookup>"),
             "module_name": str(payload.get("module_name") or self.spec.module_name),
@@ -648,14 +677,19 @@ class RemoteWorker:
                 f"be installing {self.toolchain or 'the toolchain'}, fetching dependencies and starting a worker, "
                 "which can take a minute or more the first time"
             )
+        if not self._env_known:
+            req["env_files"] = self._env_files
         t0 = time.monotonic()
         try:
-            for _ in range(3):
+            for _ in range(4):
                 code, res = self.transport.request_json(
                     "POST", endpoint, req, timeout=timeout + 30.0
                 )
                 if code == 409 and res.get("need_text") and file_text is not None:
                     req["file_text"] = file_text
+                    continue
+                if code == 409 and res.get("need_env"):
+                    req["env_files"] = self._env_files
                     continue
                 if code == 409 and res.get("missing_digests"):
                     self._sync_missing_cas([str(d) for d in res["missing_digests"]])
@@ -667,6 +701,7 @@ class RemoteWorker:
                     return {"ok": False, "error": str(res.get("error") or f"remote status {code}")}
                 if file_sha:
                     self._sent_shas.add(file_sha)
+                self._env_known = bool(self._env_key) and res.get("env_key") == self._env_key
                 self.native = bool(res.get("native_preloaded", self.native))
                 self._dirty_kib = int(res.get("dirty_kib") or 0)
                 if res.get("cold_parent") and res.get("parent_startup_s"):
@@ -893,6 +928,10 @@ def cli_remote(args: argparse.Namespace) -> int:
                     )
                     return 1
             out = {"ok": True, "target": target, "health": health, "manifest": manifest_res}
+            if manifest_res is None:
+                print("leanboost-remote setup: no project here with a lean-toolchain and a lake-manifest.json, so only "
+                      "the server was set up; run it inside the project, or pass --root, to fetch its dependencies",
+                      file=sys.stderr)
             if args.json:
                 print(json.dumps(out))
             else:

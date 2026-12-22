@@ -9,6 +9,11 @@ call. The file keeps the engine and the remote's SSH settings instead; `leanboos
     target = "lean-worker"            # an SSH target, or unix:///path/to/server.sock
     ssh = "ssh -i ~/.ssh/worker_key"  # the SSH command and flags
     backend = "auto"                  # how the server runs workers
+    artifacts = "https://..."         # the project's public Lake cache, which the server downloads from
+
+    [server]                          # on the server itself
+    cache_mib = "51200"               # disk for the projects' built files
+    idle = "3600"                     # seconds without requests before it stops
 
 A variable that is set and not empty wins over the file. Tokens are not read from the file: keep them in the
 environment. `LEANBOOST_CONFIG` names another file; `XDG_CONFIG_HOME` moves the default one.
@@ -28,6 +33,9 @@ SETTINGS: dict[str, tuple[str, ...]] = {
     "LEANBOOST_REMOTE": ("remote", "target"),
     "LEANBOOST_REMOTE_SSH": ("remote", "ssh"),
     "LEANBOOST_REMOTE_BACKEND": ("remote", "backend"),
+    "LEANBOOST_REMOTE_ARTIFACTS": ("remote", "artifacts"),
+    "LEANBOOST_REMOTE_CAS_MAX_MIB": ("server", "cache_mib"),
+    "LEANBOOST_REMOTE_IDLE": ("server", "idle"),
 }
 
 
