@@ -180,6 +180,18 @@ print(json.dumps({"ok": True, "sock": str(sock), "build": build_id, "health": he
 """
 
 
+def _end_with_this_process(pid: int) -> subprocess.Popen[bytes] | None:
+    """Stop the child `pid` when this process ends, also when it is killed. A shell waits on a pipe that only this
+    process holds open. Left behind, an SSH tunnel would keep its connection and hold the project's directory in use.
+
+    To call it off, kill the shell before `pid` is reaped."""
+    try:
+        return subprocess.Popen(["/bin/sh", "-c", 'read -r _; kill "$1"', "sh", str(pid)], cwd="/", stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:  # the tunnel works without it
+        return None
+
+
 class RemoteTransport:
     """Persistent HTTP/1.1 client over a direct or SSH-forwarded Unix domain socket."""
 
@@ -198,6 +210,7 @@ class RemoteTransport:
         self._remote_sock_str: str | None = None
         self._tunnel_dir: Path | None = None
         self._ssh_proc: subprocess.Popen[bytes] | None = None
+        self._tunnel_guard: subprocess.Popen[bytes] | None = None
         self._closed = False
         self.remote_health: dict[str, Any] = {}  # the daemon's `/health`, as the last bootstrap read it
 
@@ -310,9 +323,11 @@ class RemoteTransport:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
+            self._tunnel_guard = _end_with_this_process(proc.pid)
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    self._stop_guard()
                     out = proc.stdout.read().decode("utf-8", "replace") if proc.stdout else ""
                     if proc.stdout:
                         proc.stdout.close()
@@ -336,6 +351,7 @@ class RemoteTransport:
                         finally:
                             conn.close()
                 time.sleep(0.03)
+            self._stop_guard()
             proc.kill()
             proc.wait()
             shutil.rmtree(tdir, ignore_errors=True)
@@ -389,7 +405,16 @@ class RemoteTransport:
                 conn.close()
         raise ConnectionError(f"remote request {method} {path} failed: {last_exc}")
 
+    def _stop_guard(self) -> None:
+        if self._tunnel_guard is not None:
+            self._tunnel_guard.kill()
+            self._tunnel_guard.wait()
+            if self._tunnel_guard.stdin:
+                self._tunnel_guard.stdin.close()
+            self._tunnel_guard = None
+
     def _stop_tunnel_locked(self) -> None:
+        self._stop_guard()  # first: it knows the tunnel by a process id that is free once the tunnel is gone
         if self._ssh_proc is not None:
             if self._ssh_proc.poll() is None:
                 self._ssh_proc.terminate()

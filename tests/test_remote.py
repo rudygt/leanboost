@@ -9,6 +9,7 @@ import http.server
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -224,6 +225,61 @@ class TestSSHBootstrapAndEngineSwitch(unittest.TestCase):
         self.assertEqual(calls[0][1], "")
         self.assertTrue(len(calls[1][1]) > 100)
         self.assertIn("python3 -c", calls[0][0][-1])
+
+    # Stands in for `ssh -L LOCAL:REMOTE HOST`: writes its pid, and with SERVE set answers /health on LOCAL.
+    FAKE_SSH = """import http.server, os, socketserver, sys, time
+    open(os.environ["PIDFILE"] + ".new", "w").write(str(os.getpid()))
+    os.rename(os.environ["PIDFILE"] + ".new", os.environ["PIDFILE"])
+    if not os.environ.get("SERVE"):
+        time.sleep(60)
+    class H(http.server.BaseHTTPRequestHandler):
+        def address_string(self): return "client"
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(200); self.send_header("Content-Length", "12"); self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+    socketserver.UnixStreamServer(sys.argv[sys.argv.index("-L") + 1].split(":")[0], H).serve_forever()
+    """.replace("\n    ", "\n")
+
+    def _gone(self, pid: int, message: str) -> None:
+        deadline = time.monotonic() + 5
+        while (stat := subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True,
+                                      check=False).stdout.strip()) and not stat.startswith("Z"):
+            self.assertLess(time.monotonic(), deadline, message)
+            time.sleep(0.02)
+
+    def test_the_tunnel_ends_with_a_client_that_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake, pidfile = Path(td) / "ssh.py", Path(td) / "pid"
+            fake.write_text(self.FAKE_SSH)
+            code = ("import sys\nfrom leanboost.remote_engine import RemoteTransport\n"
+                    "t = RemoteTransport('worker@example.invalid', ssh_cmd=sys.argv[1])\n"
+                    "t._ensure_remote_deployed = lambda: '/nowhere.sock'\nt.ensure_connected()\n"
+                    "print('connected', flush=True)\nsys.stdin.read()\n")
+            client = subprocess.Popen([sys.executable, "-c", code, shlex.join([sys.executable, str(fake)])],
+                                      env={**os.environ, "PIDFILE": str(pidfile), "SERVE": "1"},
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            try:
+                self.assertEqual(client.stdout.readline(), b"connected\n")
+                pid = int(pidfile.read_text())
+            finally:
+                client.kill()
+                client.communicate()
+            self._gone(pid, "the tunnel outlived its client")
+
+    def test_closing_the_transport_ends_the_tunnel_and_its_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake, pidfile = Path(td) / "ssh.py", Path(td) / "pid"
+            fake.write_text(self.FAKE_SSH)
+            with patch.dict(os.environ, {"PIDFILE": str(pidfile), "SERVE": "1"}):
+                t = RemoteTransport("worker@example.invalid", ssh_cmd=shlex.join([sys.executable, str(fake)]))
+                with patch.object(t, "_ensure_remote_deployed", return_value="/nowhere.sock"):
+                    t.ensure_connected()
+                guard = t._tunnel_guard
+                t.close()
+            self.assertIsNotNone(guard.poll())
+            self.assertIsNone(t._tunnel_guard)
+            self._gone(int(pidfile.read_text()), "the tunnel outlived its transport")
 
     def test_remote_daemon_build_replaces_daemon_when_explicit_engine_differs(self) -> None:
         fake_health = {"ok": True, "build": BUILD_ID, "engine": "unix_socket"}
