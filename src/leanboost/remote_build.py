@@ -245,7 +245,8 @@ class Builds:
                              "`leanboost-session remote setup`")
         sysroot = self.manifests.resolve_sysroot(toolchain)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE_", "GIT_"))}
-        env.update(ELAN_TOOLCHAIN=str(sysroot), PATH=f"{sysroot / 'bin'}:{env.get('PATH', '')}", LAKE_CACHE_DIR=str(lake_dir),
+        # By its name, not its directory: Lake looks a project's published outputs up under the toolchain's name.
+        env.update(ELAN_TOOLCHAIN=toolchain or str(sysroot), PATH=f"{sysroot / 'bin'}:{env.get('PATH', '')}", LAKE_CACHE_DIR=str(lake_dir),
                    LAKE_ARTIFACT_CACHE="1", GIT_TERMINAL_PROMPT="0", LEAN_NUM_THREADS=str(max(1, cpu_count() - 1)))
         self._checkout(job, src, env)
         packages = src / ".lake" / "packages"

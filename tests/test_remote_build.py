@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.server
 import io
 import os
 import shutil
@@ -18,7 +19,7 @@ from leanboost import remote_build
 from leanboost.remote_engine import RemoteEngine
 from leanboost.remote_server import RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
 from leanboost.session import FileSessionPool
-from leanboost.toolchain import find_lean_sysroot
+from leanboost.toolchain import find_lean_sysroot, lean_version
 
 SYSROOT = find_lean_sysroot(None)
 LAKE = str(SYSROOT / "bin" / "lake")
@@ -132,6 +133,31 @@ class RemoteBuild(unittest.TestCase):
         self.assertNotEqual(rc, 0)  # the client's own verdict, with Lean's message
         self.assertIn("Bad.lean:2:", out)
         self.assertNotIn("Built P.B", out)
+
+    def test_published_outputs_are_looked_up_under_the_toolchains_name(self) -> None:
+        asked: list[str] = []
+
+        class Cache(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                asked.append(self.path)
+                self.send_error(404)
+
+            def log_message(self, *_: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cache)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        name = f"leanprover/lean4:v{lean_version(SYSROOT)}"
+        (self.root / "lean-toolchain").write_text(name + "\n")
+        url = f"http://127.0.0.1:{srv.server_port}/artifacts/Own/Repo"
+        with mock.patch.dict(os.environ, {"LEANBOOST_REMOTE_ARTIFACTS": url}):
+            res = self.pool.remote_build(["+P.A"], self.base)
+        self.assertIn("cache get failed", res["error"])  # nothing is published there: no build of the whole project
+        self.assertTrue(asked)
+        for path in asked:
+            self.assertIn(f"/revisions/Own/Repo/tc/{name.replace('/', '--').replace(':', '---')}/", path)
 
     def test_a_build_nobody_waits_for_is_stopped(self) -> None:
         (self.root / "P" / "Slow.lean").write_text("#eval IO.sleep 60000\n")
