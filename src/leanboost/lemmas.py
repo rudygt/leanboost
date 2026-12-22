@@ -99,6 +99,13 @@ def _built(package: str, lib: Path) -> list[ModuleFile]:
 TOOLCHAIN_ROOTS = ("Init", "Std", "Lean")
 
 
+def _lean_build(olean: Path) -> bytes:
+    """What Lean compares before it reads an `.olean`: the format version, the Lean version and its commit."""
+    with olean.open("rb") as f:
+        header = f.read(80)
+    return header[5:6] + header[7:]  # after `olean`; byte 6 holds flags
+
+
 def built_modules(checkout: Path, *, dependencies: bool = True) -> list[ModuleFile]:
     """Every module with a built `.olean`: the checkout's own, each Lake dependency's, then the toolchain's."""
     mods = _built(package_name(checkout), checkout / ".lake" / "build" / "lib" / "lean")
@@ -131,17 +138,23 @@ def scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
 
 
 def index(checkout: Path, *, dependencies: bool = True) -> dict[str, Any]:
-    """Bring the checkout's catalog up to date with what is built now."""
+    """Bring the checkout's catalog up to date with what is built now.
+
+    After a toolchain bump, the `.olean` of a module Lake has not rebuilt yet is still there, and Lean refuses to
+    read it. Such a module keeps the theorems it had in the catalog, if any, until it is rebuilt."""
     t0 = time.monotonic()
     catalog = open_catalog(checkout)
     try:
         built = built_modules(checkout, dependencies=dependencies)
-        stale = catalog.stale(built)
-        rows = scan(toolchain_sysroot(checkout), stale)
+        changed = catalog.stale(built)
+        sysroot = toolchain_sysroot(checkout)
+        current = _lean_build(sysroot / "lib" / "lean" / "Init.olean")
+        stale = [m for m in changed if _lean_build(m.olean) == current]
+        rows = scan(sysroot, stale)
         catalog.replace_modules(stale, rows)
         gone = catalog.modules() - {m.module for m in built} if dependencies else set()
         catalog.drop_modules(gone)
-        return {"built": len(built), "scanned": len(stale), "theorems_scanned": len(rows), "dropped": len(gone),
+        return {"built": len(built), "scanned": len(stale), "other_lean": len(changed) - len(stale), "theorems_scanned": len(rows), "dropped": len(gone),
                 **catalog.counts(), "seconds": round(time.monotonic() - t0, 1), "store": str(catalog.db_path)}
     finally:
         catalog.close()
@@ -195,7 +208,8 @@ def cmd_index(args: argparse.Namespace) -> int:
     else:
         print(f"{report['modules']} modules, {report['theorems']} theorems in {report['store']}; rescanned "
               f"{report['scanned']} of {report['built']} built modules ({report['theorems_scanned']} theorems) "
-              f"in {report['seconds']} s" + (f"; dropped {report['dropped']} no longer built" if report["dropped"] else ""))
+              f"in {report['seconds']} s" + (f"; dropped {report['dropped']} no longer built" if report["dropped"] else "")
+              + (f"; left out {report['other_lean']} built by another Lean version" if report["other_lean"] else ""))
     return 0
 
 
