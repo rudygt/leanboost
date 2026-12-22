@@ -22,7 +22,7 @@ from leanboost.session import (
 )
 from leanboost.session import main as session_cli
 from leanboost.lemmas import built_modules
-from leanboost.toolchain import DYLIB_SUFFIX, find_lean_sysroot
+from leanboost.toolchain import DYLIB_SUFFIX, find_lean_sysroot, lean_version
 
 
 def _has_toolchain() -> bool:
@@ -805,6 +805,21 @@ class TestFileSession(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertGreaterEqual(res.get("reused_cmds", 0), 2, res)
 
+    def test_a_tactic_that_runs_a_program_works_in_a_request(self) -> None:
+        """Requests run in forks of the worker, and from Lean 4.38 on starting a process needs the thread of
+        libuv's event loop, which a fork does not inherit."""
+        if lean_version(find_lean_sysroot()).startswith("4.37."):
+            self.skipTest("known to hang on Lean 4.37, whose event loop a fork cannot start again")
+        f = self.tmp / "Program.lean"
+        # The solver `bv_decide` runs, which is only in the toolchain's `bin`.
+        run = '(run_tac discard <| IO.Process.output {cmd := "cadical", args := #["--version"]})'
+        f.write_text("import Lean\nopen Lean Elab Tactic\n\ntheorem s : True := by\n  sorry\n", encoding="utf-8")
+        self.assertTrue(self.pool.check(f)["ok"])
+        res = self.pool.try_many(f, 5, [f"({run}; trivial)", "omega"], timeout=20.0, stop_on_proved=False)
+        self.assertEqual(res["results"][0]["status"], "proved", res)
+        f.write_text(f.read_text().replace("sorry", f"{run}\n  trivial"), encoding="utf-8")
+        self.assertTrue(self.pool.check(f, timeout=20.0)["ok"])
+
     def test_the_interface_after_an_edit_that_adds_internal_constants_matches_a_fresh_elaboration(self) -> None:
         """A proof edit can add internal constants: `omega`'s `_proof_1`, a `native_decide` axiom, an
         auxiliary lemma that a later, unchanged theorem then shares through the auxiliary-lemma cache. The
@@ -834,6 +849,10 @@ class TestFileSession(unittest.TestCase):
             with self.subTest(label):
                 f = self.tmp / f"Internals{len(label)}.lean"
                 f.write_text(base, encoding="utf-8")
+                if label == "native_decide" and tuple(
+                        int(x) for x in lean_version(find_lean_sysroot()).split("-")[0].split(".")[:2]) >= (4, 38):
+                    base = "set_option trustEvalAsAxioms true\n\n" + base  # 4.38 refuses native_decide without it
+                    f.write_text(base, encoding="utf-8")
                 before = axioms(self.pool.interface(f))
                 f.write_text(base.replace(old, new), encoding="utf-8")
                 self.assertTrue(self.pool.check(f).get("ok"))

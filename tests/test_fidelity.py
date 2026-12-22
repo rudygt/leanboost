@@ -10,7 +10,7 @@ from unittest.mock import patch
 from leanboost.fidelity import compare_interface, compare_profile
 from leanboost.session import FileSessionPool
 from leanboost.session import main as session_cli
-from leanboost.toolchain import find_lean_sysroot
+from leanboost.toolchain import find_lean_sysroot, lean_version
 
 
 def _has_lean() -> bool:
@@ -316,6 +316,40 @@ class TestProfileAndFidelityWithLean(unittest.TestCase):
         v_def = compare_interface(base_iface, self.pool.interface(f))
         self.assertFalse(v_def["ok"], v_def)
         self.assertTrue(any(x["kind"] == "value_changed" and x["decl"] == "f" for x in v_def["violations"]))
+
+    def test_axioms_of_an_imported_theorem_whose_proof_is_not_loaded(self) -> None:
+        """A `module` file imports theorems without their proofs. Up to Lean 4.37 the import records the axioms;
+        from 4.38 on Lake loads the proofs, and an import it cannot load is named, not taken for axiom-free."""
+        sysroot = find_lean_sysroot()
+        proj = self.tmp / "axioms-project"
+        proj.mkdir()
+        (proj / "lean-toolchain").write_text(sysroot.name.replace("---", ":").replace("--", "/") + "\n")
+        (proj / "lakefile.toml").write_text('name = "ax"\n[[lean_lib]]\nname = "Ax"\nglobs = ["Ax.*"]\n')
+        (proj / "Ax").mkdir()
+        (proj / "Ax" / "Lib.lean").write_text(
+            "module\npublic theorem lib (p q : Prop) (h : p ↔ q) : p = q := propext h\n", encoding="utf-8")
+        f = proj / "Ax" / "Use.lean"
+        base_src = "module\npublic import Ax.Lib\npublic theorem t (p : Prop) : p = p := rfl\n"
+        f.write_text(base_src, encoding="utf-8")
+        pool = FileSessionPool(root=proj, max_open=1, lean_options={})
+        self.addCleanup(pool.close)
+        base = pool.interface(f)
+        self.assertTrue(base["ok"], base)
+        self.assertEqual(base["declarations"][0]["axioms"], [])
+
+        f.write_text(base_src.replace(":= rfl", ":= lib p p Iff.rfl"), encoding="utf-8")
+        used = pool.interface(f)
+        self.assertTrue(used["ok"], used)
+        self.assertEqual(used["declarations"][0]["axioms"], ["propext"])
+        self.assertEqual({v["kind"] for v in compare_interface(base, used)["violations"]}, {"new_axioms"})
+
+        if tuple(int(x) for x in lean_version(sysroot).split("-")[0].split(".")[:2]) >= (4, 38):
+            for proof in (proj / ".lake").rglob("Lib.olean.private"):
+                proof.unlink()
+            blind = pool.interface(f)
+            self.assertTrue(blind["ok"], blind)
+            self.assertIn("unresolved import lib", blind["declarations"][0]["axioms"])
+            self.assertEqual({v["kind"] for v in compare_interface(base, blind)["violations"]}, {"new_axioms"})
 
     def test_interface_fidelity_rejects_changed_attributes(self) -> None:
         f = self.tmp / "Attrs.lean"

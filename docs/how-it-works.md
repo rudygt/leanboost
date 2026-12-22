@@ -41,4 +41,4 @@
   a proof edit it reuses the later commands' checkpoints like any check does: those still hold
   the old proof, so each constant is read from the state of the command that declared it, and
   axioms are collected through that current version (imported constants use Lean's
-  `collectAxioms`).
+  `collectAxioms`, and from 4.38 on `lake collect-axioms` where a proof is not loaded).

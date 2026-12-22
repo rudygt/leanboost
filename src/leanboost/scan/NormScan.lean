@@ -184,10 +184,11 @@ partial def hashExpr128 (e : Expr) : StateM HashState Hash128 := do
       let hv ← hashExpr128 v
       let hb ← hashExpr128 b
       pure <| mix128 (combine128 (combine128 (combine128 (mix128 hn 46 1) 47 ht) 48 hv) 49 hb) 50 (if nd then 1 else 0)
-    | .lit (.natVal k) =>
-      pure <| hashString128 ⟨0x110, 0x111⟩ 51 (toString k)
-    | .lit (.strVal s) =>
-      pure <| hashString128 ⟨0x112, 0x113⟩ 52 s
+    | .lit l =>
+      -- Not a `match`: Lean 4.38 added byte array literals, which no pattern can name on older versions.
+      if let .natVal k := l then pure <| hashString128 ⟨0x110, 0x111⟩ 51 (toString k)
+      else if let .strVal s := l then pure <| hashString128 ⟨0x112, 0x113⟩ 52 s
+      else pure <| hashString128 ⟨0x114, 0x115⟩ 56 (reprStr l)
     | .mdata md b =>
       let (hmd, nc1) := hashMData128 md (← get).nameCache
       modify fun s => { s with nameCache := nc1 }

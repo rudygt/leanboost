@@ -268,6 +268,7 @@ class LocalForkWorker:
         env = dict(os.environ)
         env["LEAN_SYSROOT"] = str(sysroot)
         env["LEAN_PATH"] = full_lp
+        env["PATH"] = f"{env.get('PATH', '')}:{sysroot / 'bin'}"  # `cadical`, which `bv_decide` runs
         prepend_library_path(env, lib_lean)
         env["LEANBOOST_HEADER_FILE"] = str(hdr_file)
         env["LEANBOOST_FILE_NAME"] = spec.init_rel_path
