@@ -22,6 +22,8 @@
 #include <sys/syscall.h>
 #endif
 #ifdef __APPLE__
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <sys/event.h>
 #endif
 #include <sys/socket.h>
@@ -48,6 +50,7 @@ extern int *__errno_location(void);
 #define ENOTSOCK 88
 
 #define RTLD_NEXT ((void *)-1L)
+#define RTLD_DEFAULT ((void *)0)
 extern void *dlsym(void *handle, const char *symbol);
 typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;
 extern int dladdr(const void *addr, Dl_info *info);
@@ -153,7 +156,7 @@ extern char *strncpy(char * dst, const char *src, size_t sz);
    serve length-prefixed requests over AF_VSOCK or AF_UNIX without touching Lean's heap for .olean uploads. */
 
 /* fork(), waitpid() and _exit(), so a child can run one request and leave the parent untouched. */
-#if defined(__linux__) && (LEAN_VERSION_MAJOR > 4 || (LEAN_VERSION_MAJOR == 4 && LEAN_VERSION_MINOR >= 38))
+#if (defined(__linux__) || defined(__APPLE__)) && (LEAN_VERSION_MAJOR > 4 || (LEAN_VERSION_MAJOR == 4 && LEAN_VERSION_MINOR >= 38))
 /* What leanboost_reset_task_manager needs from Lean 4.38 and later and the runtime does not export: the variables
    `static task_manager * g_task_manager` and `event_loop global_ev`, and `void event_loop::start()`. Their addresses
    are read from the symbol table of the library that holds the runtime, once. */
@@ -164,6 +167,58 @@ static void (*leanboost_event_loop_start)(void *) = NULL;
 /* Set in a forked child until it resets the task manager. */
 static bool leanboost_forked = false;
 
+static void leanboost_take_symbol(const char *name, void *address) {
+    if (strcmp(name, "_ZN4leanL14g_task_managerE") == 0) {
+        leanboost_task_manager_var = address;
+    } else if (strcmp(name, "_ZN4lean9global_evE") == 0) {
+        leanboost_event_loop = address;
+    } else if (strcmp(name, "_ZN4lean10event_loop5startEv") == 0) {
+        leanboost_event_loop_start = (void (*)(void *))address;
+    }
+}
+
+#ifdef __APPLE__
+/* The symbols of a 64-bit Mach-O library loaded at `base`. Their names have one more `_` in front than in ELF. */
+static void leanboost_read_symbols(const char *file, uint64_t size, char *base) {
+    const struct mach_header_64 *header = (const void *)file;
+    if (size < sizeof(*header) || header->magic != MH_MAGIC_64 || sizeof(*header) + header->sizeofcmds > size) {
+        return;
+    }
+    const struct symtab_command *table = NULL;
+    uint64_t text = 0; /* the address the library was linked for */
+    uint64_t at = sizeof(*header), end = at + header->sizeofcmds;
+    for (uint32_t i = 0; i < header->ncmds && at + sizeof(struct load_command) <= end; i++) {
+        const struct load_command *cmd = (const void *)(file + at);
+        if (cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > end - at) {
+            return;
+        }
+        if (cmd->cmd == LC_SYMTAB && cmd->cmdsize >= sizeof(*table)) {
+            table = (const void *)cmd;
+        } else if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64)) {
+            const struct segment_command_64 *segment = (const void *)cmd;
+            if (strncmp(segment->segname, SEG_TEXT, sizeof(segment->segname)) == 0) {
+                text = segment->vmaddr;
+            }
+        }
+        at += cmd->cmdsize;
+    }
+    if (table == NULL || table->symoff + (uint64_t)table->nsyms * sizeof(struct nlist_64) > size ||
+        (uint64_t)table->stroff + table->strsize > size) {
+        return;
+    }
+    const struct nlist_64 *symbols = (const void *)(file + table->symoff);
+    for (uint32_t k = 0; k < table->nsyms; k++) {
+        if ((symbols[k].n_type & N_STAB) != 0 || (symbols[k].n_type & N_TYPE) != N_SECT ||
+            symbols[k].n_un.n_strx >= table->strsize) {
+            continue;
+        }
+        const char *name = file + table->stroff + symbols[k].n_un.n_strx;
+        if (name[0] == '_') {
+            leanboost_take_symbol(name + 1, base + (symbols[k].n_value - text));
+        }
+    }
+}
+#else
 struct leanboost_elf_header {
     unsigned char ident[16];
     uint16_t type, machine;
@@ -185,12 +240,45 @@ struct leanboost_elf_symbol {
     uint64_t value, size;
 };
 
+/* The symbols of a 64-bit ELF library loaded at `base`. */
+static void leanboost_read_symbols(const char *file, uint64_t size, char *base) {
+    const struct leanboost_elf_header *elf = (const void *)file;
+    if (size <= sizeof(*elf) || memcmp(elf->ident, "\177ELF\2", 5) != 0 ||
+        elf->shoff + (uint64_t)elf->shnum * sizeof(struct leanboost_elf_section) > size) {
+        return;
+    }
+    const struct leanboost_elf_section *sections = (const void *)(file + elf->shoff);
+    for (unsigned i = 0; i < elf->shnum; i++) {
+        const struct leanboost_elf_section *table = &sections[i];
+        if (table->type != 2 /* SHT_SYMTAB */ || table->link >= elf->shnum) {
+            continue;
+        }
+        const struct leanboost_elf_section *names = &sections[table->link];
+        if (table->offset + table->size > size || names->offset + names->size > size) {
+            continue;
+        }
+        const struct leanboost_elf_symbol *symbols = (const void *)(file + table->offset);
+        for (uint64_t k = 0; k < table->size / sizeof(*symbols); k++) {
+            unsigned type = symbols[k].info & 0xf;
+            if ((type != 1 /* STT_OBJECT */ && type != 2 /* STT_FUNC */) || symbols[k].name >= names->size) {
+                continue;
+            }
+            leanboost_take_symbol(file + names->offset + symbols[k].name, base + symbols[k].value);
+        }
+    }
+}
+#endif
+
+static bool leanboost_have_runtime_symbols(void) {
+    return leanboost_task_manager_var != NULL && leanboost_event_loop != NULL && leanboost_event_loop_start != NULL;
+}
+
 static bool leanboost_find_runtime_symbols(void) {
-    if (leanboost_task_manager_var != NULL && leanboost_event_loop != NULL && leanboost_event_loop_start != NULL) {
+    if (leanboost_have_runtime_symbols()) {
         return true;
     }
     Dl_info lib;
-    void *init = dlsym((void *)0, "lean_init_task_manager");
+    void *init = dlsym(RTLD_DEFAULT, "lean_init_task_manager");
     if (init == NULL || dladdr(init, &lib) == 0) {
         return false;
     }
@@ -204,39 +292,9 @@ static bool leanboost_find_runtime_symbols(void) {
     if (file == MAP_FAILED) {
         return false;
     }
-    const struct leanboost_elf_header *elf = (const void *)file;
-    if ((size_t)size > sizeof(*elf) && memcmp(elf->ident, "\177ELF\2", 5) == 0 &&
-        elf->shoff + (uint64_t)elf->shnum * sizeof(struct leanboost_elf_section) <= (uint64_t)size) {
-        const struct leanboost_elf_section *sections = (const void *)(file + elf->shoff);
-        for (unsigned i = 0; i < elf->shnum; i++) {
-            const struct leanboost_elf_section *table = &sections[i];
-            if (table->type != 2 /* SHT_SYMTAB */ || table->link >= elf->shnum) {
-                continue;
-            }
-            const struct leanboost_elf_section *names = &sections[table->link];
-            if (table->offset + table->size > (uint64_t)size || names->offset + names->size > (uint64_t)size) {
-                continue;
-            }
-            const struct leanboost_elf_symbol *symbols = (const void *)(file + table->offset);
-            for (uint64_t k = 0; k < table->size / sizeof(*symbols); k++) {
-                unsigned type = symbols[k].info & 0xf;
-                if ((type != 1 /* STT_OBJECT */ && type != 2 /* STT_FUNC */) || symbols[k].name >= names->size) {
-                    continue;
-                }
-                const char *name = file + names->offset + symbols[k].name;
-                void *address = (char *)lib.dli_fbase + symbols[k].value;
-                if (strcmp(name, "_ZN4leanL14g_task_managerE") == 0) {
-                    leanboost_task_manager_var = address;
-                } else if (strcmp(name, "_ZN4lean9global_evE") == 0) {
-                    leanboost_event_loop = address;
-                } else if (strcmp(name, "_ZN4lean10event_loop5startEv") == 0) {
-                    leanboost_event_loop_start = (void (*)(void *))address;
-                }
-            }
-        }
-    }
+    leanboost_read_symbols(file, (uint64_t)size, lib.dli_fbase);
     munmap(file, (size_t)size);
-    return leanboost_task_manager_var != NULL && leanboost_event_loop != NULL && leanboost_event_loop_start != NULL;
+    return leanboost_have_runtime_symbols();
 }
 
 static lean_obj_res leanboost_no_runtime_symbols(void) {
