@@ -12,8 +12,7 @@ waiting on to stderr. On top of the session's diagnostics:
   is reported; otherwise the file is put back as it was.
 - An unknown identifier or constant is followed by the closest names in the project's lemma index (after
   `leanboost-lemmas index`), or, when the name exists, by where it is declared (an import is missing).
-- With `--try-command CMD`, a proof with a failed tactic, an unsolved goal or a `sorry` gets a line to copy that tries
-  tactics there: `CMD FILE THEOREM 'TACTIC' 'TACTIC' ...`.
+- With `--goals`, the goal at a `sorry`, and at a failed tactic whose message does not show it, follows the message.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ import contextlib
 import json
 import os
 import re
-import shlex
 import sqlite3
 import sys
 import time
@@ -140,52 +138,66 @@ def name_hints(catalog: Path, home_package: str, diagnostics: list[dict[str, Any
     return out
 
 
-# Errors of a tactic that another tactic in its place can avoid. A wrong name or argument is not one.
-_TACTIC_FAILED = re.compile(
-    r"Tactic `[^`]+` failed|`\w+` (?:made no progress|failed)|The `\w+` tactic failed|\w+ failed\b|omega could not|"
-    r"Type mismatch: After simplification|unsolved goals")
-_MAX_TRY_HINTS = 2
+# Errors of a tactic whose message does not always show the goal it was run on.
+_TACTIC_FAILED = re.compile(r"Tactic `[^`]+` failed|`\w+` (?:made no progress|failed)|The `\w+` tactic failed|\w+ failed\b")
+MAX_GOALS = 3  # places a file whose goal is shown
+MAX_GOAL_CHARS = 1500
+GOALS_BUDGET_S = 5.0  # no further goal is asked for after this long
 
 
-def _shell_word(word: str) -> str:
-    """`word` for a command line; `foo'` as `"foo'"`, which reads better than what `shlex.quote` makes of it."""
-    return f'"{word}"' if "'" in word and not re.search(r'["$`\\!]', word) else shlex.quote(word)
+def _shortened(goal: str) -> str:
+    """`goal` without its first hypotheses when it is long: the last ones and the target say most."""
+    if len(goal) <= MAX_GOAL_CHARS:
+        return goal
+    at = goal.rfind("\n⊢")
+    target = goal[at + 1 :] if at >= 0 else goal
+    if len(target) > MAX_GOAL_CHARS:
+        return target[:MAX_GOAL_CHARS] + " …"
+    kept = goal[max(0, at - (MAX_GOAL_CHARS - len(target))) : max(at, 0)]
+    kept = kept.split("\n", 1)[1] + "\n" if "\n" in kept else ""
+    return f"… (earlier hypotheses left out)\n{kept}{target}"
 
 
-def try_hints(text: str, rel: str, diagnostics: list[dict[str, Any]], command: str) -> list[str]:
-    """For the first proofs that `try` can help with, the `command` that tries tactics there.
-
-    `try FILE THEOREM` goes to the theorem's first `sorry`, else to its first error other than `unsolved goals`
-    (`Place.locate` in `worker/Session.lean`): there is a hint only where that is the place meant."""
-    diags = [d for d in diagnostics if d.get("severity") == "error" or "declaration uses" in str(d.get("message"))]
-    if not any(_TACTIC_FAILED.match(str(d["message"])) or str(d["message"]).startswith("declaration uses") for d in diags):
-        return []
+def goal_places(text: str, diagnostics: list[dict[str, Any]]) -> list[tuple[int, int, int, str]]:
+    """Where a goal is open that no message shows: `(index of the diagnostic, line, column, what is there)`."""
     masked = places.mask(text)
+    lines = masked.split("\n")
     decls = places.declarations(masked)
-    out: list[str] = []
-    for decl in decls:
-        own = [d for d in diags if decl.line <= int(d["line"]) <= decl.last_line]  # in Lean's order, as `Place.locate`
-        if not own or not decl.name:
-            continue
-        body = "\n".join(masked.split("\n")[decl.line - 1 : decl.last_line])
-        errors = [d for d in own if not str(d["message"]).startswith("declaration uses")]
-        steps = [d for d in errors if not str(d["message"]).startswith("unsolved goals")]
-        if places.has_sorry(body):
-            lead = "to try tactics at its `sorry`"
-        elif steps and _TACTIC_FAILED.match(str(steps[0]["message"])):
-            lead = f"to try other tactics at line {steps[0]['line']}"
-        elif errors and not steps:
-            lead = "write `sorry` at the missing step, then"
-        else:
-            continue
-        name = decl.name
-        with contextlib.suppress(places.PlaceError):
-            short = name.rsplit(".", 1)[-1]
-            if places.find_declaration(decls, short) is decl:
-                name = short
-        out.append(f"{lead}: {command} {_shell_word(rel)} {_shell_word(name)} 'TACTIC' 'TACTIC' ...")
-        if len(out) == _MAX_TRY_HINTS:
+    out: list[tuple[int, int, int, str]] = []
+    for i, d in enumerate(diagnostics):
+        message, line = str(d.get("message", "")), int(d.get("line", 0))
+        if message.startswith("declaration uses"):
+            decl = next((x for x in reversed(decls) if x.line <= line), None)
+            if decl is None or line > decl.last_line:
+                continue
+            out += [(i, n, col, "the `sorry`") for n in range(decl.line, decl.last_line + 1)
+                    for col in places.sorry_columns(lines[n - 1])]
+        elif d.get("severity") == "error" and _TACTIC_FAILED.match(message) and "⊢" not in message:
+            out.append((i, line, int(d.get("col", 0)), "this tactic"))
+    return out
+
+
+def open_goals(sock: Path, file: Path, text: str, overlay: bool, diagnostics: list[dict[str, Any]],
+               timeout: float) -> dict[int, list[str]]:
+    """For diagnostics (by index) that leave a goal unseen, the goal. A place Lean has none for is passed over."""
+    out: dict[int, list[str]] = {}
+    shown = 0
+    stop = time.monotonic() + GOALS_BUDGET_S
+    for i, line, col, what in goal_places(text, diagnostics):
+        if shown == MAX_GOALS or time.monotonic() > stop:
             break
+        req = {"op": "goals", "file_path": str(file), "line": line, "col": col, "timeout": min(timeout, 2 * GOALS_BUDGET_S),
+               **({"text": text} if overlay else {})}
+        try:
+            res = _rpc(sock, req, timeout=2 * GOALS_BUDGET_S + 5.0)
+        except (OSError, ValueError):
+            break
+        goals = res.get("goals_before") or []
+        if not res.get("ok") or not goals or (res.get("line"), res.get("col")) != (line, col):
+            continue
+        more = f" (the first of {len(goals)})" if len(goals) > 1 else ""
+        out.setdefault(i, []).append(f"goal at {what} on line {line}{more}:\n{_shortened(str(goals[0]))}")
+        shown += 1
     return out
 
 
@@ -243,21 +255,23 @@ def cli_check(args: argparse.Namespace) -> int:
         elapsed = time.monotonic() - started
         diags = res.get("diagnostics") or []
         hints = name_hints(catalog, home, diags, suggested)
-        tries: list[str] = []
-        if args.try_command and diags:
+        goals: dict[int, list[str]] = {}
+        if args.goals and diags and res.get("status") != "timeout" and not res.get("changed_during_fix"):
             with contextlib.suppress(OSError, UnicodeDecodeError):
                 text = overlay_text if overlay_text is not None else f.read_text(encoding="utf-8")
-                tries = try_hints(text, rel, diags, args.try_command)
+                goals = open_goals(sock, f, text, overlay_text is not None, diags, args.timeout)
         if args.json:
             out = dict(res, fixes=fixes, fixes_kept=kept, name_hints={str(i): h.strip() for i, h in hints.items()})
-            if args.try_command:
-                out["try_hints"] = tries
+            if args.goals:
+                out["goals"] = {str(i): g for i, g in goals.items()}
             print(json.dumps(out, ensure_ascii=False))
         else:
             for i, d in enumerate(diags):
                 print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
                 if i in hints:
                     print(hints[i])
+                for goal in goals.get(i, ()):
+                    print(goal)
             if fixes and kept:
                 for what in fixes:
                     print(f"leanboost-check: {rel}: fixed: {what}")
@@ -274,8 +288,6 @@ def cli_check(args: argparse.Namespace) -> int:
                 print(f"leanboost-check: {rel}: {res.get('error', 'check failed')}", file=sys.stderr)
             if res.get("hint"):
                 print(res["hint"], file=sys.stderr)
-            for line in tries:
-                print(f"leanboost-check: {line}")
             if "diagnostics" in res:
                 counts = {sev: sum(d["severity"] == sev for d in diags) for sev in ("error", "warning")}
                 print(f"leanboost-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) "
