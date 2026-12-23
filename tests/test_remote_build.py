@@ -274,6 +274,49 @@ class RemoteBuild(unittest.TestCase):
         self.assertIn("P/A.lean:1:", res["error"])  # Lean's message, from Lake here
         self.assertFalse(res["ok"])
 
+    def test_files_checked_together_have_their_imports_compiled_in_one_build(self) -> None:
+        self.name_the_toolchain()
+        uses = [self.root / "P" / f"Use{i}.lean" for i in (1, 2)]
+        for use, imports in zip(uses, ("import P.B", "import P.B\nimport P.A"), strict=True):
+            use.write_text(f"{imports}\ntheorem t : b = 6 := rfl\n")
+        self.lake("+P.B")
+        for use in uses:
+            self.assertFalse(self.pool.check(use)["ok"])
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        with mock.patch.object(self.pool, "remote_build", wraps=self.pool.remote_build) as there:
+            self.assertTrue(self.pool.build_imports(uses)["ok"])
+            for use in uses:
+                self.assertEqual(self.pool.check(use)["diagnostics"], [])
+            there.assert_called_once()
+            self.assertEqual(self.pool.build_imports(uses), {"ok": True, "built": 0})  # nothing changed since
+            there.assert_called_once()
+            (self.root / "P" / "A.lean").write_text("def a := nope\n")
+            self.assertFalse(self.pool.build_imports(uses)["ok"])
+            self.assertIn("P/A.lean:1:", self.pool.check(uses[0])["error"])  # its own check says so
+
+    def test_during_a_merge_the_merged_branch_is_no_change_to_send(self) -> None:
+        def git(*args: str) -> str:
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=self.root,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        git("checkout", "-q", "--detach", self.base)
+        (self.root / "P" / "Theirs.lean").write_text("def theirs := 1\n")
+        git("add", "P/Theirs.lean")
+        git("commit", "-qm", "theirs")
+        theirs = git("rev-parse", "HEAD")
+        for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+            git("update-ref", "--no-deref", ref, theirs)
+        git("checkout", "-q", "--detach", self.base)
+        (self.root / "P" / "Ours.lean").write_text("def ours := 1\n")
+        git("add", "P/Ours.lean")
+        git("commit", "-qm", "ours")
+        self.assertEqual(remote_build.public_base(self.root), self.base)
+        git("merge", "-q", "--no-commit", "--no-ff", theirs)
+        self.assertEqual(remote_build.public_base(self.root), theirs)
+        self.assertEqual(list(remote_build.changed_files(self.root, theirs)), ["P/Ours.lean"])
+        git("commit", "-qm", "merged")
+        self.assertEqual(remote_build.public_base(self.root), theirs)
+
     def test_a_check_builds_here_when_the_server_cannot(self) -> None:
         self.name_the_toolchain()
         use = self.root / "P" / "Use.lean"

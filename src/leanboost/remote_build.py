@@ -534,10 +534,16 @@ def _git(root: Path, *args: str) -> str:
 
 
 def public_base(root: Path) -> str | None:
-    """The newest commit of the checkout that the project's public repository has."""
+    """The newest commit of the checkout that the project's public repository has. While a merge waits for its commit, the
+    files are those of the merged branch already: counted from HEAD, all it brings would be a change to send."""
     for ref in ("origin/HEAD", "origin/main", "origin/master"):
         with contextlib.suppress(BuildError, OSError, subprocess.SubprocessError):
-            return _git(root, "merge-base", "HEAD", ref).strip()
+            base = _git(root, "merge-base", "HEAD", ref).strip()
+            with contextlib.suppress(BuildError):
+                merged = _git(root, "merge-base", "MERGE_HEAD", ref).strip()
+                _git(root, "merge-base", "--is-ancestor", base, merged)
+                base = merged
+            return base
     return None
 
 

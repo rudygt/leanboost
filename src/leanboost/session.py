@@ -406,6 +406,7 @@ class FileSessionPool:
         self._source_imports: dict[Path, tuple[tuple[int, int], tuple[str, ...]]] = {}
         self._own_sources: dict[str, Path] = {}  # this package's modules found by `_stale_imports`, kept between walks
         self._confirmed: dict[str, tuple[Any, ...]] = {}
+        self._ran_with: dict[tuple[str, ...], dict[str, Any]] = {}  # by header: its imports' `.olean`s at the last run
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
         self._since = time.time()
         self.building = threading.Semaphore(1)  # held during a remote build: it outlasts the idle time
@@ -739,7 +740,7 @@ class FileSessionPool:
         if base := self._remote_base():
             if not edited and (restored := build("--no-build"))[0]:
                 return restored
-            progress.note(f"the remote server builds {', '.join(modules)}")
+            progress.note(f"the remote server builds {progress.imports_summary(modules)}")
             with self.building:
                 res = self.remote_build([f"+{m}" for m in modules], base, timeout=timeout, iofail=False)
             if not res["ok"]:
@@ -762,6 +763,7 @@ class FileSessionPool:
         else:
             hdr = extract_header_info(p, self.root, text=text)
             direct = hdr["imports"] if hdr["has_explicit_imports"] else ()
+        direct = tuple(direct)
         own = [m for m in direct if self._own_source(m) is not None]
         built: list[str] = []
         took = 0.0
@@ -774,10 +776,10 @@ class FileSessionPool:
             built.extend(modules)
             if ok:
                 return None
-            reasons = [f"imported module {', '.join(m for m in sorted(why) if why[m] == reason)} {reason}"
+            reasons = [f"imported module {progress.imports_summary([m for m in sorted(why) if why[m] == reason], 8)} {reason}"
                        for reason in (_EDITED, _MOVED, _UNBUILT) if reason in why.values()]
             tail = "\n".join(output.strip().splitlines()[-15:])
-            message = f"{'; '.join(reasons)}, and `lake build {' '.join(modules)}` failed:\n{tail}"
+            message = f"{'; '.join(reasons)}, and `lake build {progress.imports_summary(modules, 8, ' ')}` failed:\n{tail}"
             failed = dict(res, ok=False, error=message)
             if diagnostics or "diagnostics" in res:
                 failed["diagnostics"] = [
@@ -786,24 +788,50 @@ class FileSessionPool:
             return failed
 
         stale, before = self._stale_imports(p, imports=direct)
-        force_restart = False
+        after = before
         if stale:
             rel = {"rel_path": extract_header_info(p, self.root, text=text)["rel_path"]}
             if failed := build(sorted({*stale, *own}), stale, rel, edited=_EDITED in stale.values()):
                 return failed
             _, after = self._stale_imports(p, imports=direct)
             self._confirmed.update(after)
-            # A rebuilt `.olean` may be a transitive import, which the warm header's key does not see.
-            force_restart = after != before
-        res = run(force_restart)
+        # A rebuilt `.olean` may be a transitive import, which the warm header's key does not see. Another file's check
+        # or `build_imports` may have rebuilt it, so what counts is what this header last ran with.
+        oleans = {module: fingerprint[2] for module, fingerprint in after.items()}
+        res = run(after != before or self._ran_with.get(direct, oleans) != oleans)
         if missing := self._unbuilt_imports(res, own):
             if failed := build(sorted({*missing, *own}), dict.fromkeys(missing, _UNBUILT), res, edited=False):
                 return failed
             res = run(True)
+            oleans = {module: fingerprint[2] for module, fingerprint in self._stale_imports(p, imports=direct)[1].items()}
+        self._ran_with[direct] = oleans
         if built:
             res["built_imports"] = sorted(set(built))
             res["build_s"] = round(took, 2)
         return res
+
+    def build_imports(self, files: list[Path], *, timeout: float = 300.0) -> dict[str, Any]:
+        """One build of the stale imports of all these files, before they are checked one after another: else each check
+        starts a build of its own. When it fails, the checks find out which files that concerns."""
+        need: set[str] = set()
+        stale_files, edited = 0, False
+        known: list[tuple[Path, tuple[str, ...]]] = []
+        for p in (f.resolve() for f in files):
+            with contextlib.suppress(OSError, ValueError):
+                direct = tuple(self._imports_of(p))
+                stale, _ = self._stale_imports(p, imports=direct)
+                known.append((p, direct))
+                if stale:
+                    stale_files += 1
+                    edited |= _EDITED in stale.values()
+                    need.update(stale, (m for m in direct if self._own_source(m) is not None))
+        if stale_files < 2:
+            return {"ok": True, "built": 0}
+        ok, _ = self._lake_build(sorted(need), timeout, edited=edited)
+        if ok:
+            for p, direct in known:
+                self._confirmed.update(self._stale_imports(p, imports=direct)[1])
+        return {"ok": ok, "built": len(need)}
 
     def remote_build(self, targets: list[str], base: str, *, timeout: float = 7200.0, iofail: bool = True,
                      checks: dict[str, Any] | None = None, gone: Callable[[], bool] = lambda: False) -> dict[str, Any]:
@@ -1435,6 +1463,8 @@ def serve_daemon(
                     finally:
                         last_activity[0] = time.monotonic()
                         building.release()
+                elif op == "imports":
+                    res = pool.build_imports([Path(f) for f in req["files"]], timeout=float(req.get("timeout", 300.0)))
                 elif op == "check":
                     res = pool.check(Path(req["file_path"]), timeout=float(req.get("timeout", 300.0)), text=text)
                 elif op == "goals":
