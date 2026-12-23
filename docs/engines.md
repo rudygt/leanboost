@@ -95,6 +95,10 @@ real one on its PATH: `exec python -m leanboost.lake --session-dir DIR --lake /p
 it with the same arguments. Everything else goes straight to the real `lake`; so do builds with
 `LEANBOOST_LAKE=local` set.
 
+A `build` request to the session can also carry `checks`: commands, such as the project's linters, that
+run on the server after the build, all at the same time, with scripts the client sends along. The
+answer has each one's output and exit status.
+
 - `origin` must be readable without a login. A user name or token in its URL is not sent.
 - Run `remote setup` first: a build does not fetch the project's dependencies.
 - One build runs at a time, and others wait for it. It stops when its client is gone, or when 90 % of the

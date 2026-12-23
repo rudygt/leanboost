@@ -785,10 +785,11 @@ class FileSessionPool:
         return res
 
     def remote_build(self, targets: list[str], base: str, *, timeout: float = 7200.0, iofail: bool = True,
-                     gone: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+                     checks: dict[str, Any] | None = None, gone: Callable[[], bool] = lambda: False) -> dict[str, Any]:
         """`lake build` of the checkout's `targets` on the remote server, the outputs put into the Lake cache here:
         `lake build` then restores them. `base` is a commit of the project's public repository; the server gets the
-        files that differ from it, and what this machine compiled since the session started."""
+        files that differ from it, and what this machine compiled since the session started. `checks` run there after
+        the build (`remote_build._valid_checks`)."""
         from .remote_build import BuildError, remote_build
 
         transport = getattr(self.engine, "transport", None)
@@ -796,7 +797,7 @@ class FileSessionPool:
             return {"ok": False, "error": "this session has no remote server"}
         try:
             return remote_build(transport, self.root, targets, base, lake=project_lake(self.root), timeout=timeout,
-                                since=self._since, iofail=iofail, gone=gone, note=progress.note)
+                                since=self._since, iofail=iofail, checks=checks, gone=gone, note=progress.note)
         except (BuildError, RuntimeError, OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1408,7 +1409,8 @@ def serve_daemon(
                     try:
                         res = pool.remote_build([str(t) for t in req["targets"]], str(req["base"]),
                                                 timeout=float(req.get("timeout", 7200.0)),
-                                                iofail=bool(req.get("iofail", True)), gone=lambda: _hung_up(conn))
+                                                iofail=bool(req.get("iofail", True)), checks=req.get("checks"),
+                                                gone=lambda: _hung_up(conn))
                     finally:
                         last_activity[0] = time.monotonic()
                         building.release()

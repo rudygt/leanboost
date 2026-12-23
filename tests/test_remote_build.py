@@ -285,3 +285,27 @@ class RemoteBuild(unittest.TestCase):
             self.assertEqual(waiting.result(timeout=30).get("rc"), 0)
         self.assertEqual(queued.returncode, 0, out)
         self.assertNotIn("building here", out)
+
+    def test_checks_run_on_the_server_after_the_build(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        script = 'cat P/A.lean "$1"; echo "$PWD $KEPT"; lean --version | cut -c1-4; date +%s%N; sleep 1; date +%s%N; exit $2'
+        commands = [{"name": name, "argv": ["sh", "{scripts}/lint/c.sh", "{scripts}/names", rc], "env": {"KEPT": "{cache}/x"}}
+                    for name, rc in (("one", "0"), ("two", "3"))]
+        checks = {"scripts": {"lint/c.sh": script, "names": "P.A\n"}, "commands": commands}
+        res = self.pool.remote_build(["+P.B"], self.base, checks=checks)
+        self.assertEqual((res["ok"], res["rc"], res["installed"]), (True, 0, 0), res)
+        self.assertEqual([(c["name"], c["rc"]) for c in res["checks"]], [("one", 0), ("two", 3)])
+        spans = []
+        for check in res["checks"]:
+            source, name, where, lean, start, end = check["output"].splitlines()
+            self.assertEqual((source, name, lean), ("def a := 5", "P.A", "Lean"))
+            self.assertEqual(where.split()[0], str(self.root))  # paths are the client's
+            spans.append((int(start), int(end)))
+        self.assertLess(max(s for s, _ in spans), min(e for _, e in spans))  # at the same time
+        self.assertEqual([p.name for p in self.hub.builds.root.glob("checks-*")], [])
+        (self.root / "P" / "A.lean").write_text("def a : Nat := true\n")
+        res = self.pool.remote_build(["+P.B"], self.base, checks=checks)
+        self.assertNotEqual(res["rc"], 0)
+        self.assertNotIn("checks", res)
+        for bad in ({"commands": []}, {"commands": [{"name": "x", "argv": []}]}, {**checks, "scripts": {"../x": ""}}):
+            self.assertFalse(self.pool.remote_build(["+P.B"], self.base, checks=bad)["ok"], bad)

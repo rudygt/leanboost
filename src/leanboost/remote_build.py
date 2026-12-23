@@ -6,11 +6,15 @@ back the outputs its project's public Lake cache does not have, one small archiv
 Lake cache. Its own `lake build` then restores them instead of compiling. In the other direction the client first sends
 the modules it has compiled itself, so that neither machine repeats the other's work. Lake finds outputs by the hash of a module's
 inputs, so a file that differs between the two machines is compiled on the client, and the verdict is always the
-client's."""
+client's.
+
+A build can also carry `checks`, such as a project's linters: commands that run on the server once the build has
+succeeded, all at the same time, with the client's own scripts. Their output and exit status are the answer then."""
 
 from __future__ import annotations
 
 import contextlib
+import concurrent.futures
 import ctypes
 import hashlib
 import io
@@ -51,6 +55,7 @@ _MODULE = re.compile(r"\+?[^\s\-+/][^\s/]*")
 _ARCHIVE = re.compile(r"[0-9a-f]{16}\.ltar")
 _OUTPUT = re.compile(r"[0-9a-f]{16}\.[a-z]+(?:\.[a-z]+)*")
 _MAP_VERSION = '"2026-03-17"'  # the first line of Lake's input-to-output maps; another version is a warning there
+MAX_CHECK_OUTPUT = 256 * 1024
 MAX_COMPILED_BYTES = 128 * 1024 * 1024
 _ROW = re.compile(r'^\["([0-9a-f]{16})","([0-9a-f]{16}\.ltar)"\]\s*$')
 _LIBC = ctypes.CDLL(None) if os.name == "posix" else None
@@ -72,6 +77,20 @@ def _safe_path(name: str) -> str:
     if not name or name.startswith("/") or "\0" in name or any(p in ("", ".", "..") for p in parts) or parts[0] in (".git", ".lake"):
         raise ValueError(f"not a source path of the project: {name!r}")
     return name
+
+
+def _valid_checks(checks: Any) -> dict[str, Any] | None:
+    """`{"scripts": {name: text}, "commands": [{"name", "argv", "env"}]}`; in `argv` and `env`, `{scripts}` stands for
+    the directory of the scripts, `{root}` for the checkout and `{cache}` for one that is kept for later builds."""
+    if not checks:
+        return None
+    scripts, commands = checks.get("scripts") or {}, checks.get("commands")
+    for name in scripts:
+        _safe_path(str(name))
+    if not commands or not all(isinstance(c.get("name"), str) and c.get("argv") and all(isinstance(a, str) for a in c["argv"])
+                               and all(isinstance(v, str) for v in (c.get("env") or {}).values()) for c in commands):
+        raise ValueError("a check needs a name and a command")
+    return {"scripts": scripts, "commands": commands}
 
 
 def _output_names(outputs: Any) -> list[str]:
@@ -180,6 +199,7 @@ class Builds:
             raise ValueError(f"not a module: {bad[0]!r}")
         for name in files:
             _safe_path(str(name))
+        checks = _valid_checks(req.get("checks"))
         with self._lock:
             if self.busy():
                 return 409, {"ok": False, "error": "another build is running"}
@@ -187,8 +207,8 @@ class Builds:
             job_id = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
             sent, self._compiled = self._compiled, None
             compiled = sent[1] if sent and sent[0] == req.get("compiled") else None
-            job = self._job = _Job(job_id, {**req, "compiled": compiled, "url": url, "base": base, "targets": targets, "files": files},
-                                   self.root / "build.log")
+            job = self._job = _Job(job_id, {**req, "compiled": compiled, "url": url, "base": base, "targets": targets, "files": files,
+                                            "checks": checks}, self.root / "build.log")
             threading.Thread(target=self._run, args=(job,), name="remote-build", daemon=True).start()
         return 200, {"ok": True, "id": job_id}
 
@@ -237,11 +257,13 @@ class Builds:
     def _workspace(self, url: str) -> Path:
         return self.root / hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
-    def _command(self, job: _Job, cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool = True) -> int:
+    def _command(self, job: _Job, cmd: list[str], *, cwd: Path, env: dict[str, str], check: bool = True,
+                 log_path: Path | None = None) -> int:
         """Run `cmd` to its end, or stop it: when asked to, when the client is gone, or when memory runs out."""
         from .firecracker_engine import _spawn_pinned
 
-        with job.log.open("ab") as log:
+        log_path = log_path or job.log
+        with log_path.open("ab") as log:
             offset = log.tell()
             proc = _spawn_pinned(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                  preexec_fn=_own_group)
@@ -262,7 +284,7 @@ class Builds:
             proc.wait()
             raise BuildError(why)
         if check and proc.returncode:
-            tail = job.log.read_bytes()[offset:].decode("utf-8", "replace").strip()[-800:]
+            tail = log_path.read_bytes()[offset:].decode("utf-8", "replace").strip()[-800:]
             raise BuildError(f"{' '.join(cmd[:3])} failed ({proc.returncode}): {tail}")
         return proc.returncode
 
@@ -302,15 +324,48 @@ class Builds:
         rc = self._command(job, [lake, "build", *(["--iofail"] if req.get("iofail", True) else []), "-o", str(mapping),
                                  *req["targets"]], cwd=src, env=env, check=False)
         log = job.log.read_bytes()[offset:].decode("utf-8", "replace")
+        seconds = round(time.monotonic() - began, 1)
+        checks = req.get("checks")
+        if checks and not rc:
+            job.phase = "checking"
+            checked = {"checks": self._run_checks(job, checks, src, ws, env), "root": str(src)}
+        else:
+            checked = {}
         job.phase = "packing"
         return {
             "rc": rc,
-            "build_seconds": round(time.monotonic() - began, 1),
+            "build_seconds": seconds,
             "built": len(re.findall(r"^. \[\d+/\d+\] Built ", log, re.MULTILINE)),
-            "modules": self._pack(mapping, lake_dir, sent),
+            "modules": 0 if checks else self._pack(mapping, lake_dir, sent),
             "taken": len(sent),
+            **checked,
             **({"log": log[-4000:]} if rc else {}),
         }
+
+    def _run_checks(self, job: _Job, checks: dict[str, Any], src: Path, ws: Path, env: dict[str, str]) -> list[dict[str, Any]]:
+        cache = ws / "checks"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="checks-", dir=self.root) as tmp:
+            scripts = Path(tmp) / "scripts"
+            for name, text in checks["scripts"].items():
+                (scripts / name).parent.mkdir(parents=True, exist_ok=True)
+                (scripts / name).write_text(str(text), encoding="utf-8")
+
+            def fill(text: str) -> str:
+                for key, path in (("{scripts}", scripts), ("{root}", src), ("{cache}", cache)):
+                    text = text.replace(key, str(path))
+                return text
+
+            def run(item: tuple[int, dict[str, Any]]) -> dict[str, Any]:
+                i, command = item
+                log, began = Path(tmp) / f"{i}.log", time.monotonic()
+                rc = self._command(job, [fill(a) for a in command["argv"]], cwd=src, check=False, log_path=log,
+                                   env={**env, **{k: fill(v) for k, v in (command.get("env") or {}).items()}})
+                output = log.read_bytes()[-MAX_CHECK_OUTPUT:].decode("utf-8", "replace")
+                return {"name": command["name"], "rc": rc, "seconds": round(time.monotonic() - began, 1), "output": output}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(checks["commands"])) as ex:
+                return list(ex.map(run, enumerate(checks["commands"])))
 
     def _checkout(self, job: _Job, src: Path, env: dict[str, str]) -> None:
         req, base = job.req, job.req["base"]
@@ -538,11 +593,13 @@ def install(data: bytes, root: Path, lake: str) -> int:
 
 
 def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, lake: str, timeout: float,
-                 since: float = 0.0, iofail: bool = True, gone: Callable[[], bool] = lambda: False,
+                 since: float = 0.0, iofail: bool = True, checks: dict[str, Any] | None = None, gone: Callable[[], bool] = lambda: False,
                  note: Callable[[str], None] = lambda _: None) -> dict[str, Any]:
     """Build `targets` on the server and install the outputs here. Raises `BuildError` when that cannot be done.
 
-    The server runs one build at a time: this waits for its turn. It stops when `gone` says nobody waits for it."""
+    The server runs one build at a time: this waits for its turn. It stops when `gone` says nobody waits for it.
+    With `checks` (`_valid_checks`) it runs those after the build and installs nothing; their results are in `checks`,
+    which is missing when the build failed."""
     deadline = time.monotonic() + timeout
 
     def ask(path: str, body: dict[str, Any], wait: float = 60.0) -> dict[str, Any]:
@@ -552,6 +609,8 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
         return res
 
     request = build_request(root, targets, base, iofail)
+    if checks:
+        request["checks"] = checks
     try:
         if data := compiled_here(root, since):
             code, raw = transport.send_bytes(COMPILED_PATH, data, timeout=600.0)
@@ -601,4 +660,5 @@ def remote_build(transport: Any, root: Path, targets: list[str], base: str, *, l
             raise BuildError(f"the server answered {code} for the build's outputs")
         installed = install(data, root, lake)
     return {"ok": True, "rc": res["rc"], "built": res["built"], "installed": installed, "sent": res.get("taken", 0), "seconds": res["seconds"],
+            **({"checks": [{**c, "output": c["output"].replace(res["root"], str(root))} for c in res["checks"]]} if "checks" in res else {}),
             **({"log": res["log"]} if res.get("log") else {})}
