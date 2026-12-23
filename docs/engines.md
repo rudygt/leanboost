@@ -89,11 +89,8 @@ the server does not compile them again. They go into your Lake cache with `lake 
 `lake build` restores them. That build is still the one to trust: it compiles whatever
 the server did not deliver, and it prints the errors.
 
-To send every `lake build` there, for example an agent's, put a script called `lake` in front of the
-real one on its PATH: `exec python -m leanboost.lake --session-dir DIR --lake /path/to/lake -- "$@"`.
-`lake build` of named modules is then compiled on the server first, and the real `lake` runs after
-it with the same arguments. Everything else goes straight to the real `lake`; so do builds with
-`LEANBOOST_LAKE=local` set.
+A check does this by itself: when a module that the file imports was edited, the server compiles it
+before `lake build` runs here. So there is no need to build an edited module before checking its importers.
 
 A `build` request to the session can also carry `checks`: commands, such as the project's linters, that
 run on the server after the build, all at the same time, with scripts the client sends along. The

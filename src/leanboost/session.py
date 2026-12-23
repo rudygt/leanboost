@@ -408,6 +408,7 @@ class FileSessionPool:
         self._confirmed: dict[str, tuple[Any, ...]] = {}
         self._reflog_cache: tuple[tuple[int, int] | None, int] | None = None
         self._since = time.time()
+        self.building = threading.Semaphore(1)  # held during a remote build: it outlasts the idle time
 
     def _resolve_context(self, imports: tuple[str, ...]) -> tuple[Path, tuple[str, ...]]:
         if self.root is not None and (self.root / "lean-toolchain").is_file() and (self.root / ".lake").is_dir():
@@ -702,7 +703,15 @@ class FileSessionPool:
                 visit(m)
         return dict(sorted(stale.items())), fingerprints
 
-    def _lake_build(self, modules: list[str], timeout: float) -> tuple[bool, str]:
+    def _remote_base(self) -> str | None:
+        """The commit a remote build of this checkout starts from; None without a remote server."""
+        from .remote_build import public_base
+
+        return public_base(self.root) if self.root and getattr(self.engine, "transport", None) is not None else None
+
+    def _lake_build(self, modules: list[str], timeout: float, *, edited: bool = False) -> tuple[bool, str]:
+        """`lake build` of these modules. With a remote server, what needs Lean is compiled there: Lake here first says
+        whether anything does (`edited` ones do), and at the end restores what the server delivered."""
         try:
             lake = project_lake(self.root)
         except RuntimeError as exc:
@@ -715,15 +724,27 @@ class FileSessionPool:
             val = env.get("LAKE_ARTIFACT_CACHE")
             if val is not None and val.strip().lower() not in ("0", "false", "no", "off", ""):
                 env.pop("LAKE_ARTIFACT_CACHE", None)
-        try:
-            built = subprocess.run(
-                [lake, "build", *modules], cwd=self.root, env=env, capture_output=True, text=True, timeout=timeout
-            )
-            return built.returncode == 0, (built.stdout or "") + (built.stderr or "")
-        except subprocess.TimeoutExpired:
-            return False, f"timed out after {timeout:.0f}s"
-        except OSError as exc:
-            return False, str(exc)
+
+        def build(*flags: str) -> tuple[bool, str]:
+            try:
+                built = subprocess.run(
+                    [lake, "build", *flags, *modules], cwd=self.root, env=env, capture_output=True, text=True, timeout=timeout
+                )
+                return built.returncode == 0, (built.stdout or "") + (built.stderr or "")
+            except subprocess.TimeoutExpired:
+                return False, f"timed out after {timeout:.0f}s"
+            except OSError as exc:
+                return False, str(exc)
+
+        if base := self._remote_base():
+            if not edited and (restored := build("--no-build"))[0]:
+                return restored
+            progress.note(f"the remote server builds {', '.join(modules)}")
+            with self.building:
+                res = self.remote_build([f"+{m}" for m in modules], base, timeout=timeout, iofail=False)
+            if not res["ok"]:
+                progress.note(f"no remote build ({res['error']}); building here")
+        return build()
 
     def _restoring_imports(
         self, p: Path, run: Any, timeout: float, *, diagnostics: bool = False, text: str | None = None
@@ -745,10 +766,10 @@ class FileSessionPool:
         built: list[str] = []
         took = 0.0
 
-        def build(modules: list[str], why: dict[str, str], res: dict[str, Any]) -> dict | None:
+        def build(modules: list[str], why: dict[str, str], res: dict[str, Any], *, edited: bool) -> dict | None:
             nonlocal took
             started = time.monotonic()
-            ok, output = self._lake_build(modules, timeout)
+            ok, output = self._lake_build(modules, timeout, edited=edited)
             took += time.monotonic() - started
             built.extend(modules)
             if ok:
@@ -768,7 +789,7 @@ class FileSessionPool:
         force_restart = False
         if stale:
             rel = {"rel_path": extract_header_info(p, self.root, text=text)["rel_path"]}
-            if failed := build(sorted({*stale, *own}), stale, rel):
+            if failed := build(sorted({*stale, *own}), stale, rel, edited=_EDITED in stale.values()):
                 return failed
             _, after = self._stale_imports(p, imports=direct)
             self._confirmed.update(after)
@@ -776,7 +797,7 @@ class FileSessionPool:
             force_restart = after != before
         res = run(force_restart)
         if missing := self._unbuilt_imports(res, own):
-            if failed := build(sorted({*missing, *own}), dict.fromkeys(missing, _UNBUILT), res):
+            if failed := build(sorted({*missing, *own}), dict.fromkeys(missing, _UNBUILT), res, edited=False):
                 return failed
             res = run(True)
         if built:
@@ -1370,7 +1391,7 @@ def serve_daemon(
 
     stop_event = threading.Event()
     last_activity = [time.monotonic()]
-    building = threading.Semaphore(1)  # held during a remote build: it outlasts the idle time
+    building = pool.building
 
     def handle_conn(conn: socket.socket) -> None:
         with conn:

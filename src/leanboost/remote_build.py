@@ -533,6 +533,14 @@ def _git(root: Path, *args: str) -> str:
     return res.stdout.decode("utf-8", "surrogateescape")
 
 
+def public_base(root: Path) -> str | None:
+    """The newest commit of the checkout that the project's public repository has."""
+    for ref in ("origin/HEAD", "origin/main", "origin/master"):
+        with contextlib.suppress(BuildError, OSError, subprocess.SubprocessError):
+            return _git(root, "merge-base", "HEAD", ref).strip()
+    return None
+
+
 def public_url(url: str) -> str:
     """The repository's https address without a user name or token in it."""
     if m := re.fullmatch(r"(?:ssh://)?git@([\w.-]+)[:/](.+)", url.strip()):

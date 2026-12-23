@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import http.server
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -17,11 +18,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from leanboost import lake, remote_build
+from leanboost import remote_build
 from leanboost.remote_engine import RemoteEngine
 from leanboost.remote_server import RemoteSessionHub, ThreadingUnixHTTPServer, make_handler
 from leanboost.session import FileSessionPool, daemon_socket
-from leanboost.toolchain import find_lean_sysroot, lean_version
+from leanboost.toolchain import elan_home, find_lean_sysroot, lean_version
 
 SYSROOT = find_lean_sysroot(None)
 LAKE = str(SYSROOT / "bin" / "lake")
@@ -51,17 +52,6 @@ class Pure(unittest.TestCase):
             with self.assertRaises(ValueError):
                 remote_build._safe_path(bad)
         self.assertEqual(remote_build._safe_path("A/B.lean"), "A/B.lean")
-
-    def test_which_lake_commands_are_builds_of_modules(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "P" / "Q").mkdir(parents=True)
-            for name in ("P.lean", "P/A.lean", "P/Q/B'.lean"):
-                (root / name).write_text("")
-            for args, targets in (("build P.A", ["+P.A"]), ("build --iofail +P.A P/Q/B'.lean -q", ["+P.A", "+P.Q.B'"]),
-                                  ("build", None), ("build P", None), ("build P.A P.Gone", None), ("build P.A:olean", None),
-                                  ("build -d x P.A", None), ("env lean P/A.lean", None), ("exe P.A", None), ("", None)):
-                self.assertEqual(lake.build_targets(args.split(), root), targets, args)
 
     def test_outputs_with_another_file_are_refused(self) -> None:
         buf = io.BytesIO()
@@ -242,35 +232,62 @@ class RemoteBuild(unittest.TestCase):
             time.sleep(0.05)
         return session
 
-    def stand_in(self, session: Path, *args: str, **env: str) -> subprocess.Popen[str]:
-        return subprocess.Popen([sys.executable, "-m", "leanboost.lake", "--session-dir", str(session), "--lake", LAKE, "--", *args],
-                                cwd=self.root, env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    def name_the_toolchain(self) -> None:
+        """A check finds the toolchain by its name, as elan installs it."""
+        name = f"leanprover/lean4:v{lean_version(SYSROOT)}"
+        if not (elan_home() / "toolchains" / name.replace("/", "--").replace(":", "---")).is_dir():
+            self.skipTest(f"{name} is not installed")
+        (self.root / "lean-toolchain").write_text(name + "\n")
 
-    def test_lake_build_is_compiled_on_the_server(self) -> None:
-        session = self.daemon()
+    def request(self, session: Path, target: str) -> subprocess.Popen[str]:
+        """A client of the daemon that asks for a build, as a process of its own that can be killed."""
+        code = ("import json, sys; from pathlib import Path; from leanboost.session import session_rpc; "
+                "print(json.dumps(session_rpc(Path(sys.argv[1]), {'op': 'build', 'targets': [sys.argv[2]], 'base': sys.argv[3]}, 90.0)))")
+        return subprocess.Popen([sys.executable, "-c", code, str(session), target, self.base], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+
+    def test_a_check_has_edited_imports_compiled_on_the_server(self) -> None:
+        self.name_the_toolchain()
+        use = self.root / "P" / "Use.lean"
+        use.write_text("import P.B\ntheorem t : b = 6 := rfl\n")
+        self.lake("+P.B")
         (self.root / "P" / "A.lean").write_text("def a := 5\n")
-        run = self.stand_in(session, "build", "P.B")
-        out = run.communicate(timeout=60)[0]
-        self.assertEqual(run.returncode, 0, out)
-        self.assertIn("leanboost-lake: 2 compiled there", out)
-        self.assertIn("Build completed successfully", out)
-        self.assertNotIn("Built P.", out)
-        (self.root / "P" / "Bad.lean").write_text("import P.B\ntheorem t : b = 7 := rfl\n")
-        run = self.stand_in(session, "build", "P.Bad")
-        out = run.communicate(timeout=60)[0]
-        self.assertEqual(run.returncode, 1, out)
-        self.assertIn("Bad.lean:2:", out)  # Lean's message, from the real lake
-        (self.root / "P" / "A.lean").write_text("def a := 6\n")
-        out = self.stand_in(session, "build", "P.A", LEANBOOST_LAKE="local").communicate(timeout=60)[0]
-        self.assertNotIn("leanboost-lake", out)
-        self.assertIn("Built P.A", out)
-        out = self.stand_in(self.tmp / "nowhere", "build", "P.B").communicate(timeout=60)[0]  # no session at all
-        self.assertIn("Build completed successfully", out)
+        built = []
+        real = self.pool.remote_build
+
+        def there(*args: object, **kwargs: object) -> dict:
+            built.append(real(*args, **kwargs))  # type: ignore[arg-type]
+            return built[-1]
+
+        with mock.patch.object(self.pool, "remote_build", there):
+            res = self.pool.check(use)
+            self.assertEqual((res["ok"], res["diagnostics"]), (True, []), res)
+            self.assertEqual([(r["rc"], r["built"]) for r in built], [(0, 2)])
+            self.assertNotIn("Built P.", self.lake("+P.B")[1])
+            self.assertEqual(self.pool.check(use)["diagnostics"], [])
+            self.assertEqual(len(built), 1)  # nothing changed since
+            shutil.rmtree(self.root / ".lake" / "build")
+            self.assertEqual(self.pool.check(use)["diagnostics"], [])
+            self.assertEqual(len(built), 1)  # Lake here restores it
+            (self.root / "P" / "A.lean").write_text("def a := nope\n")
+            res = self.pool.check(use)
+        self.assertIn("P/A.lean:1:", res["error"])  # Lean's message, from Lake here
+        self.assertFalse(res["ok"])
+
+    def test_a_check_builds_here_when_the_server_cannot(self) -> None:
+        self.name_the_toolchain()
+        use = self.root / "P" / "Use.lean"
+        use.write_text("import P.B\ntheorem t : b = 6 := rfl\n")
+        self.lake("+P.B")
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        with mock.patch.object(remote_build, "remote_build", side_effect=remote_build.BuildError("full")) as there:
+            self.assertEqual(self.pool.check(use)["diagnostics"], [])
+        there.assert_called_once()
 
     def test_a_killed_build_stops_there_and_the_next_one_waits_for_its_turn(self) -> None:
-        session = self.daemon()
+        daemon = self.daemon()
         (self.root / "P" / "Slow.lean").write_text("#eval IO.sleep 60000\n")
-        slow = self.stand_in(session, "build", "P.Slow")
+        slow = self.request(daemon, "+P.Slow")
         deadline = time.monotonic() + 30
         while not (self.hub.builds.busy() and self.hub.builds._job.phase == "building"):
             self.assertLess(time.monotonic(), deadline)
@@ -279,15 +296,14 @@ class RemoteBuild(unittest.TestCase):
         (self.root / "P" / "A.lean").write_text("def a := 5\n")
         with concurrent.futures.ThreadPoolExecutor() as ex:
             waiting = ex.submit(self.pool.remote_build, ["+P.A"], self.base)  # of another session
-            queued = self.stand_in(session, "build", "P.A")
+            queued = self.request(daemon, "+P.A")
             time.sleep(1.0)
             self.assertFalse(waiting.done())
             slow.kill()
             slow.communicate()
             out = queued.communicate(timeout=30)[0]
             self.assertEqual(waiting.result(timeout=30).get("rc"), 0)
-        self.assertEqual(queued.returncode, 0, out)
-        self.assertNotIn("building here", out)
+        self.assertEqual(json.loads(out).get("rc"), 0, out)
 
     def test_checks_run_on_the_server_after_the_build(self) -> None:
         (self.root / "P" / "A.lean").write_text("def a := 5\n")
