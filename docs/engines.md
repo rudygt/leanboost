@@ -97,7 +97,12 @@ it with the same arguments. Everything else goes straight to the real `lake`; so
 
 A `build` request to the session can also carry `checks`: commands, such as the project's linters, that
 run on the server after the build, all at the same time, with scripts the client sends along. The
-answer has each one's output and exit status.
+answer has each one's output and exit status. One that cannot start, or is not done within its time
+limit (10 minutes unless it names one), has an `error` instead and does not affect the others.
+
+Each client has its own clone and Lake cache on the server, so what one client sends or compiles is
+not handed to another. That is no protection from a client's code itself: every build runs as the
+server's user, so only let people you trust use a server.
 
 - `origin` must be readable without a login. A user name or token in its URL is not sent.
 - Run `remote setup` first: a build does not fetch the project's dependencies.

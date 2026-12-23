@@ -98,6 +98,9 @@ class RemoteBuild(unittest.TestCase):
                                            "PATH": f"{SYSROOT / 'bin'}:{os.environ['PATH']}"})
         env.start()
         self.addCleanup(env.stop)
+        root = mock.patch.object(remote_build, "CACHE_ROOT", self.tmp / "client-cache")
+        root.start()
+        self.addCleanup(root.stop)
         os.environ.pop("LAKE_ARTIFACT_CACHE", None)
         self.hub = RemoteSessionHub(self.tmp / "server", engine_mode="local")
         self.addCleanup(self.hub.close)
@@ -309,3 +312,104 @@ class RemoteBuild(unittest.TestCase):
         self.assertNotIn("checks", res)
         for bad in ({"commands": []}, {"commands": [{"name": "x", "argv": []}]}, {**checks, "scripts": {"../x": ""}}):
             self.assertFalse(self.pool.remote_build(["+P.B"], self.base, checks=bad)["ok"], bad)
+
+    def check(self, *commands: dict, **kw) -> dict:
+        res = self.pool.remote_build(["+P.A"], self.base, checks={"commands": list(commands)}, **kw)
+        return {c["name"]: c for c in res.get("checks", [])} or res
+
+    def test_paths_of_a_server_folder_behind_a_symlink_are_the_clients_too(self) -> None:
+        (self.tmp / "link").symlink_to(self.tmp / "server")
+        self.hub.builds.root = self.tmp / "link" / "builds"
+        out = self.check({"name": "x", "argv": ["sh", "-c", "pwd -P; echo {root}/P"]})["x"]["output"]
+        self.assertEqual(out.split(), [str(self.root), f"{self.root}/P"])
+
+    def test_a_server_that_ignores_checks_is_an_error(self) -> None:
+        with mock.patch.object(remote_build, "_valid_checks", return_value=None):  # as one from before checks
+            res = self.check({"name": "x", "argv": ["true"]})
+        self.assertFalse(res["ok"])
+        self.assertIn("did not run the checks", res["error"])
+
+    def test_a_check_that_cannot_run_or_hangs_leaves_the_others_their_results(self) -> None:
+        began = time.monotonic()
+        res = self.check({"name": "gone", "argv": ["/nonexistent/lint"]}, {"name": "fine", "argv": ["echo", "fine"]},
+                         {"name": "stuck", "argv": ["sh", "-c", "echo started; sleep 300"], "timeout": 1})
+        self.assertLess(time.monotonic() - began, 60)
+        self.assertEqual((res["fine"]["rc"], res["fine"]["output"]), (0, "fine\n"))
+        self.assertNotIn("error", res["fine"])
+        self.assertEqual((res["gone"]["rc"], res["stuck"]["rc"]), (None, None))
+        self.assertIn("/nonexistent/lint", res["gone"]["error"])
+        self.assertIn("not finished after 1 s", res["stuck"]["error"])
+        self.assertEqual(res["stuck"]["output"], "started\n")
+
+    def test_the_servers_environment_does_not_reach_a_build(self) -> None:
+        with mock.patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": "s3cret", "AWS_SECRET_ACCESS_KEY": "s3cret", "https_proxy": "http://p"}):
+            out = self.check({"name": "env", "argv": ["env"], "env": {"OWN": "1"}})["env"]["output"]
+        self.assertNotIn("s3cret", out)
+        for name in ("PATH=", "HOME=", "https_proxy=", "OWN=", "ELAN_TOOLCHAIN="):
+            self.assertIn(name, out)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.getuid(), "reads /proc as an ordinary user")
+    def test_the_token_cannot_be_read_from_the_server_process(self) -> None:
+        code = "import os; from leanboost import remote_server as r; r._hide_token(); print(sorted(k for k in os.environ if k.startswith('LEANBOOST_REMOTE_TOKEN')), flush=True); input()"
+        with subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "LEANBOOST_REMOTE_TOKEN": "s3cret"}, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            self.assertEqual(proc.stdout.readline(), "[]\n")
+            with self.assertRaises(PermissionError):
+                Path(f"/proc/{proc.pid}/environ").read_bytes()
+            proc.communicate("\n")
+
+    def idle(self) -> None:
+        """Wait for the end of the last build's thread, which trims after the answer."""
+        for thread in threading.enumerate():
+            if thread.name == "remote-build":
+                thread.join(30)
+
+    def test_the_limit_counts_everything_and_other_clients_go_first(self) -> None:
+        builds = self.hub.builds
+        self.check({"name": "x", "argv": ["sh", "-c", "head -c 9000000 /dev/zero > {cache}/big"]})
+        self.idle()
+        mine = builds._job.req["client"]
+        ws, other = builds._workspace(builds._job.req["url"], mine), builds.root / ("0" * 16)
+        self.assertTrue((ws / "checks" / "big").is_file())
+        other.mkdir()
+        (other / "big").write_bytes(bytes(9000000))
+        with mock.patch.object(remote_build, "MAX_MIB", 12), mock.patch.object(remote_build, "MIN_FREE_DISK", 0.0):
+            self.check({"name": "x", "argv": ["true"]})
+            self.idle()
+            self.assertEqual((other.exists(), (ws / "checks" / "big").exists(), (ws / "lake").exists()), (False, True, True))
+            with (ws / "checks" / "big").open("ab") as f:
+                f.write(bytes(9000000))
+            self.check({"name": "x", "argv": ["true"]})
+            self.idle()
+            self.assertEqual(((ws / "checks").exists(), (ws / "lake").exists(), (ws / "src" / ".git").exists()), (False, False, True))
+            self.assertEqual(list(builds.root.glob(".trash-*")), [])
+            self.assertTrue(self.pool.remote_build(["+P.A"], self.base)["ok"])  # and it builds again
+
+    def test_a_client_never_gets_what_another_one_sent_or_built(self) -> None:
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        self.assertEqual(self.pool.remote_build(["+P.A"], self.base)["built"], 1)
+        self.assertEqual(self.pool.remote_build(["+P.A"], self.base)["built"], 0)
+        with mock.patch.object(remote_build, "client_id", return_value="b" * 32):
+            self.assertEqual(self.pool.remote_build(["+P.A"], self.base)["built"], 1)
+
+    def test_a_result_stays_until_its_client_has_it(self) -> None:
+        builds = self.hub.builds
+        jobs = []
+        for text in ("def a := 5\n", "def a := 6\n"):  # the second starts before the first one's client asks again
+            (self.root / "P" / "A.lean").write_text(text)
+            code, res = builds.start(remote_build.build_request(self.root, ["+P.A"], self.base))
+            self.assertEqual(code, 200, res)
+            self.assertTrue(builds._job.done.wait(60))
+            jobs.append(res["id"])
+        self.assertEqual([builds.status(j, 0)["modules"] for j in jobs], [1, 1])
+        self.assertNotEqual(*(builds.outputs(j) for j in jobs))
+        self.idle()
+        with mock.patch.object(remote_build, "RESULT_KEPT_S", -1.0):
+            builds.start(remote_build.build_request(self.root, ["+P.A"], self.base))
+        self.assertRaises(ValueError, builds.status, jobs[0], 0)
+        self.assertTrue(builds._job.done.wait(60))
+        self.assertLessEqual(len(list(builds.root.glob("outputs*.tar"))), 1)
+
+    def test_modules_sent_by_two_clients_do_not_replace_each_other(self) -> None:
+        keys = [self.hub.builds.compiled(data)["compiled"] for data in (b"one", b"two")]
+        self.assertEqual([self.hub.builds._compiled[k] for k in keys], [b"one", b"two"])
