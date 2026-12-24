@@ -128,7 +128,13 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
   row (default `3`) the run stops and exits with status 3, so an outage such as running out of
   quota does not use up the targets. The log records each accepted edit's original and
   replacement text.
-- `leanboost.discover.judge_candidate` gives a proposer the loop's verdict on two profiles, from `rules`.
+- **An agent as proposer:** [`examples/discover_codex.sh`](../examples/discover_codex.sh) runs the Codex
+  CLI in a read-only sandbox. Its only Lean is [`examples/discover_mcp.py`](../examples/discover_mcp.py),
+  an MCP server on the loop's own session: `evaluate_candidate` (the loop's verdict, and the goal at each
+  error), `goals`, `try_tactics` and, after `leanboost-lemmas index`, `lookup_lemma`. Name the tools as
+  steps of the workflow in the prompt: as a list of what is available, `goals` was called 3 times for 33 proofs
+  and `try_tactics` never; as steps, 95 and 75 times for 18 proofs (at a higher reasoning effort, too).
+  In your own proposer, `leanboost.discover.judge_candidate` gives the loop's verdict on two profiles.
 - **Safety:** edits are reverted immediately on compile error, objective failure, or fidelity
   violation against the immutable baseline interface. Use `--output` to leave the source file
   untouched, and `--cold-verify N` to confirm real wall-clock speedups with `N` cold

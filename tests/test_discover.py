@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,8 +31,8 @@ from leanboost.discover import (
     select_targets,
     splice_command_lines,
 )
-from leanboost.session import FileSessionPool
-from leanboost.toolchain import find_lean_sysroot
+from leanboost.session import FileSessionPool, default_session_dir, ensure_daemon, stop_daemon
+from leanboost.toolchain import find_lean_sysroot, lean_version
 
 
 def _has_lean() -> bool:
@@ -613,6 +614,56 @@ class TestDiscoverWithLean(unittest.TestCase):
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["accepted"], 1, report)
         self.assertEqual(report["final"]["tactics"], 0)
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestProposerTools(unittest.TestCase):
+    """`examples/discover_mcp.py`, as an agent uses it."""
+
+    SOURCE = ("theorem first : True := trivial\n\ntheorem swap (p q : Prop) (hp : p) (hq : q) : q ∧ p := by\n"
+              "  constructor\n  · exact hq\n  · exact hp\n")
+
+    def test_an_agent_tests_its_edits_in_the_loops_session(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="leanboost-discover-mcp-")).resolve()  # the loop finds its session by the real path
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = tmp / "proj"
+        (root / ".lake").mkdir(parents=True)
+        (root / "lean-toolchain").write_text(f"leanprover/lean4:v{lean_version(find_lean_sysroot())}\n")
+        file = root / "T.lean"
+        file.write_text(self.SOURCE, encoding="utf-8")
+        self.addCleanup(stop_daemon, default_session_dir(root))
+        ensure_daemon(default_session_dir(root), root)
+        rules = {"hb_budget": "step", "min_token_cut": 3}
+        (tmp / "ctx.json").write_text(json.dumps({
+            "file_path": str(file), "start_line": 3, "end_line": 6, "mode": "simplify", "rules": rules, "target_decl": "swap"}))
+        head = "theorem swap (p q : Prop) (hp : p) (hq : q) : q ∧ p := "
+        calls = [("evaluate_candidate", {"replacement": head + "⟨hq, hp⟩"}),
+                 ("evaluate_candidate", {"replacement": head + "by\n  constructor\n  · simp only [Nat.add_zero]\n  · exact hp"}),
+                 ("evaluate_candidate", {"replacement": "theorem swap (p q : Prop) (hp : p) (_ : q) : p := hp"}),
+                 ("goals", {"line": 4, "col": 4}), ("try_tactics", {"line": 3, "col": 4, "tactics": ["assumption", "exact hp"]}),
+                 ("goals", {})]
+        messages = [{"id": 0, "method": "initialize"}, {"method": "notifications/initialized"}, {"id": 1, "method": "tools/list"},
+                    {"id": 2, "method": "nope"},
+                    *({"id": 10 + i, "method": "tools/call", "params": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls))]
+        script = Path(__file__).resolve().parents[1] / "examples" / "discover_mcp.py"
+        run = subprocess.run([sys.executable, str(script)], input="".join(json.dumps(m) + "\n" for m in messages), text=True,
+                             capture_output=True, timeout=120, cwd=root, check=False,
+                             env={**os.environ, "LB_CTX": str(tmp / "ctx.json"), "LB_LOG": str(tmp / "log.jsonl"), "LB_ROOT": ""})
+        answers = {a["id"]: a for a in map(json.loads, run.stdout.splitlines())}
+        self.assertEqual(sorted(answers), [0, 1, 2, *range(10, 16)], run.stderr)
+        self.assertEqual([t["name"] for t in answers[1]["result"]["tools"]], ["evaluate_candidate", "goals", "try_tactics"])
+        self.assertIn("error", answers[2])
+        good, bad, other, goal, tried, wrong = (json.loads(answers[10 + i]["result"]["content"][0]["text"]) for i in range(6))
+        self.assertTrue(good["would_accept"], good)
+        self.assertFalse(bad["would_accept"])
+        self.assertEqual((bad["errors"][0]["line"], bad["errors"][0]["goal"].splitlines()[-1]), (3, "⊢ q"), bad)
+        self.assertFalse(other["would_accept"])
+        self.assertIn("fidelity_failed", other["verdict"])
+        self.assertIn("⊢ p", str(goal["goals_before"]))
+        self.assertEqual([r["status"] for r in tried["results"]], ["proved", "error"], tried)
+        self.assertIn("error", wrong)
+        self.assertEqual(file.read_text(encoding="utf-8"), self.SOURCE)
+        self.assertEqual(len((tmp / "log.jsonl").read_text().splitlines()), len(calls))
 
 
 if __name__ == "__main__":
