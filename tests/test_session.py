@@ -452,6 +452,28 @@ class TestFileSession(unittest.TestCase):
         subprocess.run(["lake", "build", "Proj.C"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
         return proj, path
 
+    def test_lemmas_made_on_demand_for_an_import_are_not_shared_between_files(self) -> None:
+        """Lean names such a lemma, like an equation of an imported `match`, after the module that asked for it. With
+        one that another file asked for, it panicked: "duplicate normalized declaration name"."""
+        proj, path = self._abc_project()
+        (proj / "Proj/A.lean").write_text(
+            "def run : Nat → Option Nat\n  | 0 => some 0\n  | n + 1 => (run n).bind fun k => some (k + 1)\n\n"
+            "def pick (n : Nat) : Nat := match n with | 0 => 1 | 5 => 2 | k + 1 => k\n")
+        subprocess.run(["lake", "build", "Proj.A"], cwd=proj, env={**os.environ, **path}, check=True, capture_output=True)
+        simp = "theorem {0}1 : run 1 = some 1 := by simp [run]\ntheorem {0}2 : pick 3 = 2 := by simp [pick]\n"
+        split = "theorem {0}3 (n : Nat) : pick n = pick n := by\n  unfold pick\n  split <;> rfl\n"
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=1)
+            try:
+                for name, text in (("X", simp + split), ("Y", split + simp), ("Z", simp), ("X", split + simp)):
+                    f = proj / f"Proj/{name}.lean"
+                    f.write_text("import Proj.A\n\n" + text.format(name.lower()), encoding="utf-8")
+                    res = pool.check(f)
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(res["diagnostics"], [], name)
+            finally:
+                pool.close()
+
     def test_check_rebuilds_imports_edited_since_their_olean(self) -> None:
         """Lean loads an import's `.olean` without comparing it with the source, so after an edit to an
         imported module the check rebuilds it first instead of answering with the old declarations."""

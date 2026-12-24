@@ -2157,6 +2157,8 @@ structure SessionMut where
   fileCaches       : Array (String × Array FileCache) := #[]
   /-- Files whose checkpoints are kept, least recently checked dropped first; each request may set it (`max_files`). -/
   maxFiles         : Nat := 4
+  /-- `fileBaseState` of the modules checked last, the latest first; at most `maxFiles`. -/
+  fileBases        : Array (Name × Command.State) := #[]
   target?          : Option TargetElab := none
   tailJob?         : Option TailJob := none
   toMark           : Array Environment := #[]
@@ -2213,9 +2215,46 @@ unsafe def initSession (cfg : HeaderConfig) : IO ReadySession := do
   let allowSplice := (← IO.getEnv "LEANBOOST_CHECK_EXACT") != some "1"
   return { baseEnv, baseSpec, headerDiags, baseCmdState, allowSplice, readyJson }
 
-def ReadySession.fileBaseState (s : ReadySession) (modName : Name) : Command.State :=
-  if modName.isAnonymous then s.baseCmdState
-  else { s.baseCmdState with env := s.baseCmdState.env.setMainModule modName }
+/-- `x`, a term of a structure type, with the field `field` replaced by `f` of its value. Unlike `{ x with .. }` this
+also works for a private field, which `field` names without its private prefix. -/
+def withFieldModified (x : Expr) (field : Name) (f : Expr → MetaM Expr) : MetaM Expr := do
+  let .const struct us := (← Meta.whnf (← Meta.inferType x)).getAppFn | throwError "not a structure: {x}"
+  let ctor := getStructureCtor (← getEnv) struct
+  let fields := getStructureFields (← getEnv) struct
+  unless fields.any (privateToUserName · == field) do throwError "{struct} has no field {field}"
+  let args ← fields.mapIdxM fun i n => do
+    let value := mkProj struct i x
+    if privateToUserName n == field then f value else pure value
+  return mkAppN (mkConst ctor.name us) args
+
+/-- `Environment → IO.Ref (NameMap NonScalar) → Environment`: the environment with another map of realizations for
+imported declarations. Lean has no function for it, and the fields are private. -/
+elab "with_import_realizations%" : term => do
+  Meta.withLocalDeclD `env (mkConst ``Environment) fun env => do
+    let refType ← Term.elabType (← `(IO.Ref (NameMap NonScalar)))
+    Meta.withLocalDeclD `ref refType fun ref => do
+      let env' ← withFieldModified env `importRealizationCtx? fun ctx? => do
+        let ctxType := (← Meta.whnf (← Meta.inferType ctx?)).appArg!
+        let g ← Meta.withLocalDeclD `ctx ctxType fun ctx => do
+          Meta.mkLambdaFVars #[ctx] (← withFieldModified ctx `realizeMapRef fun _ => pure ref)
+        Meta.mkAppM ``Option.map #[g, ctx?]
+      Meta.mkLambdaFVars #[env, ref] env'
+
+/-- The state a file's first command starts from. The declarations Lean makes on demand for an imported one (`realizeConst`:
+an equation lemma that `simp [f]` asks for) are kept in a map that all states of the session share, and the private ones
+are named after the module that asked first. So each file gets a map of its own, as in a `lean` process: with one of
+another module, Lean finds the same lemma under two names and panics. A file keeps its map from check to check. -/
+def ReadySession.fileBaseState (s : ReadySession) (stateRef : IO.Ref SessionMut) (modName : Name) : IO Command.State := do
+  if modName.isAnonymous then return s.baseCmdState
+  let st ← stateRef.get
+  let base ← match st.fileBases.find? (·.1 == modName) with
+    | some (_, base) => pure base
+    | none =>
+      let env := s.baseCmdState.env.setMainModule modName
+      pure { s.baseCmdState with env := with_import_realizations% env (← IO.mkRef {}) }
+  let others := st.fileBases.filter (·.1 != modName)
+  stateRef.set { st with fileBases := (#[(modName, base)] ++ others).extract 0 st.maxFiles }
+  return base
 
 def postWaitMaintenance (stateRef : IO.Ref SessionMut) (nextId : IO.Ref Nat) (cpid : UInt32) (st : UInt32)
     (inputReady : IO Bool) : IO Unit := do
@@ -2366,7 +2405,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   if curSpec != sess.baseSpec && !(allowEmptyHdr && curSpec.imports.isEmpty && !curSpec.isModule) then
     return Json.mkObj [("forked", Json.bool false), ("header_changed", Json.bool true)]
 
-  let fileBase := sess.fileBaseState (str "module_name").toName
+  let fileBase ← sess.fileBaseState stateRef (str "module_name").toName
   if op == "kimina_check" then
     let cpid ← runChild respPath timeoutMs (runKiminaChild ictx hdrParser fileBase sess.headerDiags (str "infotree") respPath)
     if cpid == 0xffffffff then
