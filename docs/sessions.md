@@ -51,7 +51,8 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
 - If the file imports a module of your project that is missing, older than its source, or
   built before you last switched commits (checkout, pull, rebase), the check runs `lake build`
   for it first. Lake rebuilds only what is out of date, so after a switch the first check of
-  each file can take longer.
+  each file can take longer. When you check several files in one command, what they all need is built
+  in one go first.
 - The project's Lean options (`leanOptions`: `autoImplicit`, linters, ...) apply per library,
   as in the editor. Arguments a project passes to command-line builds only (`moreLeanArgs`,
   such as `-Dwarn.sorry=false`) do not, so `check` still reports every `sorry`. A

@@ -29,7 +29,7 @@ def since(t: float) -> list[dict[str, Any]]:
         return [{"seq": s, "time": at, "message": m} for s, at, m in _notes if at >= t]
 
 
-def imports_summary(imports: tuple[str, ...] | list[str], limit: int = 3) -> str:
+def imports_summary(imports: tuple[str, ...] | list[str], limit: int = 3, sep: str = ", ") -> str:
     names = list(imports) or ["Init"]
-    shown = ", ".join(names[:limit])
+    shown = sep.join(names[:limit])
     return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")

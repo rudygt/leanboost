@@ -48,10 +48,14 @@ def _check(sock: Path, file: Path, timeout: float, *, text: str | None = None) -
     req: dict[str, Any] = {"op": "check", "file_path": str(file), "timeout": timeout}
     if text is not None:
         req["text"] = text
+    return _ask(sock, req, timeout, file.name)
+
+
+def _ask(sock: Path, req: dict[str, Any], timeout: float, label: str) -> dict[str, Any]:
     since = time.time()
     with ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(_rpc, sock, req, timeout + 30.0)
-        _show_progress(sock, fut, since, file.name)
+        _show_progress(sock, fut, since, label)
         try:
             return fut.result()
         except (OSError, ValueError) as exc:
@@ -243,6 +247,9 @@ def cli_check(args: argparse.Namespace) -> int:
     home = package_name(root) if root else ""
     suggested: dict[str, list[tuple[str, str, str]]] = {}
 
+    if len(files) > 1:  # a daemon without this op says so, and each check builds what its file needs
+        _ask(sock, {"op": "imports", "files": [str(f) for f in files], "timeout": args.timeout}, args.timeout,
+             f"{len(files)} files")
     failed = unchecked = False
     for f in files:
         rel = _relative(root, f)

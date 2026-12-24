@@ -491,6 +491,36 @@ class TestFileSession(unittest.TestCase):
             self.assertIn("oops", r["error"])
         self.assertEqual([d["message"] for d in broken_check["diagnostics"]], [broken_check["error"]])
 
+    def test_imports_built_for_another_file_restart_a_warm_header_too(self) -> None:
+        """The header's key covers direct imports only: a worker that loaded a transitive import before it was
+        rebuilt elsewhere (`build_imports`, another file's check) must not answer with the old one."""
+        proj, path = self._abc_project()
+        c, d = proj / "Proj/C.lean", proj / "Proj/D.lean"
+        d.write_text("import Proj.B\nimport Proj.A\ntheorem t : Proj.top = 2 := rfl\n")
+        with patch.dict(os.environ, path):
+            pool = FileSessionPool(root=proj, max_open=2)
+            restarts: list[bool] = []
+            real = pool._run_on_file
+
+            def run(p, payload, timeout, force_restart, stream=None):
+                restarts.append(force_restart)
+                return real(p, payload, timeout, force_restart, stream)
+
+            pool._run_on_file = run
+            try:
+                self.assertTrue(pool.check(c)["ok"] and pool.check(d)["ok"])
+                (proj / "Proj/A.lean").write_text("def Proj.base : Nat := 2\n")
+                for file in (c, d):
+                    file.write_text(file.read_text().replace("= 2", "= 3"))
+                with patch.object(pool, "_lake_build", wraps=pool._lake_build) as build:
+                    self.assertTrue(pool.build_imports([c, d])["ok"])
+                    results = [pool.check(file) for file in (c, d, c, d)]
+                    build.assert_called_once()
+            finally:
+                pool.close()
+        self.assertEqual([r["diagnostics"] for r in results], [[]] * 4)
+        self.assertEqual(restarts, [False, False, True, True, False, False])
+
     def test_after_a_checkout_lake_confirms_old_oleans_once(self) -> None:
         """An `.olean` written before the checkout last moved may have been built from other sources, so
         Lake confirms it before the first check that imports it. The build cache restores `.olean`s with

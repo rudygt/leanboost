@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -180,6 +181,40 @@ class TestGoals(unittest.TestCase):
         self.assertTrue(short.startswith("… (earlier hypotheses left out)\nh") and short.endswith("\nh99 : " + "x" * 40 + "\n⊢ target"))
         self.assertEqual(check._shortened("n : Nat\n⊢ n = n"), "n : Nat\n⊢ n = n")
         self.assertLess(len(check._shortened("h : p\n⊢ " + "y" * 9000)), check.MAX_GOAL_CHARS + 10)
+
+
+@unittest.skipUnless(_has_lean(), "a Lean toolchain is required")
+class TestSeveralFiles(unittest.TestCase):
+    def test_their_stale_imports_are_built_in_one_go(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="test-leanboost-files-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(stop_daemon, tmp / "session")
+        sysroot = find_lean_sysroot()
+        root = tmp / "proj"
+        (root / "P").mkdir(parents=True)
+        (root / "lean-toolchain").write_text(f"leanprover/lean4:v{lean_version(sysroot)}\n")
+        (root / "lakefile.toml").write_text('name = "p"\n[[lean_lib]]\nname = "P"\n')
+        sources = {"A": "def a := 1\n", "B": "import P.A\ndef b := a\n",
+                   "UseA": "import P.A\ntheorem t : a = 2 := rfl\n", "UseB": "import P.B\ntheorem t : b = 2 := rfl\n"}
+        for name, source in sources.items():
+            (root / "P" / f"{name}.lean").write_text(source)
+        uses = [str(root / "P" / f"{name}.lean") for name in ("UseA", "UseB")]
+
+        def check() -> list[dict[str, Any]]:
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                session_main(["check", *uses, "--json", "--root", str(root), "--session-dir", str(tmp / "session")])
+            return [json.loads(line) for line in out.getvalue().splitlines()]
+
+        with patch.dict(os.environ, PATH=f"{sysroot / 'bin'}:{os.environ['PATH']}"):
+            subprocess.run(["lake", "build", "P.B"], cwd=root, check=True, capture_output=True)
+            self.assertEqual([r["ok"] for r in check()], [False, False])
+            (root / "P" / "A.lean").write_text("def a := 2\n")
+            results = check()
+            self.assertEqual([r["diagnostics"] for r in results], [[], []])
+            self.assertFalse(any("built_imports" in r for r in results), results)  # no check had to build
+            (root / "P" / "A.lean").write_text("def a := nope\n")
+            self.assertTrue(all("P/A.lean:1:" in r["error"] for r in check()))  # each file's own check says why
 
 
 class TestUncheckedExitStatus(unittest.TestCase):
