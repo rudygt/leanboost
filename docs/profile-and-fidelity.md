@@ -117,8 +117,10 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
 - **Proposer contract (`--proposer-cmd`):** receives a `TargetContext` JSON object on stdin
   (`mode`, `target_decl`, `start_line`, `end_line`, `target_source`, `file_header`,
   `target_metrics`, `best_totals`, `recent_attempts` with prior Lean errors/violations, `rules`
-  with the per-proof rules and the proof's running heartbeat change, and a ready-to-use
-  `prompt`). Stdout may be raw/fenced replacement Lean code for the target command, or JSON
+  with everything the verdict depends on, and a ready-to-use `prompt`). The prompt states the rule
+  an edit has to meet. In the `simplify` and `pareto` modes it also says what reviewers turned down
+  although it passed: of 119 changed proofs in one project, 47 were dropped, nearly all as golf, the
+  same argument in other words, a trivial edit, or explicit terms in place of `linarith` or `ring`. Stdout may be raw/fenced replacement Lean code for the target command, or JSON
   `{"replacement": "...", "note": "..."}` (or `{"full_text": "..."}`). An empty answer, an empty
   `replacement`, or the target returned unchanged is a decline: the proof is retired and the
   loop moves on, instead of retrying it. A proposer that exits
@@ -126,6 +128,7 @@ leanboost-discover MyProject/Foo.lean --output MyProject/Foo.opt.lean --proposer
   row (default `3`) the run stops and exits with status 3, so an outage such as running out of
   quota does not use up the targets. The log records each accepted edit's original and
   replacement text.
+- `leanboost.discover.judge_candidate` gives a proposer the loop's verdict on two profiles, from `rules`.
 - **Safety:** edits are reverted immediately on compile error, objective failure, or fidelity
   violation against the immutable baseline interface. Use `--output` to leave the source file
   untouched, and `--cold-verify N` to confirm real wall-clock speedups with `N` cold

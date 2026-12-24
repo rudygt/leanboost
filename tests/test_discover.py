@@ -25,6 +25,7 @@ from leanboost.discover import (
     extract_lines,
     extract_scope_header,
     format_target_prompt,
+    judge_candidate,
     run_discover,
     select_targets,
     splice_command_lines,
@@ -123,6 +124,15 @@ class TestDiscoverTimeouts(unittest.TestCase):
             self.assertIn("timed out", res["error"])
 
 
+    def test_cold_verify_uses_the_projects_own_lake(self) -> None:
+        with tempfile.TemporaryDirectory() as d, patch("leanboost.discover.project_lake", return_value="/none/lake") as lake:
+            with self.assertRaises(FileNotFoundError):
+                cold_verify(Path(d), "", "", trials=1)
+            lake.assert_called_once_with(Path(d))
+            lake.side_effect = RuntimeError("no `lake`")
+            self.assertEqual(cold_verify(Path(d), "", "", trials=1)["error"], "no `lake`")
+
+
 class TestProofRules(unittest.TestCase):
     def test_check_proof_rules(self) -> None:
         d = {"delta_heartbeats": 50, "delta_tokens": -4}
@@ -196,8 +206,29 @@ class TestProofRules(unittest.TestCase):
             f.write_text("p 100 1000\n", encoding="utf-8")
             run_discover(f, StepBackend(), propose, mode="simplify", max_iters=2, max_accepts_per_target=0,
                          hb_budget="proof", min_token_cut=3)
-        self.assertEqual(seen, [{"hb_budget": "proof", "proof_hb_change": 0, "min_token_cut": 3},
-                                {"hb_budget": "proof", "proof_hb_change": -7, "min_token_cut": 3}])
+        rules = {"hb_budget": "proof", "proof_hb_change": 0, "min_token_cut": 3, "min_hb_effect": 0.01,
+                 "min_hb_gain": 0.01, "target_heartbeats": 1000}
+        self.assertEqual(seen, [rules, {**rules, "proof_hb_change": -7, "target_heartbeats": 993}])
+
+    def test_a_proposer_gets_the_loops_verdict_from_the_same_rules(self) -> None:
+        """`min_hb_effect` was once applied by the loop only: a proposer's own test then said an edit would pass."""
+        verdicts = []
+
+        def propose(ctx: TargetContext) -> Proposal:
+            name, tok, hb = ctx.target_source.split()
+            replacement = f"{name} {tok} {int(hb) - 5}\n"
+            with tempfile.TemporaryDirectory() as d:
+                new = Path(d) / "T.lean"
+                new.write_text(replacement, encoding="utf-8")
+                best = StepBackend().profile(Path(ctx.file_path))
+                verdicts.append(judge_candidate(ctx.mode, best, StepBackend().profile(new), ctx.rules)[:2])
+            return Proposal(replacement=replacement)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "T.lean"
+            f.write_text("p 100 1000\n", encoding="utf-8")
+            report = run_discover(f, StepBackend(), propose, mode="pareto", max_iters=1)
+        self.assertEqual(verdicts, [(report["history"][0]["accepted"], report["history"][0]["reason"])])
+        self.assertTrue(verdicts[0][1].startswith("below_min_effect"), verdicts)
 
 
 class TestProposerErrors(unittest.TestCase):
@@ -398,17 +429,17 @@ class TestPromptContext(unittest.TestCase):
             "diagnostics": [{"line": 12, "severity": "error", "message": "unknown identifier `foo`"}],
             "candidate": "theorem t : True := by\n  exact foo\n",
         }
-        text = "\n".join(describe_attempt(compile_fail, mode="simplify", start_line=11))
+        text = "\n".join(describe_attempt(compile_fail, start_line=11))
         self.assertIn("compile error at target line 2: unknown identifier `foo`", text)
         self.assertIn("exact foo", text)
         self.assertEqual(text.count("unknown identifier"), 1)  # not repeated
         not_simpler = {"attempt": 2, "reason": "not_pareto_simpler: tac 175->176, tok 2931->2939",
                        "delta_tactics": 1, "delta_tokens": 8, "delta_heartbeats": -10}
-        text = "\n".join(describe_attempt(not_simpler, mode="simplify", start_line=11))
+        text = "\n".join(describe_attempt(not_simpler, start_line=11))
         self.assertIn("tactics +1, tokens +8", text)
         self.assertNotIn("175", text)  # whole-file totals are not shown
         long_err = dict(compile_fail, diagnostics=[{"line": 12, "message": "x" * 5000}])
-        self.assertLess(len("\n".join(describe_attempt(long_err, mode="simplify", start_line=11))), 900)
+        self.assertLess(len("\n".join(describe_attempt(long_err, start_line=11))), 900)
 
     def test_prompt_includes_rendered_attempts(self) -> None:
         prompt = format_target_prompt(
@@ -420,6 +451,21 @@ class TestPromptContext(unittest.TestCase):
         )
         self.assertIn("Candidate tried:", prompt)
         self.assertIn("theorem t : True := nope", prompt)
+
+    def test_prompt_states_the_rules_and_what_reviewers_turn_down(self) -> None:
+        def prompt(mode: str, **rules) -> str:
+            return format_target_prompt(mode=mode, target_decl="t", start_line=1, end_line=1, target_source="x\n",
+                                        file_header="", target_metrics={}, recent_attempts=[], rules=rules)
+        simplify = prompt("simplify", hb_budget="proof", proof_hb_change=-1500, min_token_cut=3, min_hb_effect=0.01)
+        for part in ("Accepted only if: tactics and tokens must not increase", "accepted edits so far: -1,500",
+                     "at least 3 tokens must go", "Not worth proposing"):
+            self.assertIn(part, simplify)
+        self.assertNotIn("changes only heartbeats", simplify)  # such an edit never passes there
+        self.assertIn("changes only heartbeats must save at least 1% of", prompt("pareto", min_hb_effect=0.01))
+        self.assertNotIn("tokens must go", prompt("pareto"))
+        speed = prompt("speed", min_hb_gain=0.005)
+        self.assertIn("must drop by at least 0.5%;", speed)
+        self.assertNotIn("Not worth proposing", speed)
 
 
 @unittest.skipUnless(_has_lean(), "a Lean toolchain is required")

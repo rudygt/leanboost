@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from .fidelity import _decl_key, compare_interface, compare_profile
+from .toolchain import project_lake
 
 
 @dataclasses.dataclass
@@ -347,10 +348,37 @@ def _strip_markdown_fence(raw: str) -> str:
 
 
 _ACCEPT_RULE = {
-    "simplify": "tactics and tokens must not increase and at least one must drop; heartbeats at most +5%",
-    "speed": "heartbeats must drop by at least 1%",
+    "simplify": "tactics and tokens must not increase and at least one must drop; the file's heartbeats at most +5%",
+    "speed": "the file's heartbeats must drop by at least {gain}",
     "pareto": "no metric may increase and at least one must drop",
 }
+
+
+def acceptance_rule(mode: str, rules: dict[str, Any]) -> str:
+    """What `judge_candidate` requires, in words, for the proposer."""
+    out = [_ACCEPT_RULE[mode].format(gain=f"{100 * float(rules.get('min_hb_gain', 0.01)):g}%")]
+    if rules.get("hb_budget") == "proof":
+        spent = int(rules.get("proof_hb_change") or 0)
+        out.append(f"this proof's heartbeats must not end above where the run started (accepted edits so far: {spent:+,}), "
+                   "so a step may cost only what earlier ones saved")
+    if int(rules.get("min_token_cut") or 0) > 0:
+        out.append(f"at least {int(rules['min_token_cut'])} tokens must go")
+    if mode != "simplify" and float(rules.get("min_hb_effect") or 0) > 0:
+        out.append(f"an edit that changes only heartbeats must save at least "
+                   f"{100 * float(rules['min_hb_effect']):g}% of this proof's")
+    return "; ".join(out) + "; no new warnings; every public type, definition value and axiom stays the same"
+
+
+# From a review of 119 changed proofs that had passed the loop's gates: 47 were dropped, nearly all as one of these.
+_REVIEW_NOTES = """\
+Worth proposing: a mathematical step that becomes unnecessary. An existing lemma states it, a case split or auxiliary \
+construction is not needed, one fact proved once serves several places, or a weaker bound is enough.
+Not worth proposing, even when the numbers improve (reviewers turn these down):
+- golf: a named `have` inlined into a term, several `rw`/`simp` calls merged into one, point-free or `▸` terms
+- the same argument with another lemma name or order of steps, or a single hint or tactic dropped
+- a chain of explicit lemma terms or rewrites in place of `linarith`, `omega`, `ring`, `abel`, `positivity` or `field_simp`
+- a stated type, an explanatory intermediate claim or a comment removed
+If there is nothing worth proposing, return the target unchanged: that is a good answer."""
 
 
 def check_proof_rules(
@@ -385,6 +413,27 @@ def check_proof_rules(
     return True, ""
 
 
+def judge_candidate(
+    mode: str, best_profile: dict[str, Any], cand_profile: dict[str, Any], rules: dict[str, Any]
+) -> tuple[bool, str, dict[str, Any]]:
+    """The loop's verdict on a candidate's profile: the mode's objective, then the rules per proof.
+
+    `rules` is `TargetContext.rules`. A proposer that measures its own candidates calls this with them, so it is
+    told exactly what the loop will decide."""
+    ok, reason, diff = evaluate_objective(mode, best_profile, cand_profile, min_hb_gain=float(rules.get("min_hb_gain", 0.01)))
+    if ok:
+        ok, why = check_proof_rules(
+            diff,
+            hb_budget=str(rules.get("hb_budget") or "step"),
+            proof_hb_change=int(rules.get("proof_hb_change") or 0),
+            min_token_cut=int(rules.get("min_token_cut") or 0),
+            target_heartbeats=int(rules.get("target_heartbeats") or 0),
+            min_hb_effect=float(rules.get("min_hb_effect") or 0.0),
+        )
+        reason = reason if ok else why
+    return ok, reason, diff
+
+
 def _first_error(prof: dict[str, Any]) -> str:
     """The first error a failed profile reports, for a message that says why."""
     for d in prof.get("diagnostics") or []:
@@ -399,7 +448,7 @@ def _clip(s: str, limit: int) -> str:
 
 
 def describe_attempt(
-    att: dict[str, Any], *, mode: str, start_line: int, max_error: int = 600, max_code_lines: int = 40
+    att: dict[str, Any], *, start_line: int, max_error: int = 600, max_code_lines: int = 40
 ) -> list[str]:
     """Render one rejected attempt for the next prompt: why it failed in target terms
     (target-relative line, the target's own metric deltas) and the candidate that was tried."""
@@ -421,7 +470,7 @@ def describe_attempt(
     elif kind.startswith("not_") and "delta_tactics" in att:
         out = [
             f"{head}: not accepted: tactics {att.get('delta_tactics', 0):+d}, tokens {att.get('delta_tokens', 0):+d}, "
-            f"heartbeats {att.get('delta_heartbeats', 0):+,} (rule: {_ACCEPT_RULE.get(mode, 'improve without regressing')})"
+            f"heartbeats {att.get('delta_heartbeats', 0):+,}"
         ]
     else:
         out = [f"{head}: {_clip(reason, 300)}"]
@@ -444,6 +493,7 @@ def format_target_prompt(
     file_header: str,
     target_metrics: dict[str, Any],
     recent_attempts: list[dict[str, Any]],
+    rules: dict[str, Any] | None = None,
 ) -> str:
     """Build a focused, domain-neutral optimization prompt for an external LLM proposer."""
     if mode == "speed":
@@ -464,8 +514,8 @@ def format_target_prompt(
         )
         tactics_hint = (
             "High-yield simplification techniques: factor repeated local `have` blocks into one helper, "
-            "eliminate dead intermediate bindings, combine symmetric branches, avoid replacing explicit "
-            "steps with slow search tactics (`grind`/`aesop`/`simp_all`) that blow up heartbeats."
+            "combine symmetric branches, avoid replacing explicit steps with slow search tactics "
+            "(`grind`/`aesop`/`simp_all`) that blow up heartbeats.\n" + _REVIEW_NOTES
         )
     else:
         goal = (
@@ -473,12 +523,13 @@ def format_target_prompt(
             "regression on any metric and no new warnings, preserving exact public interface and axioms."
         )
         tactics_hint = (
-            "Factor repeated proof boilerplate and replace slow decision procedures (`field_simp`, bare "
-            "`simp`, context-heavy `linarith`/`nlinarith`) with direct lemmas."
+            "Factor repeated proof boilerplate, state the one fact a slow `nlinarith` or bare `simp` has to "
+            "find, and give context-heavy `linarith` only the facts it needs.\n" + _REVIEW_NOTES
         )
 
     parts = [
         f"Objective ({mode}): {goal}",
+        f"Accepted only if: {acceptance_rule(mode, rules or {})}.",
         tactics_hint,
         "",
         f"Target: {target_decl} (lines {start_line}-{end_line})",
@@ -494,7 +545,7 @@ def format_target_prompt(
     if recent_attempts:
         parts += ["", "Previous failed attempts on this target (do not repeat them):"]
         for att in recent_attempts[-3:]:
-            parts += describe_attempt(att, mode=mode, start_line=start_line)
+            parts += describe_attempt(att, start_line=start_line)
     parts += [
         "",
         "Current target Lean code (return ONLY the complete replacement Lean code for this command):",
@@ -609,6 +660,10 @@ def cold_verify(
     """Run ground-truth cold `lake env lean` trials comparing original vs final best."""
     extra = list(lean_args or [])
     results: dict[str, Any] = {"trials": trials, "lean_args": extra}
+    try:
+        lake = project_lake(root)
+    except RuntimeError as exc:
+        return {**results, "ok": False, "error": str(exc)}
     with tempfile.TemporaryDirectory(prefix="leanboost-cold-") as td:
         tmp = Path(td)
         for label, text in (("baseline", orig_text), ("final", best_text)):
@@ -619,7 +674,7 @@ def cold_verify(
                 t0 = time.perf_counter()
                 try:
                     proc = subprocess.run(
-                        ["lake", "env", "lean", *extra, str(p)],
+                        [lake, "env", "lean", *extra, str(p)],
                         cwd=str(root),
                         capture_output=True,
                         text=True,
@@ -752,6 +807,10 @@ def run_discover(
                 "tactics": target.get("tactics"),
                 "tokens": target.get("tokens"),
             }
+            # Everything `judge_candidate` needs besides the two profiles.
+            rules = {"hb_budget": hb_budget, "proof_hb_change": hb_by_target.get(tkey, 0), "min_token_cut": min_token_cut,
+                     "min_hb_effect": min_hb_effect, "min_hb_gain": min_hb_gain,
+                     "target_heartbeats": int(metrics["heartbeats"] or 0)}
             prompt = format_target_prompt(
                 mode=resolved_mode,
                 target_decl=tkey,
@@ -761,6 +820,7 @@ def run_discover(
                 file_header=header,
                 target_metrics=metrics,
                 recent_attempts=prior,
+                rules=rules,
             )
             ctx = TargetContext(
                 iteration=it,
@@ -776,8 +836,7 @@ def run_discover(
                 best_totals=_summarize_totals(best_prof),
                 recent_attempts=list(prior),
                 prompt=prompt,
-                rules={"hb_budget": hb_budget, "proof_hb_change": hb_by_target.get(tkey, 0),
-                       "min_token_cut": min_token_cut},
+                rules=dict(rules),
             )
 
             raw_prop = proposer(ctx)
@@ -844,16 +903,7 @@ def run_discover(
             # Write candidate and run Gate 1 (warm profile).
             work_path.write_text(cand_text, encoding="utf-8")
             cand_prof = backend.profile(work_path, fresh=False, timeout=timeout)
-            obj_ok, obj_reason, diff = evaluate_objective(
-                resolved_mode, best_prof, cand_prof, min_hb_gain=min_hb_gain
-            )
-            if obj_ok:
-                rules_ok, rules_reason = check_proof_rules(
-                    diff, hb_budget=hb_budget, proof_hb_change=hb_by_target.get(tkey, 0), min_token_cut=min_token_cut,
-                    target_heartbeats=int(metrics.get("heartbeats") or 0), min_hb_effect=min_hb_effect,
-                )
-                if not rules_ok:
-                    obj_ok, obj_reason = False, rules_reason
+            obj_ok, obj_reason, diff = judge_candidate(resolved_mode, best_prof, cand_prof, rules)
             if not obj_ok:
                 work_path.write_text(best_text, encoding="utf-8")
                 err_diags = [
