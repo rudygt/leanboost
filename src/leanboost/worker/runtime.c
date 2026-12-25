@@ -41,6 +41,10 @@ typedef unsigned int socklen_t;
 typedef unsigned short sa_family_t;
 typedef unsigned long pthread_t;
 typedef union { char __size[64]; long __align; } pthread_attr_t;
+typedef union { char __size[48]; long __align; } pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER {{0}}
+extern int pthread_mutex_lock(pthread_mutex_t *mutex);
+extern int pthread_mutex_unlock(pthread_mutex_t *mutex);
 
 extern int *__errno_location(void);
 #define errno (*__errno_location())
@@ -305,6 +309,13 @@ static lean_obj_res leanboost_no_runtime_symbols(void) {
 }
 #endif
 
+/* Held while a new thread registers with mimalloc, and during fork(). mimalloc takes locks of the whole process to
+   register a thread. A child forked at that moment gets a copy of the locks that no thread of its own will release, and
+   the next thread it starts waits forever. In Lean 4.38 that was easy to hit: a request's child starts a libuv loop
+   thread (see leanboost_reset_task_manager), which also cleans up after the parent's threads under such a lock, and
+   then forks again for each tactic. */
+static pthread_mutex_t leanboost_thread_start_lock = PTHREAD_MUTEX_INITIALIZER;
+
 LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     (void)w;
 #ifdef LEANBOOST_RUNTIME_SYMBOLS
@@ -313,7 +324,9 @@ LEAN_EXPORT lean_obj_res leanboost_fork(lean_obj_arg w) {
     }
 #endif
     fflush(NULL);
+    pthread_mutex_lock(&leanboost_thread_start_lock);
     pid_t pid = fork();
+    pthread_mutex_unlock(&leanboost_thread_start_lock); /* in the child too, whose only thread is this one */
     if (pid < 0) {
         return lean_io_result_mk_ok(lean_box_uint32(0xffffffffu));
     }
@@ -569,9 +582,12 @@ struct leanboost_thread_start {
 static void *leanboost_thread_trampoline(void *p) {
     struct leanboost_thread_start s = *(struct leanboost_thread_start *)p;
     free(p);
+    pthread_mutex_lock(&leanboost_thread_start_lock);
+    mi_thread_init();
     if (leanboost_post_heap != NULL) {
         leanboost_use_heap(leanboost_post_heap);
     }
+    pthread_mutex_unlock(&leanboost_thread_start_lock);
     return s.fn(s.arg);
 }
 

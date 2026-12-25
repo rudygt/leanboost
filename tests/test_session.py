@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -933,6 +934,34 @@ class TestFileSession(unittest.TestCase):
         self.assertEqual(res["results"][0]["status"], "proved", res)
         f.write_text(f.read_text().replace("sorry", f"{run}\n  trivial"), encoding="utf-8")
         self.assertTrue(self.pool.check(f, timeout=20.0)["ok"])
+
+    def test_a_fork_while_a_thread_starts_does_not_hang(self) -> None:
+        """A tactic's process, forked while a thread of the request's process registered with mimalloc, got a lock that
+        nothing released, so a program it ran was never waited for. That hit 2-3 % of such requests on Lean 4.38: this
+        many miss it about once in twenty runs."""
+        if lean_version(find_lean_sysroot()).startswith("4.37."):
+            self.skipTest("known to hang on Lean 4.37, whose event loop a fork cannot start again")
+        run = '((run_tac discard <| IO.Process.output {cmd := "true"}); trivial)'
+        failed: list[dict] = []
+
+        def requests(i: int) -> None:
+            root = self.tmp / f"s{i}"
+            root.mkdir()
+            f = root / "Program.lean"
+            f.write_text("import Lean\nopen Lean Elab Tactic\n\ntheorem s : True := by\n  sorry\n", encoding="utf-8")
+            pool = FileSessionPool(root=root, max_open=1, lean_options={})
+            try:
+                for _ in range(30):
+                    res = pool.try_many(f, 5, [run], timeout=10.0)
+                    if failed or res["results"][0]["status"] != "proved":
+                        failed.append(res)
+                        return
+            finally:
+                pool.close()
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(requests, range(4)))
+        self.assertEqual(failed, [])
 
     def test_the_interface_after_an_edit_that_adds_internal_constants_matches_a_fresh_elaboration(self) -> None:
         """A proof edit can add internal constants: `omega`'s `_proof_1`, a `native_decide` axiom, an
