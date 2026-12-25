@@ -236,7 +236,7 @@ Server (read from the server's environment):
 | `LEANBOOST_REMOTE_MEMORY_PERCENT` | share of the server's memory its workers may hold together (default 65) |
 | `LEANBOOST_REPLICAS`, `LEANBOOST_MAX_FILES` | workers per set of imports and files each worker keeps checkpoints for, as for local workers ([Configuration](configuration.md)) |
 | `LEANBOOST_REMOTE_CAS_MAX_MIB` | disk cap for uploaded `.olean` files, least recently used dropped first (default 4096) |
-| `LEANBOOST_REMOTE_BUILD_MAX_MIB` | disk cap for the server's clone and Lake cache of a project; past it, the cache and build outputs are deleted after a build (default 30720) |
+| `LEANBOOST_REMOTE_BUILD_MAX_MIB` | disk cap for the server's clone and Lake cache of a project; past it, unpacked modules are deleted after a build, and all of the cache only when their small archives alone are too much (default 30720) |
 | `LEANBOOST_FC_MIN_FREE_PERCENT` | Firecracker snapshots are dropped while less of the disk is free (default 15) |
 
 Firecracker:

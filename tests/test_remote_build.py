@@ -444,6 +444,50 @@ class RemoteBuild(unittest.TestCase):
             self.assertEqual(list(builds.root.glob(".trash-*")), [])
             self.assertTrue(self.pool.remote_build(["+P.A"], self.base)["ok"])  # and it builds again
 
+    def test_over_the_limit_nothing_compiled_is_lost(self) -> None:
+        builds = self.hub.builds
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        self.assertEqual(self.pool.remote_build(["+P.A", "+P.B"], self.base)["built"], 2)
+        self.idle()
+        ws = builds._workspace(builds._job.req["url"], builds._job.req["client"])
+        files = lambda: {f.name for f in (ws / "lake" / "artifacts").iterdir()}  # noqa: E731
+        archives = {f for f in files() if f.endswith(".ltar")}
+        self.assertLess(len(archives), len(files()))
+        for _ in range(2):  # the second time from entries that name their archive themselves
+            sizes = iter([10**9, 0, 0])  # KiB before and after: over the limit once
+            with mock.patch.object(remote_build.subprocess, "run", side_effect=lambda *a, **kw: subprocess.CompletedProcess(a, 0, f"{next(sizes)} x", "")), \
+                    mock.patch.object(remote_build, "MIN_FREE_DISK", 0.0):
+                builds._trim(ws)
+            self.assertEqual(files(), archives)
+            self.assertFalse((ws / "src" / ".lake" / "build").exists())
+            self.assertEqual(list(builds.root.glob(".trash-*")), [])
+            res = self.pool.remote_build(["+P.A", "+P.B"], self.base)
+            self.assertEqual((res.get("rc"), res.get("built"), res.get("installed")), (0, 0, 2), res)
+            self.idle()
+            self.assertLess(len(archives), len(files()))
+        rc, out = self.lake("+P.A", "+P.B")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("Built P.", out)
+
+    def test_a_module_without_its_archive_keeps_its_files(self) -> None:
+        builds = self.hub.builds
+        (self.root / "P" / "A.lean").write_text("def a := 5\n")
+        self.pool.remote_build(["+P.A", "+P.B"], self.base)
+        self.idle()
+        ws = builds._workspace(builds._job.req["url"], builds._job.req["client"])
+        artifacts = ws / "lake" / "artifacts"
+        next(artifacts.glob("*.ltar")).unlink()
+        before = {f.name for f in artifacts.iterdir()}
+        self.assertTrue(builds._keep_archives_only(ws))
+        left = {f.name for f in artifacts.iterdir()}
+        self.assertTrue(any(f.endswith(".olean") for f in left) and left < before, left)
+        self.assertEqual(self.pool.remote_build(["+P.A", "+P.B"], self.base)["built"], 0)
+        self.idle()
+        with mock.patch.object(builds, "busy", return_value=True):  # Lake runs: nothing is touched
+            now = {f.name for f in artifacts.iterdir()}
+            self.assertFalse(builds._keep_archives_only(ws))
+            self.assertEqual({f.name for f in artifacts.iterdir()}, now)
+
     def test_a_client_never_gets_what_another_one_sent_or_built(self) -> None:
         (self.root / "P" / "A.lean").write_text("def a := 5\n")
         self.assertEqual(self.pool.remote_build(["+P.A"], self.base)["built"], 1)

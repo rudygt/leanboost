@@ -52,6 +52,7 @@ MIN_FREE_DISK = 0.15
 STATUS_WAIT_S = 5.0
 BUSY_WAIT_S = 2.0
 CACHE_SERVICE = "leanboost-project"
+ARCHIVED = "archived.jsonl"  # beside a client's clone: the archive of each module compiled there
 
 _URL = re.compile(r"(?:https|file)://[^\s@]+")
 _CLIENT = re.compile(r"[0-9a-f]{32}")
@@ -484,6 +485,8 @@ class Builds:
                and (lake_dir / "artifacts" / m[2]).is_file()]
         if not new:
             return 0
+        with (mapping.parent / ARCHIVED).open("a", encoding="utf-8") as known:
+            known.writelines(row + "\n" for row, _ in new)
         partial = self.root / ".outputs.tar"
         with tarfile.open(partial, "w") as tar:
             text = "\n".join([header, *(row for row, _ in new)]).encode("utf-8") + b"\n"
@@ -497,30 +500,83 @@ class Builds:
 
     def _trim(self, ws: Path) -> None:
         """Lake never removes anything from its cache, and unpacks every module it fetches (about 0.8 MiB each). Over the
-        limit, the clones of other clients go first, the one that was unused for longest at the start; then what `ws`
-        can make again."""
+        limit, the clones of other clients go first, the one that was unused for longest at the start; then the
+        unpacked files of `ws`, which Lake restores without compiling; then all that `ws` can make again."""
 
         def fits() -> bool:
             disk = shutil.disk_usage(self.root)
             used = subprocess.run(["du", "-sk", str(self.root)], capture_output=True, text=True, check=False).stdout.split()
             return disk.free > MIN_FREE_DISK * disk.total and bool(used) and int(used[0]) <= MAX_MIB * 1024
 
-        for old in self.root.glob(".trash-*"):
-            shutil.rmtree(old, ignore_errors=True)
-        others = sorted((d for d in self.root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", d.name) and d != ws), key=lambda d: d.stat().st_mtime)
-        own = [ws / "maps-of", ws / "lake", ws / "src" / ".lake" / "build", ws / "checks"]
-        for group in [*([d] for d in others), own]:
-            if fits():
-                return
+        def remove(paths: list[Path]) -> bool:
             trash = self.root / f".trash-{os.urandom(8).hex()}"
             with self._lock:  # only moved here: a build that starts now does not wait for the removal
                 if self.busy():
-                    return
+                    return False
                 trash.mkdir()
-                for i, path in enumerate(group):
+                for i, path in enumerate(paths):
                     with contextlib.suppress(FileNotFoundError):
                         path.rename(trash / str(i))
             shutil.rmtree(trash, ignore_errors=True)
+            return True
+
+        for old in self.root.glob(".trash-*"):
+            shutil.rmtree(old, ignore_errors=True)
+        others = sorted((d for d in self.root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", d.name) and d != ws), key=lambda d: d.stat().st_mtime)
+        for other in others:
+            if fits():
+                return
+            if not remove([other]):
+                return
+        if fits() or not self._keep_archives_only(ws) or fits():
+            return
+        remove([ws / "maps-of", ws / ARCHIVED, ws / "lake", ws / "src" / ".lake" / "build", ws / "checks"])
+
+    def _keep_archives_only(self, ws: Path) -> bool:
+        """Drop the unpacked files of each module whose archive is in the Lake cache of `ws`, and point the module's entry
+        there at the archive: Lake then unpacks it when a build asks for it. With the entry as it was, Lake would compile
+        the module again, although its archive is there. False when a build runs or ran meanwhile."""
+        job, artifacts = self._job, ws / "lake" / "artifacts"
+        archives: dict[str, str] = {}
+        with contextlib.suppress(OSError):
+            archives = {m[1]: m[2] for row in (ws / ARCHIVED).read_text(encoding="utf-8").splitlines() if (m := _ROW.match(row))}
+
+        def names(data: Any) -> list[str]:
+            if isinstance(data, str):
+                return [data]
+            return [n for d in (data.values() if isinstance(data, dict) else data if isinstance(data, list) else ()) for n in names(d)]
+
+        entries: list[tuple[Path, dict[str, Any]]] = []
+        kept: set[str] = set()
+        dropped: set[str] = set()
+        for path in (ws / "lake" / "outputs").rglob("*.json"):
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+                data = entry["data"]
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            archive = (data.get("l") or archives.get(path.stem)) if isinstance(data, dict) else None
+            if isinstance(archive, str) and (artifacts / archive).is_file():
+                entries.append((path, {**entry, "data": archive}))
+                dropped.update(names(data))
+                kept.add(archive)
+            else:
+                kept.update(names(data))
+        trash = self.root / f".trash-{os.urandom(8).hex()}"
+        with self._lock:  # Lake must not run while entries and files change: a build that starts now waits some seconds
+            if self.busy() or self._job is not job:
+                return False
+            trash.mkdir()
+            for path, entry in entries:
+                partial = path.with_suffix(".new")
+                partial.write_text(json.dumps(entry), encoding="utf-8")
+                partial.replace(path)
+            with contextlib.suppress(FileNotFoundError):  # hard links to the same files
+                (ws / "src" / ".lake" / "build").rename(trash / "build")
+            for name in dropped - kept:
+                (artifacts / name).unlink(missing_ok=True)
+        shutil.rmtree(trash, ignore_errors=True)
+        return True
 
 
 # ---- client
