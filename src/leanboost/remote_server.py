@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import hmac
@@ -1197,6 +1198,18 @@ def _expected_token() -> str | None:
     return tok.strip() if tok and tok.strip() else None
 
 
+def _hide_token() -> None:
+    """Take the server's token out of its environment, once `make_handler` has read it: the Lean workers would inherit
+    it, and the code of a checked file could print it, or read it in /proc of this process."""
+    if _expected_token() is None:
+        return
+    for name in ("LEANBOOST_REMOTE_TOKEN", "LEAN_SERVER_API_KEY"):
+        os.environ.pop(name, None)
+    if sys.platform == "linux":
+        with contextlib.suppress(OSError, AttributeError):
+            ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
+
+
 def _request_timeout(value: Any, default: float = 60.0) -> float:
     """A request's `timeout` in seconds: positive and finite (a day at most), or `default` when it is absent."""
     if value is None:
@@ -1453,6 +1466,7 @@ def serve_remote_daemon(
     stop_event = threading.Event()
     last_activity = [time.monotonic()]
     srv = ThreadingUnixHTTPServer(str(staging), make_handler(hub, last_activity, stop_event))
+    _hide_token()
     os.chmod(staging, 0o600)
     os.replace(staging, sock)
     inode = sock.stat().st_ino

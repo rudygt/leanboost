@@ -407,6 +407,37 @@ class TestDeferredSocketAndRemoteWithLean(unittest.TestCase):
         compile_module(self.sysroot, src_path, build_dir, env)
         return build_dir / f"{mod_name}.olean"
 
+    def test_a_checked_file_cannot_read_the_servers_token(self) -> None:
+        """The workers inherited it from the server's environment, and its /proc entry showed it too."""
+        from leanboost.remote_server import RemoteAuthError, ensure_remote_daemon, stop_remote_daemon
+
+        code = ('#eval show IO Unit from do\n'
+                '  IO.println s!"env {(← IO.getEnv "LEANBOOST_REMOTE_TOKEN").isSome} {(← IO.getEnv "LEAN_SERVER_API_KEY").isSome}"\n'
+                '  let environ ← (IO.FS.readFile "/proc/PID/environ").toBaseIO\n'
+                '  IO.println s!"proc {match environ with | .ok text => decide ((text.splitOn "s3cret").length > 1) | .error _ => false}"\n')
+        for engine in ("local", "unix_socket"):
+            with (self.subTest(engine=engine), tempfile.TemporaryDirectory(prefix="lb-tok-", dir="/tmp") as td,
+                  patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": "s3cret", "LEAN_SERVER_API_KEY": "s3cret"})):
+                root = Path(td)
+                sock = ensure_remote_daemon(root / "state", engine_mode=engine, idle_seconds=60.0)
+                try:
+                    pid = (root / "state" / "remote.pid").read_text().strip()
+                    (root / "p").mkdir()
+                    f = root / "p" / "A.lean"
+                    f.write_text(code.replace("PID", pid), encoding="utf-8")
+                    pool = FileSessionPool(root=root / "p", engine=RemoteEngine(f"unix://{sock}"), lean_options={})
+                    try:
+                        res = pool.check(f)
+                    finally:
+                        pool.close()
+                    self.assertEqual("".join(d["message"] for d in res["diagnostics"]).split("\n")[:2],
+                                     ["env false false", "proc false"], res)
+                    with patch.dict(os.environ, {"LEANBOOST_REMOTE_TOKEN": "wrong", "LEAN_SERVER_API_KEY": ""}):
+                        with self.assertRaises(RemoteAuthError):  # still required
+                            ensure_remote_daemon(root / "state", engine_mode=engine)
+                finally:
+                    self.assertTrue(stop_remote_daemon(root / "state"))
+
     def test_unix_socket_deferred_header_bundle_upload_and_child_timeout_survival(self) -> None:
         helper_olean = self._build_helper_module("RemoteHelper", "def magicFortyTwo : Nat := 42\n")
         engine = UnixSocketEngine()

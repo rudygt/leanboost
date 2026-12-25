@@ -120,6 +120,9 @@ set locally and the server reports `auth_required: true`, so set it on both side
 (`--allow-unauthenticated` overrides this); `--sock` forwards to a Unix socket that only you
 can open instead.
 
+The server removes the token from its environment when it starts, so a checked file does not find it
+there. With the `local` and `unix_socket` engines the file's code still runs as the server's user.
+
 A daemon that refuses your token is left running: starting or reaching it fails with an error
 that says so, instead of a second daemon replacing its socket.
 
