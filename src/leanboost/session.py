@@ -311,6 +311,7 @@ def load_overlay_text(
     content_path: str | None = None,
     edits_path: str | None = None,
     root: Path | None = None,
+    base_text: str | None = None,
 ) -> str | None:
     """Resolve dry-run overlay text from `--content PATH` or `--edits PATH` (`-` reads stdin).
 
@@ -337,7 +338,9 @@ def load_overlay_text(
             edits = None
         if not isinstance(edits, list):
             raise ValueError(f"{edits_path} must be a JSON array of edits or an object with an 'edits' array")
-        return apply_edits(target.read_bytes().decode("utf-8"), edits, target=target, root=root)
+        if base_text is None:
+            base_text = target.read_bytes().decode("utf-8")
+        return apply_edits(base_text, edits, target=target, root=root)
     return None
 
 
@@ -1454,6 +1457,14 @@ def serve_daemon(
                         timeout=float(req.get("timeout", 300.0)),
                         text=text,
                     )
+                elif op == "review":
+                    from .review import review
+
+                    res = review(
+                        pool, Path(req["file_path"]), req["baseline"], text,
+                        timeout=float(req.get("timeout", 300.0)),
+                        require_simpler=bool(req.get("require_simpler", False)),
+                    )
                 elif op == "statement_key":
                     fp = Path(req["file_path"]) if req.get("file_path") else None
                     res = pool.statement_key(
@@ -1848,7 +1859,7 @@ def _add_place_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--sorry", type=int, default=None, metavar="N", help="with a name: its N-th `sorry`, from 1")
 
 
-def _add_overlay_args(p: argparse.ArgumentParser) -> None:
+def _add_overlay_args(p: argparse.ArgumentParser) -> argparse._MutuallyExclusiveGroup:
     g = p.add_mutually_exclusive_group()
     g.add_argument(
         "--content",
@@ -1860,6 +1871,7 @@ def _add_overlay_args(p: argparse.ArgumentParser) -> None:
         default=None,
         help="apply JSON search/replace edits from this file (or `-` for stdin) in memory without modifying disk",
     )
+    return g
 
 
 def build_parser(*, unified: bool = False) -> argparse.ArgumentParser:
@@ -1948,6 +1960,23 @@ def build_parser(*, unified: bool = False) -> argparse.ArgumentParser:
                             help="print each tactic's result as it finishes (with --json: one JSON line each, "
                                  "then the full result)")
     _add_overlay_args(p_try_many)
+
+    p_review = sub.add_parser(
+        "review", help="Check proof edits against Git or the file on disk and report the change in cost",
+        description="Compare a working file with Git HEAD, or an overlay with the file on disk. "
+                    "Both versions use the current project dependencies and must have the same imports.",
+    )
+    p_review.add_argument("file")
+    _add_overlay_args(p_review).add_argument(
+        "--base", default="HEAD", metavar="REV", help="Git revision to compare with (default HEAD)",
+    )
+    p_review.add_argument("--require-simpler", action="store_true",
+                          help="also require fewer tactics or tokens, neither increasing, no new warnings "
+                               "and at most 5%% more heartbeats")
+    p_review.add_argument("--timeout", type=float, default=300.0, help="Seconds per worker operation (default 300)")
+    p_review.add_argument("--root", default=None)
+    p_review.add_argument("--session-dir", default=None)
+    p_review.add_argument("--json", action="store_true")
 
     p_profile = sub.add_parser("profile", help="Per-command elaboration time and deterministic heartbeats")
     p_profile.add_argument("file")
@@ -2054,6 +2083,10 @@ def _main(args: argparse.Namespace) -> int:
         return cli_try(args)
     if args.cmd == "try-many":
         return cli_try_many(args)
+    if args.cmd == "review":
+        from .review import cli_review
+
+        return cli_review(args)
     if args.cmd == "profile":
         from .fidelity import cli_profile
 

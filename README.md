@@ -15,8 +15,9 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 - **Lean's own fixes, applied.** Unused simp arguments, deprecated names and Lean's
   "did you mean" hints are turned into exact source edits. You keep an edit only when a
   re-check shows no new problems.
-- **Profiling and semantic fidelity.** Measure each command's cost, and check that a proof
-  rewrite kept every public statement, definition, attribute and axiom.
+- **Proof review.** Compare a rewrite with Git or the file on disk. Check for changes to
+  public statements, definitions, attributes and axiom dependencies, and see how many
+  tactics, tokens and heartbeats the edit saved.
 
 ## Measured
 
@@ -83,7 +84,7 @@ uv tool install git+https://github.com/rudygt/leanboost@v0.10.0
 ```
 
 This release uses `leanboost-session` for file commands and `leanboost-lemmas` for
-`index`, `lookup` and `dups`. It predates the unified command and the offline worker build.
+`index`, `lookup` and `dups`. It predates the unified command, `review` and the offline worker build.
 </details>
 
 The first run builds the worker for your toolchain [once](docs/sessions.md#the-first-run).
@@ -99,6 +100,7 @@ leanboost check --goals MyProject/Foo.lean     # errors, warnings and open goals
 leanboost try MyProject/Foo.lean add_swap 'exact?'
 leanboost try-many MyProject/Foo.lean add_swap "rfl" "simp" "omega" "ring"
 leanboost check --fix MyProject/Foo.lean       # apply fixes Lean spells out
+leanboost review MyProject/Foo.lean            # compare a proof rewrite with Git HEAD
 
 leanboost index                                # index every built theorem
 leanboost lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
@@ -131,9 +133,9 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 - Before you finish, build the module, run `leanboost index`, then
   `leanboost dups My.Module`. It lists the module's theorems that are already proved
   elsewhere.
-- To optimize or simplify a file, snapshot `leanboost fidelity FILE.lean --save base.json`
-  and `leanboost profile FILE.lean --save prof.json`, edit the top hotspot, then verify
-  both `--baseline` gates pass.
+- To simplify a proof, find expensive declarations with `leanboost profile FILE.lean`.
+  After editing, run `leanboost review FILE.lean --require-simpler` against Git HEAD.
+  To compare a proposed edit with the file on disk, add `--edits PATCH.json`.
 ```
 
 - Run `leanboost index` after each build. When nothing was rebuilt it takes about a

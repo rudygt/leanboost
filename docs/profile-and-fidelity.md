@@ -3,6 +3,38 @@
 When optimizing slow proofs or simplifying verbose ones, you need both a fast deterministic
 yardstick and a strict check that statements, definitions, and axioms did not drift.
 
+## Review a proof rewrite
+
+```sh
+leanboost review MyProject/Foo.lean
+leanboost review MyProject/Foo.lean --base main --require-simpler
+leanboost review MyProject/Foo.lean --content /tmp/candidate.lean
+leanboost review MyProject/Foo.lean --edits /tmp/patch.json --json
+```
+
+By default, `review` compares the working file with the same path at Git `HEAD`. Use
+`--base REV` to choose another revision. With [an overlay](sessions.md#dry-run-overlays---content-and---edits),
+the file on disk becomes the baseline and the overlay is the candidate. This works outside Git
+and accepts `-` for stdin. The command leaves the source file and Git index untouched.
+
+Both versions must elaborate. The review runs the fidelity checks below with
+`--strict-binder-names` and `--forbid-added-public`, then reports the change in tactics,
+tokens, heartbeats and warnings. Use `--require-simpler` to require the profile's
+`pareto-simpler` verdict as well. A shorter proof of a different theorem still fails.
+
+| Exit | JSON `status` | Meaning |
+| --- | --- | --- |
+| 0 | `passed` | The candidate passes the requested checks. |
+| 1 | `failed` | The candidate has Lean errors, fails fidelity or misses a required improvement. |
+| 2 | `invalid` | Check the file, revision, overlay or changed import header. |
+| 3 | `unchecked` | The baseline failed to elaborate or the session could not complete the review. |
+
+Use this on **one trusted file** with unchanged imports and module header. Both versions use
+the current toolchain, project options and dependencies. Lean can run code during elaboration,
+and the session can build missing or stale imports. A pass permits existing `sorryAx`
+dependencies and changes to private helper lemmas under the rules below. Build the project
+with Lake to check downstream files or changes across modules.
+
 ## Per-command profiling: `leanboost-session profile`
 
 ```sh

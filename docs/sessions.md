@@ -8,6 +8,7 @@ leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean s
 leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
 leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
 leanboost-session try-many MyProject/Foo.lean 42 "rfl" "simp" "omega" "ring"
+leanboost-session review MyProject/Foo.lean         # check a proof rewrite against Git HEAD
 leanboost-session profile MyProject/Foo.lean        # per-command time, heartbeats, tactics, tokens
 leanboost-session fidelity MyProject/Foo.lean --save base.json
 leanboost-session fidelity MyProject/Foo.lean --baseline base.json
@@ -17,7 +18,7 @@ leanboost-session status                            # the warm workers
 leanboost-session stop
 ```
 
-`--json` gives machine-readable output for every command. `profile` and `fidelity` are
+`--json` gives machine-readable output for every command. `review`, `profile` and `fidelity` are
 described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
 [Engines](engines.md).
 
@@ -87,7 +88,7 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
 
 ## Dry-run overlays (`--content` and `--edits`)
 
-`check`, `goals`, `try`, `try-many`, `profile` and `fidelity` accept a candidate file or patch
+`check`, `goals`, `try`, `try-many`, `review`, `profile` and `fidelity` accept a candidate file or patch
 in memory without touching the target file on disk:
 
 ```sh
@@ -100,8 +101,9 @@ leanboost-session fidelity MyProject/Foo.lean --baseline base.json --edits /tmp/
 Pass `-` to read `--content` or `--edits` from stdin. Because overlays come from a file or stdin
 rather than an inline CLI string, multi-line Lean code needs no shell escaping.
 
-- `--content PATH` evaluates `PATH` (or stdin) in place of `FILE`. `FILE` does not need to exist
-  on disk yet; its path still determines the project root, module name and `leanOptions`.
+- `--content PATH` evaluates `PATH` (or stdin) in place of `FILE`. The path of `FILE` determines
+  the project root, module name and `leanOptions`. Only `review` needs `FILE` to exist on disk
+  for this option, since it uses that file as the baseline.
 - `--edits PATH` reads JSON search/replace edits and applies them sequentially in memory to
   `FILE`'s text on disk. Both `{"edits": [{"file": "...", "old": "...", "new": "..."}]}` and a
   bare JSON array `[...]` are accepted; `"file"` is optional, and every `"old"` must be
