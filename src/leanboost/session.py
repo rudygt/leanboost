@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import tomllib
@@ -1693,6 +1694,17 @@ def cli_goals(args: argparse.Namespace) -> int:
     return 0
 
 
+def _try_suggestions(item: dict[str, Any]) -> str:
+    """Keep Lean's suggested replacement for a successful search tactic such as `exact?`."""
+    if item.get("status") not in ("proved", "ok"):
+        return ""
+    return "".join(
+        "\n" + textwrap.indent(d["message"], "    ")
+        for d in item.get("diagnostics") or []
+        if d.get("severity") == "information" and d["message"].startswith("Try this:")
+    )
+
+
 def cli_try(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
@@ -1726,11 +1738,11 @@ def cli_try(args: argparse.Namespace) -> int:
     if at := places.describe(res):
         print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')} in {at}")
     if status == "proved":
-        print(f"PROVED ({ms:.0f} ms): no goals remaining")
+        print(f"PROVED ({ms:.0f} ms): no goals remaining" + _try_suggestions(res))
         return 0
     if status == "ok":
         ga = res.get("goals_after") or []
-        print(f"OK ({ms:.0f} ms): {len(ga)} goal(s) remaining:")
+        print(f"OK ({ms:.0f} ms): {len(ga)} goal(s) remaining:" + _try_suggestions(res))
         for i, g in enumerate(ga, 1):
             if len(ga) > 1:
                 print(f"--- goal {i}/{len(ga)} ---")
@@ -1784,7 +1796,7 @@ def cli_try_many(args: argparse.Namespace) -> int:
             elif event.get("event") == "result":
                 t = event.get("t_ms")
                 at = f"  @{t:.0f} ms" if isinstance(t, (int, float)) else ""
-                print(_try_item_line(event) + at, flush=True)
+                print(_try_item_line(event, at), flush=True)
 
         res = _rpc_stream(sock, req, rpc_timeout, show)
     else:
@@ -1811,7 +1823,7 @@ def cli_try_many(args: argparse.Namespace) -> int:
     return 0 if res.get("ok") else 1
 
 
-def _try_item_line(item: dict[str, Any]) -> str:
+def _try_item_line(item: dict[str, Any], at: str = "") -> str:
     """One `try-many` result as the CLI prints it."""
     st = str(item.get("status", "error")).upper()
     ims = item.get("elab_ms")
@@ -1825,7 +1837,7 @@ def _try_item_line(item: dict[str, Any]) -> str:
         msg = item.get("error") or (diags[0]["message"] if diags else "")
         if msg:
             extra = f": {str(msg).splitlines()[0][:100]}"
-    return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}"
+    return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}{at}" + _try_suggestions(item)
 
 
 def _add_place_args(p: argparse.ArgumentParser) -> None:

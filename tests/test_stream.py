@@ -184,6 +184,19 @@ class TestCliStream(unittest.TestCase):
             rc = session_main([*argv, "--root", str(self.root), "--session-dir", str(self.sessions)])
         return rc, buf.getvalue()
 
+    def test_search_tactics_show_the_proof_lean_suggests(self) -> None:
+        f = self.root / "Swap.lean"
+        f.write_text("theorem swap (a b : Nat) : a + b = b + a := by\n  sorry\n", encoding="utf-8")
+        for cmd, extra in [("try", []), ("try-many", []), ("try-many", ["--stream"])]:
+            with self.subTest(cmd=cmd, extra=extra):
+                rc, out = self._cli(cmd, str(f), "swap", "exact?", *extra)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out.count("Try this:"), 1, out)
+                self.assertIn("Nat.add_comm", out)
+        rc, out = self._cli("try", str(f), "swap", "exact?", "--json")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Nat.add_comm", json.loads(out)["diagnostics"][0]["message"])
+
     def test_stream_prints_each_result_then_the_summary(self) -> None:
         rc, out = self._cli("try-many", str(self.root / "T.lean"), "2", "sleep 500; omega", "simp", "--stream",
                             "--all")
