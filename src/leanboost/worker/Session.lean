@@ -1,11 +1,6 @@
 import Lean
 import Lean.Elab.Frontend
-import REPL.JSON
-import REPL.Frontend
-import REPL.Lean.ContextInfo
-import REPL.Lean.Environment
-import REPL.Lean.InfoTree
-import REPL.Snapshots
+import ProofSnapshot
 import NormScan
 
 open Lean Elab
@@ -521,10 +516,9 @@ partial def countSyntaxTokens : Syntax → Nat
 def countTacticSteps (trees : List InfoTree) : Nat := Id.run do
   let mut seen : Std.HashSet (Nat × Nat × Nat × Nat) := {}
   for t in trees do
-    for (i, ctx, _) in t.findTacticNodes do
-      if i.isSubstantive then
-        let (p0, p1) := ctx.fileMap.stxRange i.stx
-        seen := seen.insert (p0.line, p0.column, p1.line, p1.column)
+    for (i, ctx) in tacticNodes t do
+      let (p0, p1) := tacticRange i ctx
+      seen := seen.insert (p0.line, p0.column, p1.line, p1.column)
   return seen.size
 
 def collapseWhitespace (s : String) : String := Id.run do
@@ -723,29 +717,25 @@ def elabTail (job : TailJob) (nextId : IO.Ref Nat) : IO (Option (CmdCheckpoint �
 structure TacticCandidate where
   info        : TacticInfo
   ctx         : ContextInfo
-  rootGoals   : List MVarId
   startLine   : Nat
   startCol    : Nat
   endLine     : Nat
   endCol      : Nat
   isSorry     : Bool
-  substantive : Bool
 
 def collectCandidates (trees : List InfoTree) : Array TacticCandidate := Id.run do
   let mut out : Array TacticCandidate := #[]
   for t in trees do
-    for (i, ctx, rootGs) in t.findTacticNodes do
-      let (p0, p1) := ctx.fileMap.stxRange i.stx
+    for (i, ctx) in tacticNodes t do
+      let (p0, p1) := tacticRange i ctx
       out := out.push {
         info := i
         ctx := ctx
-        rootGoals := rootGs
         startLine := p0.line
         startCol := p0.column
         endLine := p1.line
         endCol := p1.column
-        isSorry := i.stx.isSorryTactic
-        substantive := i.isSubstantive
+        isSorry := i.stx.isOfKind `Lean.Parser.Tactic.tacticSorry
       }
   return out
 
@@ -759,7 +749,7 @@ def pickCandidate (cands : Array TacticCandidate) (line : Nat) (col? : Option Na
   -- 2. Substantive tactic starting on `line` (respecting `col?` if given)
   let mut bestSameLine : Option TacticCandidate := none
   for c in cands do
-    if c.substantive && c.startLine == line && !c.info.goalsBefore.isEmpty then
+    if c.startLine == line && !c.info.goalsBefore.isEmpty then
       let okCol := match col? with
         | none => true
         | some col => c.startCol <= col && col <= (if c.endLine == line then c.endCol + 1 else 1000000)
@@ -862,18 +852,18 @@ def Place.locate (p : Place) (target : TargetElab) : Except String (TacticCandid
     throw (noGoals pos)
   let before (a b : TacticCandidate) : Bool :=
     a.startLine < b.startLine || (a.startLine == b.startLine && a.startCol < b.startCol)
-  let first? := (own.filter (·.substantive)).foldl (init := none) fun best? c =>
+  let first? := own.foldl (init := none) fun best? c =>
     if best?.all (before c ·) then some c else best?
-  match first? <|> own[0]? with
+  match first? with
   | some c => return result c "first tactic"
   | none => throw s!"No tactic goal state in `{d.name}`: its proof has no tactics"
 
 def formatGoalsBefore (c : TacticCandidate) : IO (Array String) := do
-  let fmts ← c.info.goalState c.ctx
+  let fmts ← ppGoalsAt c.ctx c.info.mctxBefore c.info.goalsBefore
   return fmts.toArray.map (fun f => (toString f).trimAscii.toString)
 
 def formatGoalsAfter (c : TacticCandidate) : IO (Array String) := do
-  let fmts ← c.info.goalStateAfter c.ctx
+  let fmts ← ppGoalsAt c.ctx c.info.mctxAfter c.info.goalsAfter
   return fmts.toArray.map (fun f => (toString f).trimAscii.toString)
 
 private def collectFVarsAux : Expr → NameSet
@@ -906,7 +896,7 @@ private def abstractAllLambdaFVars (e : Expr) : MetaM Expr := do
   return e'
 
 /-- Kernel-verify `snap.rootGoals` via `addDecl` when closing a single root goal. -/
-def checkRootGoalKernel (snap : REPL.ProofSnapshot) : IO String := do
+def checkRootGoalKernel (snap : ProofSnapshot) : IO String := do
   let (res, _) ← snap.runMetaM do
     match snap.rootGoals with
     | [goalId] =>
@@ -949,7 +939,7 @@ def checkRootGoalKernel (snap : REPL.ProofSnapshot) : IO String := do
   return res
 
 /-- Check whether every goal in `targetGoals` was assigned without `sorry` (and without unassigned child mvars). -/
-def verifyClosedSubgoals (snap : REPL.ProofSnapshot) (targetGoals : List MVarId) : IO (Bool × String) := do
+def verifyClosedSubgoals (snap : ProofSnapshot) (targetGoals : List MVarId) : IO (Bool × String) := do
   let (res, _) ← snap.runMetaM do
     for g in targetGoals do
       match snap.metaState.mctx.getExprAssignmentCore? g with
@@ -1420,17 +1410,16 @@ def runKiminaChild
           ]
           sIdx := sIdx + 1
   let wantTactics := !infotreeMode.isEmpty && infotreeMode != "none"
-  let wantAllTactics := infotreeMode == "full" || infotreeMode == "original"
   let mut seenTacs : Std.HashSet (Nat × Nat × Nat × Nat) := {}
   let mut tactics : Array Json := #[]
   if wantTactics then
     for c in cands do
-      if (wantAllTactics || c.substantive) && !c.info.goalsBefore.isEmpty then
+      if !c.info.goalsBefore.isEmpty then
         let span := (c.startLine, c.startCol, c.endLine, c.endCol)
         if !seenTacs.contains span then
           seenTacs := seenTacs.insert span
           let gs ← formatGoalsBefore c
-          let tacStr := Format.pretty (← c.info.pp c.ctx)
+          let tacStr := Format.pretty (← ppTactic c.info c.ctx)
           tactics := tactics.push <| Json.mkObj [
             ("pos", Json.mkObj [("line", toJson c.startLine), ("column", toJson c.startCol)]),
             ("endPos", Json.mkObj [("line", toJson c.endLine), ("column", toJson c.endCol)]),
@@ -1486,7 +1475,7 @@ def runGoalsChild (target : TargetElab) (place : Place)
     | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
       let gAfter ← formatGoalsAfter cand
-      let tacStr := Format.pretty (← cand.info.pp cand.ctx)
+      let tacStr := Format.pretty (← ppTactic cand.info cand.ctx)
       let t1 ← IO.monoNanosNow
       pure <| Json.mkObj <| where_ ++ [
         ("ok", Json.bool true),
@@ -1559,8 +1548,8 @@ catches failures (`rw ... at *`, `try`, `first`, `any_goals`) would skip it and 
 Agents write a multi-line block either relative to its first line or copied from the file, with only the
 first line unindented; the second form parses only once the first line sits at `startCol`. The result says
 whether that indent was added: then positions are file columns on every line, otherwise line 1 is relative. -/
-def runTryTactic (snap : REPL.ProofSnapshot) (tacticSrc : String) (startCol : Nat) :
-    IO (REPL.ProofSnapshot × Bool × Bool) := do
+def runTryTactic (snap : ProofSnapshot) (tacticSrc : String) (startCol : Nat) :
+    IO (ProofSnapshot × Bool × Bool) := do
   let indented := ("".pushn ' ' startCol) ++ tacticSrc
   let variants :=
     if startCol == 0 then [(tacticSrc, false)]
@@ -1591,14 +1580,14 @@ def tryDiagToFile (cand : TacticCandidate) (prefixed : Bool) (d : DiagEntry) : D
   let colOf (l c : Nat) := if l ≤ 1 && !prefixed then cand.startCol + c else c
   { d with line := lineOf d.line, col := colOf d.line d.col, endLine := lineOf d.endLine, endCol := colOf d.endLine d.endCol }
 
-def evalSingleTactic (snap : REPL.ProofSnapshot) (cand : TacticCandidate) (gBefore : Array String)
+def evalSingleTactic (snap : ProofSnapshot) (cand : TacticCandidate) (gBefore : Array String)
     (tacticSrc : String) : IO Json := do
   let t0 ← IO.monoNanosNow
   let elapsed : IO Float := do return ((← IO.monoNanosNow) - t0).toFloat / 1000000.0
   try
     let (snap', failed, prefixed) ← runTryTactic snap tacticSrc cand.startCol
     let mut msgDiags : Array DiagEntry := #[]
-    for m in snap'.newMessages (some snap) do
+    for m in snap'.newMessages snap do
       msgDiags := msgDiags.push (tryDiagToFile cand prefixed (← messageToDiag m))
     let hasErr := failed || msgDiags.any (fun d => d.severity == "error")
     let remGoals := (← snap'.ppGoals).toArray.map (fun f => (toString f).trimAscii.toString)
@@ -1612,11 +1601,7 @@ def evalSingleTactic (snap : REPL.ProofSnapshot) (cand : TacticCandidate) (gBefo
         [("elab_ms", toJson (← elapsed))])
     else if remGoals.isEmpty then
       let (closedOk, reason) ← verifyClosedSubgoals snap' cand.info.goalsBefore
-      -- A tactic that closes the whole theorem also goes through the kernel, as the REPL does.
-      let kernelStatus ← if closedOk && cand.info.goalsBefore == cand.rootGoals then
-        checkRootGoalKernel snap'
-      else
-        pure (if closedOk then "Completed" else reason)
+      let kernelStatus ← if closedOk then checkRootGoalKernel snap' else pure reason
       let isClean := closedOk && (kernelStatus == "Completed")
       return Json.mkObj ([
         ("ok", Json.bool isClean),
@@ -1650,8 +1635,7 @@ def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
       ]
     | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
-      let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
-      let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
+      let snap ← ProofSnapshot.create cand.ctx target.envBefore cand.info
       let snap := match ← requestCancelRef.get with
         | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
         | none => snap
@@ -1761,8 +1745,7 @@ def runTryManyChild (target : TargetElab) (place : Place)
     appendJsonLine streamPath <| Json.mkObj [
       ("event", Json.str "start"), ("line", toJson cand.startLine), ("col", toJson cand.startCol),
       ("goals_before", Json.arr (gBefore.map Json.str))]
-  let ctx' := { cand.ctx with mctx := cand.info.mctxBefore, ngen := cand.ctx.ngen.mkChild.1 }
-  let snap ← REPL.ProofSnapshot.create ctx' none (some target.envBefore) cand.info.goalsBefore cand.rootGoals
+  let snap ← ProofSnapshot.create cand.ctx target.envBefore cand.info
 
   let par := max 1 (min 8 maxParallel)
   let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000

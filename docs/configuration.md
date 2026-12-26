@@ -3,7 +3,6 @@
 | Variable | Effect |
 |---|---|
 | `LEAN_SYSROOT` | use this Lean toolchain |
-| `LEANBOOST_REPL_DIR` | use this REPL build instead of cloning one |
 | `LEANBOOST_CACHE` | cache directory (default `~/.cache/leanboost`) |
 | `LEANBOOST_SESSION_DIR` | the daemon's directory (its socket and log); default: one per project under the cache |
 | `LEANBOOST_SOCKET_DIR` | where the daemon's socket goes when the session directory's path is too long for a Unix socket (104 bytes on macOS, 108 on Linux); default `/tmp/leanboost-<uid>`, which must be a directory only you can use |

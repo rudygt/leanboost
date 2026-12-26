@@ -3,3 +3,9 @@ Copyright 2026 Rudy Alvarez
 
 This product includes software developed by the leanboost contributors,
 licensed under the Apache License, Version 2.0 (see LICENSE).
+
+ProofSnapshot.lean adapts parts of REPL/Lean/InfoTree.lean and
+REPL/Snapshots.lean from https://github.com/leanprover-community/repl
+(v4.37.0), written by Scott Morrison and licensed under Apache 2.0.
+Copyright (c) 2023 Scott Morrison. All rights reserved.
+Copyright (c) 2023 Lean FRO, LLC. All rights reserved.

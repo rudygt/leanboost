@@ -5,9 +5,8 @@ that has imported Mathlib takes a second or more on macOS, because Lean maps eve
 fixed address and the kernel's fork cost grows with how widely those mappings are spread. A request that runs
 past its timeout then costs the warm parent, which the pool replaces.
 
-The worker binary links `worker/Session.lean`, `scan/NormScan.lean` (the statement key, shared with the lemma
-store's scanner) and `worker/runtime.c` with the Lean REPL's compiled objects against the toolchain's
-`libleanshared`. It is built once per toolchain under `~/.cache/leanboost`.
+The worker links the packaged Lean and C sources against the toolchain's `libleanshared`.
+It is built once per toolchain under `~/.cache/leanboost`.
 """
 
 from __future__ import annotations
@@ -17,7 +16,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -37,26 +35,19 @@ from .toolchain import (
     compile_module,
     discover_native_preload,
     find_lean_sysroot,
-    lean_version,
     link_lean_dynamic,
     prepend_library_path,
     resolve_project_env,
 )
 
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
-SESSION_LEAN = WORKER_DIR / "Session.lean"
-NORM_SCAN_LEAN = WORKER_DIR.parent / "scan" / "NormScan.lean"
+# In import order. The same list drives both the cache key and the build.
+WORKER_MODULES = (
+    WORKER_DIR.parent / "scan" / "NormScan.lean",
+    WORKER_DIR / "ProofSnapshot.lean",
+    WORKER_DIR / "Session.lean",
+)
 RUNTIME_C = WORKER_DIR / "runtime.c"
-REPL_URL = "https://github.com/leanprover-community/repl"
-
-
-def repl_tags(version: str) -> list[str]:
-    """The REPL tags to build for a Lean version: its own, then for a patch release (`4.34.1`), which the REPL
-    may not tag, the first release of the same minor version (`v4.34.0`)."""
-    tags = [f"v{version}"]
-    if (m := re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)) and int(m[3]) > 0:
-        tags.append(f"v{m[1]}.{m[2]}.0")
-    return tags
 
 
 @contextlib.contextmanager
@@ -68,73 +59,14 @@ def _build_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _repl_built(repl_dir: Path) -> bool:
-    """Whether `lake build` finished in `repl_dir`. It links the `repl` executable last; the directory of the object
-    files is there from the start of the build, with only some of them in it."""
-    return (repl_dir / ".lake" / "build" / "bin" / "repl").is_file()
-
-
-def ensure_repl(sysroot: Path, *, cache_dir: Path | None = None) -> Path:
-    """A build of the Lean REPL for this toolchain: `LEANBOOST_REPL_DIR`, or the REPL's tag for the toolchain's
-    Lean version (`v4.37.0-rc1`, see `repl_tags`), cloned and built with the toolchain once under the cache."""
-    if explicit := os.environ.get("LEANBOOST_REPL_DIR"):
-        return Path(explicit)
-    tags = repl_tags(lean_version(sysroot))
-    repl_dir = (cache_dir or CACHE_ROOT / "repl") / tags[0]
-    if _repl_built(repl_dir):
-        return repl_dir
-    with _build_lock(repl_dir.parent / f"{tags[0]}.lock"):
-        if _repl_built(repl_dir):  # by the client that held the lock before
-            return repl_dir
-        if not (repl_dir / "lakefile.toml").is_file() and not (repl_dir / "lakefile.lean").is_file():
-            if shutil.which("git") is None:
-                raise RuntimeError("building the Lean REPL needs git, which is not on PATH")
-            errors = []
-            for tag in tags:
-                shutil.rmtree(repl_dir, ignore_errors=True)
-                clone = subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", tag, REPL_URL,
-                                        str(repl_dir)], capture_output=True, text=True)
-                if clone.returncode == 0:
-                    break
-                errors.append(clone.stderr.strip())
-            else:
-                if not all("not found in upstream" in e for e in errors):
-                    # git itself failed (no network, or the macOS stub `git` without the Command Line Tools).
-                    raise RuntimeError(f"cannot clone the Lean REPL from {REPL_URL} ({'; '.join(errors)})")
-                raise RuntimeError(
-                    f"the Lean REPL has no tag {' or '.join(tags)} for this toolchain ({'; '.join(errors)}); "
-                    "build a matching REPL and point LEANBOOST_REPL_DIR at it"
-                )
-        _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
-        env["ELAN_TOOLCHAIN"] = str(sysroot)
-        subprocess.run([str(sysroot / "bin" / "lake"), "build"], cwd=repl_dir, env=env, check=True)
-    return repl_dir
-
-
 def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None = None) -> Path:
-    """Compile `worker/Session.lean`, the `scan/NormScan.lean` it imports and `worker/runtime.c`, link them with
-    the REPL's objects against `libleanshared`, and keep the result under a key of every input."""
+    """Build the worker from packaged sources with the installed toolchain, even when offline."""
     resolved_sysroot = sysroot or find_lean_sysroot()
     cache_dir = cache_dir or CACHE_ROOT / "bin"
-    repl_dir = ensure_repl(resolved_sysroot)
-    repl_build = repl_dir / ".lake" / "build"
-    repl_lib = repl_build / "lib" / "lean"
-    repl_ir = repl_build / "ir" / "REPL"
-    if not repl_lib.is_dir() or not repl_ir.is_dir():
-        raise RuntimeError(f"REPL build artifacts not found under {repl_build}; run `lake build` in {repl_dir}")
-
-    repl_objs = sorted(p for p in repl_ir.rglob("*.c.o.export") if p.name != "Main.c.o.export")
-    if not repl_objs:
-        raise RuntimeError(f"No REPL .c.o.export objects found under {repl_ir}")
-
-    h = hashlib.sha256(b"leanboost-session-v1\0")
-    h.update(SESSION_LEAN.read_bytes())
-    h.update(NORM_SCAN_LEAN.read_bytes())
-    h.update(RUNTIME_C.read_bytes())
+    h = hashlib.sha256(b"leanboost-session-v2\0")
     h.update(str(resolved_sysroot).encode("utf-8"))
-    for obj in repl_objs:
-        st = obj.stat()
-        h.update(f"{obj.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+    for source in (*WORKER_MODULES, RUNTIME_C):
+        h.update(b"\0" + source.name.encode() + b"\0" + source.read_bytes())
     key = h.hexdigest()[:16]
 
     bin_path = cache_dir / f"leanboost_session-{key}"
@@ -144,24 +76,18 @@ def ensure_session_binary(*, sysroot: Path | None = None, cache_dir: Path | None
     build_dir = cache_dir / f"build-session-{key}"
     with _build_lock(cache_dir / f"{build_dir.name}.lock"):
         if not bin_path.is_file():  # else built by the client that held the lock before
-            _build_session_binary(resolved_sysroot, build_dir, repl_lib, repl_objs, bin_path)
+            _build_session_binary(resolved_sysroot, build_dir, bin_path)
     return bin_path
 
 
-def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_objs: list[Path],
-                          bin_path: Path) -> None:
+def _build_session_binary(sysroot: Path, build_dir: Path, bin_path: Path) -> None:
     """Compile and link the worker in `build_dir`, which the caller has locked, and move it to `bin_path`."""
     build_dir.mkdir(parents=True, exist_ok=True)
     _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
-    env["LEAN_PATH"] = f"{build_dir}:{repl_lib}:{sysroot / 'lib' / 'lean'}"
-    lean_copy = build_dir / "Session.lean"
-    c_path = build_dir / "Session.c"
-    o_path = build_dir / "Session.o"
+    env["LEAN_PATH"] = f"{build_dir}:{sysroot / 'lib' / 'lean'}"
+    objects = [compile_module(sysroot, source, build_dir, env) for source in WORKER_MODULES]
     runtime_o = build_dir / "runtime.o"
     tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
-
-    norm_scan_o = compile_module(sysroot, NORM_SCAN_LEAN, build_dir, env)
-    shutil.copy2(SESSION_LEAN, lean_copy)
     cc = shutil.which("cc") or shutil.which("gcc") or str(sysroot / "bin" / "leanc")
     cc_cmd = [cc, "-O2", "-c", "-fPIC"]
     if Path(cc).name != "leanc":
@@ -173,19 +99,7 @@ def _build_session_binary(sysroot: Path, build_dir: Path, repl_lib: Path, repl_o
         env=env,
         check=True,
     )
-    subprocess.run(
-        [str(sysroot / "bin" / "lean"), "-c", str(c_path), "Session.lean"],
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
-    subprocess.run(
-        [str(sysroot / "bin" / "leanc"), "-c", "-O2", str(c_path), "-o", str(o_path)],
-        cwd=build_dir,
-        env=env,
-        check=True,
-    )
-    link_lean_dynamic(sysroot, [o_path, norm_scan_o, *repl_objs, runtime_o], tmp_bin, env=env)
+    link_lean_dynamic(sysroot, [*objects, runtime_o], tmp_bin, env=env)
     os.replace(tmp_bin, bin_path)
 
 

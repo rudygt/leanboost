@@ -22,7 +22,6 @@ from unittest.mock import patch
 
 from leanboost import procinfo
 from leanboost.engine import WorkerSpec, default_engine
-from leanboost.local_engine import repl_tags
 from leanboost.pool import MAX_FILES
 from leanboost.session import (
     NATIVE_HINT,
@@ -382,13 +381,6 @@ class TestDefaultEngine(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class TestReplTags(unittest.TestCase):
-    def test_a_patch_release_the_repl_does_not_tag_falls_back_to_its_minor_release(self) -> None:
-        self.assertEqual(repl_tags("4.34.1"), ["v4.34.1", "v4.34.0"])
-        self.assertEqual(repl_tags("4.36.0"), ["v4.36.0"])
-        self.assertEqual(repl_tags("4.37.0-rc1"), ["v4.37.0-rc1"])
 
 
 class TestStopDaemon(unittest.TestCase):

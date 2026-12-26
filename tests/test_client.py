@@ -1453,6 +1453,7 @@ class TestClientWithLean(unittest.TestCase):
         self.assertIn("leanboost/py.typed", names)
         self.assertIn("leanboost/client.py", names)
         self.assertIn("leanboost/results.py", names)
+        self.assertIn("leanboost/worker/ProofSnapshot.lean", names)
 
         # Confirm import resolves from the installed wheel (not the source tree) with `py.typed` present.
         check_loc = subprocess.run(

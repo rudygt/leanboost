@@ -167,13 +167,13 @@ overlay support.
 
 ## The first run
 
-The worker links against the [Lean REPL](https://github.com/leanprover-community/repl) built
-for your toolchain. On the first run, leanboost clones the REPL at the tag that matches your
-Lean version (for example `v4.37.0-rc1`), builds it with your toolchain, and links the worker.
-For a patch release that the REPL does not tag, such as 4.34.1, it uses the first release of
-the same minor version (`v4.34.0`). All of this goes under `~/.cache/leanboost` and happens
-once per toolchain. If the REPL has no tag for your version, build a matching REPL yourself
-and set `LEANBOOST_REPL_DIR` to its directory.
+On first use, leanboost compiles the packaged Lean and C sources against the installed Lean
+toolchain. The worker build can run offline. It needs no separate Lean REPL checkout or build.
+The result is cached under `~/.cache/leanboost/bin` and shared across projects using the same
+toolchain and worker sources. If several clients start together, one builds and the others wait.
+
+Earlier versions used `LEANBOOST_REPL_DIR`. It now has no effect. Project dependencies and
+remote setup may still need network access.
 
 ## Apply Lean's fixes
 
