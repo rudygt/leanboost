@@ -300,8 +300,11 @@ def cmd_dups(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="leanboost-lemmas", description=__doc__.split("\n\n")[0])
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    add_commands(ap.add_subparsers(dest="cmd", required=True))
+    return ap
 
+
+def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser("index", help="scan built .olean files into the checkout's catalog")
     p.add_argument("--checkout", type=Path)
     p.add_argument("--own", action="store_true", help="only the checkout's own modules, not its dependencies")
@@ -328,7 +331,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checkout", type=Path)
     p.add_argument("--json", action="store_true")
     p.set_defaults(run=cmd_dups)
-    return ap
 
 
 def main(argv: list[str] | None = None) -> int:

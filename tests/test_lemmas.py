@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 from leanboost import lemmas
+from leanboost.__main__ import main as leanboost
 from leanboost.catalog import Catalog, CatalogRow, ModuleFile
 from leanboost.toolchain import find_lean_sysroot, lean_version
 
@@ -113,6 +114,15 @@ class TestLookupDefaultImports(unittest.TestCase):
 
     def test_init_when_the_checkout_has_no_mathlib(self) -> None:
         self.assertEqual(self.default_imports(".lake/packages"), ("Init",))
+
+    def test_unified_lookup_returns_the_same_matches_and_exit_status(self) -> None:
+        for name in ("t", "missing"):
+            args = ["lookup", "--name", name, "--checkout", str(self.root), "--json"]
+            with redirect_stdout(io.StringIO()) as expected:
+                status = lemmas.main(args)
+            with redirect_stdout(io.StringIO()) as actual:
+                self.assertEqual(leanboost(args), status)
+            self.assertEqual(actual.getvalue(), expected.getvalue())
 
 
 def _has_lean() -> bool:

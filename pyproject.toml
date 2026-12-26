@@ -12,6 +12,7 @@ Repository = "https://github.com/rudygt/leanboost"
 Issues = "https://github.com/rudygt/leanboost/issues"
 
 [project.scripts]
+leanboost = "leanboost.__main__:main"
 leanboost-session = "leanboost.session:main"
 leanboost-lemmas = "leanboost.lemmas:main"
 

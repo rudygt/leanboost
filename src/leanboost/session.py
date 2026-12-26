@@ -1862,10 +1862,12 @@ def _add_overlay_args(p: argparse.ArgumentParser) -> None:
     )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, unified: bool = False) -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="leanboost-session", description="Incremental Lean file sessions: check, goals, try, statement lookup."
+        prog="leanboost" if unified else "leanboost-session",
+        description="Check Lean files, inspect goals and try tactics in warm sessions."
     )
+    ap.set_defaults(run=_main)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_serve = sub.add_parser("serve", help="Run the session daemon on a Unix socket")
@@ -1997,17 +1999,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--root", default=None)
     p_remote.add_argument("--json", action="store_true")
 
+    if unified:
+        from .lemmas import add_commands
+
+        add_commands(sub)
     return ap
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, unified: bool = False) -> int:
     from .config import ConfigError
 
-    args = build_parser().parse_args(argv)
+    parser = build_parser(unified=unified)
+    args = parser.parse_args(argv)
     try:
-        return _main(args)
+        return args.run(args)
     except ConfigError as exc:
-        print(f"leanboost-session: {exc}", file=sys.stderr)
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 2
 
 

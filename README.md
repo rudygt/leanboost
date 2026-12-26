@@ -59,37 +59,49 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 - Python 3.11 or later.
 - Lean 4.33 to 4.38. The tests run on 4.33.1, 4.34.1, 4.36.0, 4.37.0 and 4.38.0-rc2.
 - [elan](https://github.com/leanprover/elan), with your project's toolchain installed.
-- A C compiler (`cc`) for the first worker build, which can run offline. The installation
-  commands below use Git. On macOS, the Xcode Command Line Tools (`xcode-select --install`) provide both.
+- A C compiler (`cc`) for the first worker build, which can run offline. On macOS, the
+  Xcode Command Line Tools (`xcode-select --install`) provide the compiler and Git.
 - A Lake project that has been built (`lake build`, or `lake exe cache get` for Mathlib).
 
 ## Install
 
+For the examples below, install from the root of this checkout.
+
 ```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.10.0
-# or: pip install git+https://github.com/rudygt/leanboost@v0.10.0
+uv tool install .
+# or: pip install .
 ```
 
-This installs two commands: `leanboost-session` and `leanboost-lemmas`. The first run builds the
-worker for your toolchain, once ([details](docs/sessions.md#the-first-run)). For Python imports
-(`from leanboost import Client`, new in 0.6.0), install into your application
-environment instead of `uv tool install` ([Python API](docs/python.md#install-into-a-python-environment)).
+The new `leanboost` command combines `leanboost-session` and `leanboost-lemmas`. Both
+existing commands still work. You can also use `python -m leanboost` in a Python environment.
+
+<details>
+<summary>Install the released version (v0.10.0)</summary>
+
+```sh
+uv tool install git+https://github.com/rudygt/leanboost@v0.10.0
+```
+
+This release uses `leanboost-session` for file commands and `leanboost-lemmas` for
+`index`, `lookup` and `dups`. It predates the unified command and the offline worker build.
+</details>
+
+The first run builds the worker for your toolchain [once](docs/sessions.md#the-first-run).
+For [Python imports](docs/python.md#install-into-a-python-environment), install into your
+application environment.
 
 ## Quick start
 
 Run the commands anywhere inside your Lake project.
 
 ```sh
-leanboost-session check MyProject/Foo.lean          # errors and warnings, as file:line:col
-leanboost-session check --fix MyProject/Foo.lean    # and apply the fixes Lean spells out
-leanboost-session goals MyProject/Foo.lean 42       # the open goals at line 42
-leanboost-session goals MyProject/Foo.lean add_swap # or at the first sorry or error of a theorem
-leanboost-session try MyProject/Foo.lean 42 "simp [Nat.add_comm]"
-leanboost-session try-many MyProject/Foo.lean 42 "rfl" "simp" "omega" "ring"
-leanboost-session native                            # once: Mathlib's tactics as native code
+leanboost check --goals MyProject/Foo.lean     # errors, warnings and open goals
+leanboost try MyProject/Foo.lean add_swap 'exact?'
+leanboost try-many MyProject/Foo.lean add_swap "rfl" "simp" "omega" "ring"
+leanboost check --fix MyProject/Foo.lean       # apply fixes Lean spells out
 
-leanboost-lemmas index                              # index every theorem that is built
-leanboost-lemmas lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
+leanboost index                                # index every built theorem
+leanboost lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
 ```
 
 `check` exits 0 when the file has no errors, 1 when it has errors, and 3 when it could not
@@ -104,27 +116,27 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 
 ```markdown
 ## Checking Lean
-- Check a file with `leanboost-session check --fix FILE.lean`, not `lake build` or
+- Check a file with `leanboost check --fix FILE.lean`, not `lake build` or
   `lake env lean`. Exit 0: no errors. Exit 1: errors, listed as file:line:col.
   Exit 3: the file was not checked; run `lake build` instead.
 - When `check` lists fixes, it has edited the file. Read the file again before you edit it.
-- See the goals at a line: `leanboost-session goals FILE.lean LINE`. A theorem's name works in
+- See the goals at a line: `leanboost goals FILE.lean LINE`. A theorem's name works in
   place of LINE, here and in `try` and `try-many`: it means the proof's first `sorry`, else its
   first error, and stays right when an edit moves the lines (`--sorry 2`: its second `sorry`).
-- Try a tactic without editing the file: `leanboost-session try FILE.lean LINE "TACTIC"`, or
-  race several candidates in parallel: `leanboost-session try-many FILE.lean LINE "t1" "t2" "t3"`.
+- Try a tactic without editing the file: `leanboost try FILE.lean LINE "TACTIC"`, or
+  race several candidates in parallel: `leanboost try-many FILE.lean LINE "t1" "t2" "t3"`.
   It prints PROVED, or the goals that remain.
-- Before you prove a lemma, look for it: `leanboost-lemmas lookup --file FILE.lean "STATEMENT"`
-  (write every variable as a binder), or by name: `leanboost-lemmas lookup --name SUBSTRING`.
-- Before you finish, build the module, run `leanboost-lemmas index`, then
-  `leanboost-lemmas dups My.Module`. It lists the module's theorems that are already proved
+- Before you prove a lemma, look for it: `leanboost lookup --file FILE.lean "STATEMENT"`
+  (write every variable as a binder), or by name: `leanboost lookup --name SUBSTRING`.
+- Before you finish, build the module, run `leanboost index`, then
+  `leanboost dups My.Module`. It lists the module's theorems that are already proved
   elsewhere.
-- To optimize or simplify a file, snapshot `leanboost-session fidelity FILE.lean --save base.json`
-  and `leanboost-session profile FILE.lean --save prof.json`, edit the top hotspot, then verify
+- To optimize or simplify a file, snapshot `leanboost fidelity FILE.lean --save base.json`
+  and `leanboost profile FILE.lean --save prof.json`, edit the top hotspot, then verify
   both `--baseline` gates pass.
 ```
 
-- Run `leanboost-lemmas index` after each build. When nothing was rebuilt it takes about a
+- Run `leanboost index` after each build. When nothing was rebuilt it takes about a
   second, so the agent can run it at the start of each task.
 - If the agent's sandbox does not allow background processes, start the daemon outside the
   sandbox ([how](docs/sessions.md#sandboxes-and-managed-daemons)).

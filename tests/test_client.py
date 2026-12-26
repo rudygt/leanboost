@@ -1479,6 +1479,15 @@ class TestClientWithLean(unittest.TestCase):
         self.assertFalse(imported_from.is_relative_to(REPO_ROOT / "src"), imported_from)
         self.assertTrue((imported_from.parent / "py.typed").is_file(), imported_from.parent)
 
+        for command in ("leanboost", "leanboost-session", "leanboost-lemmas"):
+            help_out = subprocess.run(
+                ["uv", "run", "--offline", "--no-project", "--with", str(wheel), command, "--help"],
+                cwd=work, env=env, capture_output=True, text=True, check=True,
+            ).stdout
+            self.assertIn(f"usage: {command} ", help_out)
+            self.assertEqual("try-many" in help_out, command != "leanboost-lemmas")
+            self.assertEqual("lookup" in help_out, command != "leanboost-session")
+
         # Run the example script itself from the installed wheel outside the source tree.
         run_ex = subprocess.run(
             [
