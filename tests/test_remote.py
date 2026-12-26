@@ -1181,7 +1181,9 @@ class TestRemoteHardening(unittest.TestCase):
 
             # Touch ctx-oldest so it becomes most recently used -> ctx-middle should be evicted
             os.utime(snaps[0] / "ready.json", (1_700_000_999, 1_700_000_999))
-            removed = eng.prune_context_snapshots(keep=snaps[2])
+            # Test the count limit in isolation. Low disk space triggers additional evictions.
+            with patch("leanboost.firecracker_engine.shutil.disk_usage", return_value=SimpleNamespace(total=100, free=50)):
+                removed = eng.prune_context_snapshots(keep=snaps[2])
             self.assertEqual(removed, 1)
             self.assertTrue(pre.is_dir(), "preimport snapshot must never be pruned")
             self.assertTrue(snaps[0].is_dir(), "recently touched ctx-oldest must be kept")
