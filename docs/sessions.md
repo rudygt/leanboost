@@ -67,7 +67,7 @@ described in [Profiling and fidelity](profile-and-fidelity.md), `remote` in
   `PROVED`, or the goals that remain, and the file is not changed.
 - When Lean suggests a replacement, `try` and `try-many` print it below the successful tactic.
   For example, `leanboost-session try Foo.lean add_swap 'exact?'` can show
-  `exact Nat.add_comm a b`. With `--json`, look for `Try this:` in the tactic's diagnostics.
+  `exact Nat.add_comm a b`. With `--json`, look for `Try this:` or `Try these:` in the tactic's diagnostics.
 - `try-many FILE LINE T1 T2 ...` runs several candidate tactics in parallel against the same
   proof state. It stops the others as soon as one closes all goals; `--all` runs every
   candidate. `--parallel` sets how many run at once (default 4, at most 8) and `--timeout`

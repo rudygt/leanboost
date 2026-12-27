@@ -1712,7 +1712,7 @@ def _try_suggestions(item: dict[str, Any]) -> str:
     return "".join(
         "\n" + textwrap.indent(d["message"], "    ")
         for d in item.get("diagnostics") or []
-        if d.get("severity") == "information" and d["message"].startswith("Try this:")
+        if d.get("severity") == "information" and d["message"].startswith(("Try this:", "Try these:"))
     )
 
 
