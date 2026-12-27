@@ -203,6 +203,29 @@ class TestCliStream(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("Nat.add_comm", json.loads(out)["diagnostics"][0]["message"])
 
+    def test_a_recursive_call_is_proved_with_a_note(self) -> None:
+        f = self.root / "Rec.lean"
+        step = "    have h : 0 + n = n := by\n      sorry\n    omega\n"
+        for src, call in [
+            ("theorem r : (n : Nat) → 0 + n = n\n  | 0 => rfl\n  | n+1 => by\n" + step, "r"),
+            ("theorem r (n : Nat) : 0 + n = n := by\n  cases n with\n  | zero => rfl\n  | succ n =>\n" + step, "r"),
+            ("theorem w (n : Nat) : 0 + n = n := go n\nwhere\n  go : (n : Nat) → 0 + n = n\n  | 0 => rfl\n"
+             "  | n+1 => by\n" + step, "go"),
+        ]:
+            with self.subTest(src=src):
+                f.write_text(src, encoding="utf-8")
+                line = str(src.splitlines().index("      sorry") + 1)
+                rc, out = self._cli("try", str(f), line, f"exact {call} n")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("PROVED", out)
+                self.assertIn("recursive use of ", out)
+                self.assertIn(call, out.partition("recursive use of ")[2])
+                rc, out = self._cli("try", str(f), line, "simp")
+                self.assertEqual(rc, 0, out)
+                self.assertNotIn("recursive use of ", out)
+                rc, out = self._cli("try", str(f), line, f"exact {call} (n + 1)")
+                self.assertEqual(rc, 1, out)
+
     def test_stream_prints_each_result_then_the_summary(self) -> None:
         rc, out = self._cli("try-many", str(self.root / "T.lean"), "2", "sleep 500; omega", "simp", "--stream",
                             "--all")

@@ -904,7 +904,8 @@ private def collectFVars (e : Expr) : MetaM (Array Expr) := do
   let names := collectFVarsAux e
   let mut fvars := #[]
   for ldecl in ← getLCtx do
-    if ldecl.isImplementationDetail then
+    -- A declaration that is still being defined, as a recursive call names it, is a hypothesis to the kernel check.
+    if ldecl.isImplementationDetail && !ldecl.isAuxDecl then
       continue
     if names.contains ldecl.fvarId.name then
       fvars := fvars.push (.fvar ldecl.fvarId)
@@ -975,6 +976,20 @@ def verifyClosedSubgoals (snap : ProofSnapshot) (targetGoals : List MVarId) : IO
         if pf.hasExprMVar then
           return (false, "proof contains unassigned metavariable(s)")
     return (true, "closed")
+  return res
+
+/-- The declarations that the proofs of `goals` use while they are still being defined: the theorem itself in a
+recursive call, or a `where` or `let rec` lemma. -/
+def declsInProgress (snap : ProofSnapshot) (goals : List MVarId) : IO (Array Name) := do
+  let (res, _) ← snap.runMetaM do
+    let mut out : Array Name := #[]
+    for g in goals do
+      out ← g.withContext do
+        let used ← collectFVars (← instantiateMVars (mkMVar g))
+        used.foldlM (init := out) fun out x => do
+          let d ← x.fvarId!.getDecl
+          return if d.isAuxDecl && !out.contains d.userName then out.push d.userName else out
+    return out
   return res
 
 /-! ## Child Execution Routines -/
@@ -1632,11 +1647,19 @@ def evalSingleTactic (snap : ProofSnapshot) (cand : TacticCandidate) (gBefore : 
       let (closedOk, reason) ← verifyClosedSubgoals snap' cand.info.goalsBefore
       let kernelStatus ← if closedOk then checkRootGoalKernel snap' else pure reason
       let isClean := closedOk && (kernelStatus == "Completed")
+      let inProgress ← if isClean then declsInProgress snap' cand.info.goalsBefore else pure #[]
+      let notes := if inProgress.isEmpty then #[] else #[{
+        severity := "warning", line := cand.startLine, col := cand.startCol
+        endLine := cand.endLine, endCol := cand.endCol
+        message := s!"recursive use of {", ".intercalate (inProgress.toList.map fun n => s!"`{n}`")}: \
+          only a check of the whole declaration can tell whether the recursion ends"
+        : DiagEntry }]
       return Json.mkObj ([
         ("ok", Json.bool isClean),
         ("status", Json.str (if isClean then "proved" else "error")),
         ("proof_status", Json.str kernelStatus),
-        ("goals_after", Json.arr #[])] ++ common ++ [("elab_ms", toJson (← elapsed))])
+        ("goals_after", Json.arr #[])] ++ common.dropLast ++
+        [("diagnostics", Json.arr ((msgDiags ++ notes).map DiagEntry.encodeJson)), ("elab_ms", toJson (← elapsed))])
     else
       return Json.mkObj ([
         ("ok", Json.bool true),

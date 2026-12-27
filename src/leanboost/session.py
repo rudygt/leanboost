@@ -1705,14 +1705,15 @@ def cli_goals(args: argparse.Namespace) -> int:
     return 0
 
 
-def _try_suggestions(item: dict[str, Any]) -> str:
-    """Keep Lean's suggested replacement for a successful search tactic such as `exact?`."""
+def _try_notes(item: dict[str, Any]) -> str:
+    """What to know about a tactic that worked: Lean's suggested replacement for a search tactic such as `exact?`,
+    and that a proof is recursive."""
     if item.get("status") not in ("proved", "ok"):
         return ""
     return "".join(
         "\n" + textwrap.indent(d["message"], "    ")
         for d in item.get("diagnostics") or []
-        if d.get("severity") == "information" and d["message"].startswith(("Try this:", "Try these:"))
+        if d["message"].startswith(("Try this:", "Try these:", "recursive use of "))
     )
 
 
@@ -1749,11 +1750,11 @@ def cli_try(args: argparse.Namespace) -> int:
     if at := places.describe(res):
         print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')} in {at}")
     if status == "proved":
-        print(f"PROVED ({ms:.0f} ms): no goals remaining" + _try_suggestions(res))
+        print(f"PROVED ({ms:.0f} ms): no goals remaining" + _try_notes(res))
         return 0
     if status == "ok":
         ga = res.get("goals_after") or []
-        print(f"OK ({ms:.0f} ms): {len(ga)} goal(s) remaining:" + _try_suggestions(res))
+        print(f"OK ({ms:.0f} ms): {len(ga)} goal(s) remaining:" + _try_notes(res))
         for i, g in enumerate(ga, 1):
             if len(ga) > 1:
                 print(f"--- goal {i}/{len(ga)} ---")
@@ -1848,7 +1849,7 @@ def _try_item_line(item: dict[str, Any], at: str = "") -> str:
         msg = item.get("error") or (diags[0]["message"] if diags else "")
         if msg:
             extra = f": {str(msg).splitlines()[0][:100]}"
-    return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}{at}" + _try_suggestions(item)
+    return f"  [{item.get('index')}] {st:9s}{ms_part}  {item.get('tactic')}{extra}{at}" + _try_notes(item)
 
 
 def _add_place_args(p: argparse.ArgumentParser) -> None:
