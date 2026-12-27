@@ -80,6 +80,36 @@ machine. The server keeps only files whose SHA-256 you asked for; you upload the
 names one project's cache: with several projects, set it in each one's environment, not in the
 config file.
 
+### `lake build` on the server
+
+A session on the remote engine can also build modules there (op `build` of the session daemon,
+`FileSessionPool.remote_build` in Python). It takes the target modules and a commit of the
+project's public repository. The server checks that commit out in its own clone of `origin`,
+writes the files you changed, runs `lake build`, and sends back the outputs that the project's
+cache does not have. Modules your machine compiled since the session started are sent along, so
+the server does not compile them again. They go into your Lake cache with `lake cache unstage`, so your own
+`lake build` restores them. That build is still the one to trust: it compiles whatever
+the server did not deliver, and it prints the errors.
+
+A check does this by itself: when a module that the file imports was edited, the server compiles it
+before `lake build` runs here. So there is no need to build an edited module before checking its importers.
+
+A `build` request to the session can also carry `checks`: commands, such as the project's linters, that
+run on the server after the build, all at the same time, with scripts the client sends along. The
+answer has each one's output and exit status. One that cannot start, or is not done within its time
+limit (10 minutes unless it names one), has an `error` instead and does not affect the others.
+
+Each client has its own clone and Lake cache on the server, so what one client sends or compiles is
+not handed to another. That is no protection from a client's code itself: every build runs as the
+server's user, so only let people you trust use a server.
+
+- `origin` must be readable without a login. A user name or token in its URL is not sent.
+- Run `remote setup` first: a build does not fetch the project's dependencies.
+- One build runs at a time, and others wait for it. It stops when its client is gone, or when 90 % of the
+  server's memory is in use.
+- Set `LEANBOOST_REMOTE_ARTIFACTS` for a large project; without it the server compiles every
+  module the targets import.
+
 ### Manage the server
 
 ```sh
@@ -181,6 +211,7 @@ artifacts = "https://..."         # LEANBOOST_REMOTE_ARTIFACTS
 
 [server]                          # on the server; numbers are quoted too
 cache_mib = "4096"                # LEANBOOST_REMOTE_CAS_MAX_MIB
+build_mib = "30720"               # LEANBOOST_REMOTE_BUILD_MAX_MIB
 idle = "3600"                     # LEANBOOST_REMOTE_IDLE
 ```
 
@@ -210,6 +241,7 @@ Server (read from the server's environment):
 | `LEANBOOST_REMOTE_MEMORY_PERCENT` | share of the server's memory its workers may hold together (default 65) |
 | `LEANBOOST_REPLICAS`, `LEANBOOST_MAX_FILES` | workers per set of imports and files each worker keeps checkpoints for, as for local workers ([Configuration](configuration.md)) |
 | `LEANBOOST_REMOTE_CAS_MAX_MIB` | disk cap for uploaded `.olean` files, least recently used dropped first (default 4096) |
+| `LEANBOOST_REMOTE_BUILD_MAX_MIB` | disk cap for the server's clone and Lake cache of a project; past it, unpacked modules are deleted after a build, and all of the cache only when their small archives alone are too much (default 30720). A build that leaves less than 2 GiB of the disk free is stopped, unpacked modules are deleted, and it goes on |
 | `LEANBOOST_FC_MIN_FREE_PERCENT` | Firecracker snapshots are dropped while less of the disk is free (default 15) |
 
 Firecracker:
