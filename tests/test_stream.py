@@ -80,8 +80,9 @@ class TestPoolStream(unittest.TestCase):
             if ev.get("event") == "result" and ev.get("ok"):
                 stop.set()
 
+        # The last tactic may start before the cancel arrives, so it must not be one that can finish by then.
         t0 = time.monotonic()
-        res = self.pool.try_many(self.file, 2, [LOOP, "rw [← h]", LOOP, "sleep 3000", "omega"], timeout=20,
+        res = self.pool.try_many(self.file, 2, [LOOP, "rw [← h]", LOOP, "sleep 3000", LOOP], timeout=20,
                                  stop_on_proved=False, max_parallel=4, on_event=on_event, cancel=stop)
         self.assertLess(time.monotonic() - t0, 5.0)
         self.assertTrue(res["cancelled"])
