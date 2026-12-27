@@ -66,26 +66,14 @@ Claude round that wrote one new file, the median of 18 checks was 0.59 s.
 
 ## Install
 
-For the examples below, install from the root of this checkout.
-
 ```sh
-uv tool install .
-# or: pip install .
+uv tool install git+https://github.com/rudygt/leanboost@v0.11.0
+# or: pip install git+https://github.com/rudygt/leanboost@v0.11.0
 ```
 
-The new `leanboost` command combines `leanboost-session` and `leanboost-lemmas`. Both
-existing commands still work. You can also use `python -m leanboost` in a Python environment.
-
-<details>
-<summary>Install the released version (v0.10.0)</summary>
-
-```sh
-uv tool install git+https://github.com/rudygt/leanboost@v0.10.0
-```
-
-This release uses `leanboost-session` for file commands and `leanboost-lemmas` for
-`index`, `lookup` and `dups`. It predates the unified command, `review` and the offline worker build.
-</details>
+This installs the `leanboost` command, new in 0.11.0. It combines `leanboost-session` and
+`leanboost-lemmas`, which both still work. You can also use `python -m leanboost` in a Python
+environment.
 
 The first run builds the worker for your toolchain [once](docs/sessions.md#the-first-run).
 For [Python imports](docs/python.md#install-into-a-python-environment), install into your
@@ -187,7 +175,7 @@ This release ships the detector as a library API; wiring it into the build is in
 
 ## Status
 
-0.10.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
+0.11.0 is the latest release. leanboost runs the checks, goal queries, tactic tries and lemma
 lookups of the Tau Ceti agent worker described above. 0.5.0 added
 [dry-run overlays](docs/sessions.md#dry-run-overlays---content-and---edits): `check`, `goals`,
 `try`, `try-many`, `profile` and `fidelity` take a candidate's text (`--content`, `--edits`, or
@@ -222,6 +210,10 @@ realized declarations and a command's printed output, as `lean` does.
 theorem's name in place of a line, which stays right when an edit moves the lines; adds
 `check --try-command`, which ends a failed proof's report with a command that tries tactics
 there; and indexes a checkout that still holds files of another Lean version.
+0.11.0 adds the `leanboost` command and `leanboost review`, which compares a proof rewrite with
+Git or the file on disk; builds the worker without the Lean REPL, so also offline; replaces
+`check --try-command` with `check --goals`, which prints the goal itself; and fixes tactics that
+run a program on Lean 4.38, which hung in 2-3 % of the requests.
 The commands and options may still change before 1.0.
 
 ## Development
