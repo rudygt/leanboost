@@ -28,10 +28,11 @@ BROKEN = STATEMENT + "  exact 5\n"
 class TestReview(unittest.TestCase):
     def test_incomplete_snapshots_never_pass(self) -> None:
         pool = Mock(spec=FileSessionPool, root=None, lakefile_error=None)
-        interface = {"ok": True, "diagnostics": [], "declarations": [], "attribute_commands": []}
+        interface = {"ok": True, "diagnostics": [], "declarations": [], "attribute_commands": [],
+                     "examples": []}
         profile = {"ok": True, "diagnostics": [], "commands": [], "total_heartbeats": 10,
                    "total_tactics": 1, "total_tokens": 1}
-        for key in ("declarations", "commands", "total_tokens", "diagnostics"):
+        for key in ("declarations", "examples", "commands", "total_tokens", "diagnostics"):
             with self.subTest(key=key):
                 pool.interface.side_effect = [interface, {k: v for k, v in interface.items() if k != key}]
                 pool.profile.side_effect = [profile, {k: v for k, v in profile.items() if k != key}]
@@ -109,6 +110,23 @@ class TestReviewCLI(unittest.TestCase):
                 if candidate == DRIFT:
                     self.assertTrue(report["profile"]["pareto_simpler"])
         self.assertEqual(self.file.read_text(encoding="utf-8"), BEFORE)
+
+    def test_an_example_keeps_its_statement_and_gains_no_sorry(self) -> None:
+        example = "example : (2 : Nat) = 2 := by\n  have h : (2 : Nat) = 2 := rfl\n  exact h\n"
+        self.file.write_text(BEFORE + example, encoding="utf-8")
+        statement = example.partition(":=")[0]
+        for candidate, kinds in [
+            (statement + ":= rfl\n", []),
+            (statement + ":= by\n  sorry\n", ["sorry_introduced"]),
+            ("set_option warn.sorry false\n" + statement + ":= by\n  sorry\n", ["sorry_introduced"]),
+            ("", ["example_changed"]),
+            ("example : (2 : Nat) = 2 ∨ False := .inl rfl\n", ["example_changed"]),
+            (statement + ":= rfl\nexample : True := trivial\n", []),
+        ]:
+            with self.subTest(candidate=candidate):
+                rc, out = self._cli("--content", "-", "--json", stdin=BEFORE + candidate)
+                self.assertEqual([v["kind"] for v in json.loads(out)["fidelity"]["violations"]], kinds)
+                self.assertEqual(rc, 1 if kinds else 0, out)
 
     def test_simpler_is_optional_and_edits_do_not_write(self) -> None:
         for flags, code in [([], 0), (["--require-simpler"], 1)]:

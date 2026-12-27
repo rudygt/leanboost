@@ -3,7 +3,8 @@
 - `compare_interface(baseline, candidate)` checks that every public (`visibility == "user"`)
   declaration in `baseline` still exists in `candidate` with the same kind, universe parameters,
   alpha-equivalent type (preserving `BinderInfo`), non-theorem value hash, attributes, and no newly
-  added axioms (and never `sorryAx`), and that the file's `attribute [...]` commands are unchanged.
+  added axioms (and never `sorryAx`), that the file's `attribute [...]` commands are unchanged, and that every
+  `example` is still there with the statement it had and no new `sorry`.
 - `compare_profile(baseline, candidate)` reports total and per-declaration elaboration time and
   deterministic heartbeat deltas.
 """
@@ -32,6 +33,15 @@ def _private_by_name(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
         for d in snapshot.get("declarations") or []
         if d.get("visibility") == "priv"
     }
+
+
+def _statements(snapshot: dict[str, Any], *, sorry: bool = False) -> list[str]:
+    """The statement of each `example`, or only of those that use `sorry`."""
+    return [e["statement"] for e in snapshot.get("examples") or [] if e.get("sorry") or not sorry]
+
+
+def _short(text: str) -> str:
+    return text if len(text) <= 100 else text[:97] + "..."
 
 
 _ENV_FACTS = (
@@ -127,6 +137,16 @@ def compare_interface(
             "decl": None,
             "detail": f"{baseline.get('attribute_commands')} -> {candidate.get('attribute_commands')}",
         })
+
+    # An `example` declares nothing, so only its text shows a change. Snapshots saved before they were recorded are
+    # not compared on them.
+    if "examples" in baseline and "examples" in candidate:
+        base_ex, cand_ex = Counter(_statements(baseline)), Counter(_statements(candidate))
+        for statement in base_ex - cand_ex:
+            violations.append({"kind": "example_changed", "decl": None,
+                               "detail": f"removed, or its statement changed: {_short(statement)}"})
+        for statement in Counter(_statements(candidate, sorry=True)) - Counter(_statements(baseline, sorry=True)):
+            violations.append({"kind": "sorry_introduced", "decl": None, "detail": f"uses sorry: {_short(statement)}"})
 
     # A private definition's value is part of what the public ones that use it mean.
     base_priv = _private_by_name(baseline)

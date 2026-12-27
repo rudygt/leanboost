@@ -34,7 +34,7 @@ def _complete(result: dict[str, Any], key: str) -> bool:
     if not isinstance(result.get(key), list) or not isinstance(result.get("diagnostics"), list):
         return False
     if key == "declarations":
-        return isinstance(result.get("attribute_commands"), list)
+        return all(isinstance(result.get(k), list) for k in ("attribute_commands", "examples"))
     return all(isinstance(result.get(k), int) for k in ("total_tactics", "total_tokens", "total_heartbeats"))
 
 

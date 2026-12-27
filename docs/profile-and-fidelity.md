@@ -86,7 +86,9 @@ against `--baseline` that:
   definitions that use it would mean something else. Private theorems' proofs may change;
 - no declaration gained new axioms, and `sorryAx` appears only where the baseline had it. A `module` file
   imports theorems without their proofs; from Lean 4.38 on, `fidelity` asks `lake collect-axioms` for the axioms
-  of those. One whose proof cannot be loaded is listed as `unresolved import <name>`, so using it is refused.
+  of those. One whose proof cannot be loaded is listed as `unresolved import <name>`, so using it is refused;
+- every `example` is still there with the same statement, and uses `sorry` only where the baseline did.
+  Statements are compared as written. New examples may be added.
 
 A baseline that failed to elaborate, or that is not a `fidelity` snapshot, fails the check
 (`baseline_invalid`), and `profile` never calls a candidate `pareto-simpler` than a baseline that

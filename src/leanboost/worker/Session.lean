@@ -104,6 +104,14 @@ def messageToDiag (m : Message) : IO DiagEntry := do
     message := txt
   }
 
+/-- An `example`, which leaves no declaration behind: its statement as written, and whether it uses `sorry`. -/
+structure ExampleInfo where
+  statement : String
+  hasSorry  : Bool
+
+def ExampleInfo.encodeJson (e : ExampleInfo) : Json :=
+  Json.mkObj [("statement", Json.str e.statement), ("sorry", Json.bool e.hasSorry)]
+
 structure CmdCheckpoint where
   /-- Unique per elaborated state; a spliced (shifted) checkpoint keeps the id of the state it carries. -/
   id          : Nat
@@ -127,6 +135,7 @@ structure CmdCheckpoint where
   isTerminal  : Bool
   /-- For a `theorem`/`lemma`/`example`: the command text before its body. -/
   proofHeader? : Option String
+  example?     : Option ExampleInfo
   /-- The command cannot observe the proof of an earlier theorem (`blindToProofs`). -/
   blindToProofs : Bool
   /-- `stateAfter.env` may hold an outdated proof of an earlier theorem: the checkpoint was spliced after
@@ -552,6 +561,20 @@ where
     else if s.isOfKind ``Lean.Parser.Command.declModifiers then instances s acc
     else s.getArgs.foldl (fun a c => go c a) acc
 
+/-- What an interface snapshot keeps of an `example`. `sorry` is found in the command's warnings, and in its
+source in case `set_option warn.sorry false` hides them. -/
+partial def exampleInfo? (src : String) (stx : Syntax) (diags : Array DiagEntry) : Option ExampleInfo := do
+  guard (isExample stx)
+  let statement ← proofHeaderOf src stx
+  let written := (stx.find? fun s => s.isOfKind ``Lean.Parser.Term.sorry ||
+    s.isOfKind ``Lean.Parser.Tactic.tacticSorry || s.isOfKind ``Lean.Parser.Tactic.tacticAdmit).isSome
+  let warned := diags.any fun d => d.severity == "warning" && d.message.startsWith "declaration uses" &&
+    (d.message.splitOn "sorry").length > 1
+  return { statement := collapseWhitespace statement, hasSorry := written || warned }
+where
+  isExample (s : Syntax) : Bool :=
+    if s.isOfKind ``Lean.Parser.Command.in then isExample s[2] else s[1].isOfKind ``Lean.Parser.Command.example
+
 /-- Elaborate the command at `pstate` into a checkpoint with a fresh id; also returns its info trees.
 `staleProofs` is that of the checkpoint `cstate` comes from, which the new one inherits. -/
 def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Parser.ModuleParserState)
@@ -580,6 +603,7 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     diags := step.diags
     isTerminal := step.isTerm
     proofHeader? := proofHeaderOf fullText step.stx
+    example? := exampleInfo? fullText step.stx step.diags
     blindToProofs := blindToProofs step.stx
     staleProofs }
   return (cp, step.trees)
@@ -1255,6 +1279,7 @@ def runInterfaceChild
     (baseEnv : Environment)
     (prefixAttrs : Array (Array String × Array String))
     (prefixEnvs : Array Environment)
+    (prefixExamples : Array ExampleInfo)
     (prefixDiags : Array DiagEntry)
     (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
@@ -1263,10 +1288,13 @@ def runInterfaceChild
   let mut allDiags := prefixDiags
   let mut cmdAttrs := prefixAttrs
   let mut envs := prefixEnvs
+  let mut examples := prefixExamples
   let mut steps := 0
   while true do
     let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
     cmdAttrs := cmdAttrs.push (declNamesAdded cstate.env step.stateAfter.env, commandAttrs ictx.input step.stx)
+    if let some e := exampleInfo? ictx.input step.stx step.diags then
+      examples := examples.push e
     allDiags := allDiags ++ step.diags
     pstate := step.parserAfter
     cstate := cleanStateForCache step.stateAfter
@@ -1293,6 +1321,7 @@ def runInterfaceChild
     ("child_ms", toJson ((t1 - t0).toFloat / 1000000.0)),
     ("declarations", Json.arr decls),
     ("attribute_commands", Json.arr ((attrCmds.qsort (· < ·)).map Json.str)),
+    ("examples", Json.arr (examples.map ExampleInfo.encodeJson)),
     ("diagnostics", Json.arr (allDiags.map DiagEntry.encodeJson))
   ]
 
@@ -2497,7 +2526,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
     let cpid ← runChild respPath timeoutMs <| runInterfaceChild ictx pstateStart cstateStart fileBase.env
-      (cps.map fun cp => (cp.decls, cp.attrs)) (cps.map (·.stateAfter.env)) prefDiags respPath
+      (cps.map fun cp => (cp.decls, cp.attrs)) (cps.map (·.stateAfter.env)) (cps.filterMap (·.example?)) prefDiags respPath
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid counts
