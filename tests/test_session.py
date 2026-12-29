@@ -229,6 +229,21 @@ class TestFileSession(unittest.TestCase):
         f.write_text("-- one\n-- two\n" + f.read_text(encoding="utf-8"), encoding="utf-8")
         self.assertEqual(at(self.pool.goals(f, "two", sorry=2)), ("A.two", "sorry", 8, 4))
 
+    def test_try_knows_the_lemmas_made_of_proofs_in_earlier_steps(self) -> None:
+        # `by omega` inside `w[i]'(by omega)` becomes a lemma `aux._proof_1`, which later goals mention.
+        f = self.tmp / "TryAux.lean"
+        f.write_text(
+            "theorem aux (w : List Nat) (i j : Nat) (h : i < w.length) (hj : j < i) : w[i] + w[j] = w[j] + w[i] := by\n"
+            "  have : w[i]'(by omega) + w[j]'(by omega) = w[j]'(by omega) + w[i]'(by omega) := by\n"
+            "    exact Nat.add_comm _ _\n"
+            "  exact this\n",
+            encoding="utf-8",
+        )
+        for line, tactic in ((3, "exact Nat.add_comm _ _"), (3, "omega"), (4, "exact this"), (4, "omega")):
+            res = self.pool.try_tactic(f, line, tactic)
+            self.assertEqual((res["status"], res["proof_status"]), ("proved", "Completed"), (line, tactic, res))
+        self.assertEqual(self.pool.try_tactic(f, 3, "exact Nat.mul_comm _ _")["status"], "error")
+
     def test_try_accepts_semicolon_and_multiline_tactic_sequences(self) -> None:
         f = self.tmp / "TrySeq.lean"
         f.write_text(

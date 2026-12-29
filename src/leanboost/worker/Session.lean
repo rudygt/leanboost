@@ -511,6 +511,7 @@ structure TargetElab where
   startByte : Nat
   cmdSlice  : String
   envBefore : Environment
+  envAfter  : Environment
   trees     : List InfoTree
   diags     : Array DiagEntry
   startLine : Nat
@@ -611,6 +612,7 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
 def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (cacheKey : String) (prevId : Nat)
     (envBefore : Environment) (cp : CmdCheckpoint) (trees : List InfoTree) : TargetElab :=
   { cacheKey, prevId, startByte := cp.startByte, cmdSlice := cp.cmdSlice, envBefore, trees, diags := cp.diags
+    envAfter := cp.stateAfter.env
     startLine := (ictx.fileMap.toPosition ⟨cp.startByte⟩).line, endLine := cp.endLine }
 
 structure SyncResult where
@@ -890,35 +892,14 @@ def formatGoalsAfter (c : TacticCandidate) : IO (Array String) := do
   let fmts ← ppGoalsAt c.ctx c.info.mctxAfter c.info.goalsAfter
   return fmts.toArray.map (fun f => (toString f).trimAscii.toString)
 
-private def collectFVarsAux : Expr → NameSet
-  | .fvar fvarId => NameSet.empty.insert fvarId.name
-  | .app fm arg => (collectFVarsAux fm).merge (collectFVarsAux arg)
-  | .lam _ binderType body _ => (collectFVarsAux binderType).merge (collectFVarsAux body)
-  | .forallE _ binderType body _ => (collectFVarsAux binderType).merge (collectFVarsAux body)
-  | .letE _ type value body _ => ((collectFVarsAux type).merge (collectFVarsAux value)).merge (collectFVarsAux body)
-  | .mdata _ expr => collectFVarsAux expr
-  | .proj _ _ struct => collectFVarsAux struct
-  | _ => NameSet.empty
-
-private def collectFVars (e : Expr) : MetaM (Array Expr) := do
-  let names := collectFVarsAux e
-  let mut fvars := #[]
-  for ldecl in ← getLCtx do
-    -- A declaration that is still being defined, as a recursive call names it, is a hypothesis to the kernel check.
-    if ldecl.isImplementationDetail && !ldecl.isAuxDecl then
-      continue
-    if names.contains ldecl.fvarId.name then
-      fvars := fvars.push (.fvar ldecl.fvarId)
-  return fvars
-
+/-- `e` as a function of the variables it mentions and of those in their types, each bound once. -/
 private def abstractAllLambdaFVars (e : Expr) : MetaM Expr := do
-  let mut e' := e
-  while e'.hasFVar do
-    let fvars ← collectFVars e'
-    if fvars.isEmpty then
-      break
-    e' ← Meta.mkLambdaFVars fvars e'
-  return e'
+  let used ← (Lean.collectFVars {} e).addDependencies
+  let fvars ← (← Meta.sortFVarIds used.fvarIds).filterM fun id => do
+    let d ← id.getDecl
+    -- A declaration that is still being defined, as a recursive call names it, is a hypothesis to the kernel check.
+    return !d.isImplementationDetail || d.isAuxDecl
+  Meta.mkLambdaFVars (fvars.map .fvar) e
 
 /-- Kernel-verify `snap.rootGoals` via `addDecl` when closing a single root goal. -/
 def checkRootGoalKernel (snap : ProofSnapshot) : IO String := do
@@ -985,10 +966,9 @@ def declsInProgress (snap : ProofSnapshot) (goals : List MVarId) : IO (Array Nam
     let mut out : Array Name := #[]
     for g in goals do
       out ← g.withContext do
-        let used ← collectFVars (← instantiateMVars (mkMVar g))
-        used.foldlM (init := out) fun out x => do
-          let d ← x.fvarId!.getDecl
-          return if d.isAuxDecl && !out.contains d.userName then out.push d.userName else out
+        let used := (Lean.collectFVars {} (← instantiateMVars (mkMVar g))).fvarSet
+        return (← getLCtx).foldl (init := out) fun out d =>
+          if d.isAuxDecl && used.contains d.fvarId && !out.contains d.userName then out.push d.userName else out
     return out
   return res
 
@@ -1687,7 +1667,7 @@ def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
       ]
     | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
-      let snap ← ProofSnapshot.create cand.ctx target.envBefore cand.info
+      let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
       let snap := match ← requestCancelRef.get with
         | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
         | none => snap
@@ -1797,7 +1777,7 @@ def runTryManyChild (target : TargetElab) (place : Place)
     appendJsonLine streamPath <| Json.mkObj [
       ("event", Json.str "start"), ("line", toJson cand.startLine), ("col", toJson cand.startCol),
       ("goals_before", Json.arr (gBefore.map Json.str))]
-  let snap ← ProofSnapshot.create cand.ctx target.envBefore cand.info
+  let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
 
   let par := max 1 (min 8 maxParallel)
   let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000

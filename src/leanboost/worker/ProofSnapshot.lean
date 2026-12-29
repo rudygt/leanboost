@@ -61,11 +61,36 @@ structure ProofSnapshot where
 
 namespace ProofSnapshot
 
-def create (ctx : ContextInfo) (envBefore : Environment) (info : TacticInfo) : IO ProofSnapshot := do
+/-- Add the constants that `goals` mention and only `envAfter` has: the lemmas Lean made of the proofs inside earlier
+steps, as `foo._proof_1` of the `by omega` in `w[i]'(by omega)`. The kernel does not know them otherwise. -/
+partial def addAuxiliaries (envAfter : Environment) (goals : List MVarId) : MetaM Unit := do
+  for g in goals do
+    g.withContext do
+      visit (← instantiateMVars (← g.getType))
+      for d in ← getLCtx do
+        visit (← instantiateMVars d.type)
+        if let some v := d.value? (allowNondep := true) then visit (← instantiateMVars v)
+where
+  visit (e : Expr) : MetaM Unit := do
+    for c in e.getUsedConstants do
+      if (← getEnv).contains c then continue
+      let some info := envAfter.find? c | continue
+      let decl? := match info with
+        | .thmInfo v => some (Declaration.thmDecl v)
+        | .defnInfo v => some (Declaration.defnDecl v)
+        | _ => none
+      let some decl := decl? | continue
+      visit info.type
+      if let some v := info.value? (allowOpaque := true) then visit v
+      try addDecl decl catch _ => pure ()
+
+def create (ctx : ContextInfo) (envBefore envAfter : Environment) (info : TacticInfo) : IO ProofSnapshot := do
   let ctx := { ctx with mctx := info.mctxBefore, ngen := ctx.ngen.mkChild.1 }
   ctx.runMetaM {} do
+    setEnv envBefore
+    addAuxiliaries envAfter info.goalsBefore
     return {
-      coreState := { (← getThe Core.State) with env := envBefore }
+      coreState := ← getThe Core.State
       coreContext := ← readThe Core.Context
       metaState := ← getThe Meta.State
       metaContext := ← readThe Meta.Context
