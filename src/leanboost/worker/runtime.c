@@ -558,6 +558,16 @@ LEAN_EXPORT lean_obj_res leanboost_reset_task_manager(lean_obj_arg w) {
    every thread created later allocate from a new mimalloc heap, which owns no pages yet: their objects go to memory
    that no earlier proof touched. Frees of old objects still work; mi_free finds the page from the pointer.
    Threads that already exist keep the old heap. */
+#ifndef MI_MALLOC_VERSION
+/* slean's runtime has an allocator of its own instead of mimalloc. Its heap is neither sealed nor marked. */
+#define MI_MALLOC_VERSION 0
+typedef void mi_heap_t;
+static void mi_thread_init(void) {}
+static void mi_collect(bool force) { (void)force; }
+static mi_heap_t *mi_heap_new(void) { return NULL; }
+static bool mi_is_in_heap_region(const void *p) { (void)p; return false; }
+#endif
+
 static mi_heap_t *leanboost_post_heap = NULL;
 
 /* Sealing needs mimalloc 3 (Lean 4.34 and later), where each thread allocates through a `theap` view of a heap. With

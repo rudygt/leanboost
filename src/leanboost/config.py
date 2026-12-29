@@ -4,6 +4,7 @@ An agent runs each command in a fresh shell, so settings kept only in the enviro
 call. The file keeps the engine and the remote's SSH settings instead; `leanboost-session remote use` writes it:
 
     engine = "remote"
+    lean = "slean"                    # the Lean that runs local workers (default "official")
 
     [remote]
     target = "lean-worker"            # an SSH target, or unix:///path/to/server.sock
@@ -30,6 +31,7 @@ from typing import Any
 # Each variable the file can stand in for, and where it sits in the file.
 SETTINGS: dict[str, tuple[str, ...]] = {
     "LEANBOOST_ENGINE": ("engine",),
+    "LEANBOOST_LEAN": ("lean",),
     "LEANBOOST_REMOTE": ("remote", "target"),
     "LEANBOOST_REMOTE_SSH": ("remote", "ssh"),
     "LEANBOOST_REMOTE_BACKEND": ("remote", "backend"),

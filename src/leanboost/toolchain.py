@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import setting
 from .header import scan_header
 
 # The login user's home, also when `HOME` points elsewhere (a sandbox): caches are per user, not per sandbox.
@@ -102,6 +103,41 @@ def lean_version(sysroot: Path) -> str:
     if not m:
         raise RuntimeError(f"cannot read the Lean version from {out.stdout.strip()!r}")
     return m.group(1)
+
+
+def is_slean(sysroot: Path) -> bool:
+    """Whether a toolchain is slean (github.com/vjeux/slean), a rewrite of Lean's in Rust with the same C interface."""
+    return any((sysroot / "lib" / "lean").glob("libslean*"))
+
+
+def slean_sysroot(version: str) -> Path:
+    """The newest installed slean for the Lean `version`: slean's release tags are `v4.36.0-slean.1.28.0`."""
+    found = []
+    for d in (elan_home() / "toolchains").glob(f"*{version}-slean.*"):
+        m = re.search(rf"(?<![\d.]){re.escape(version)}-slean\.(\d+)\.(\d+)\.(\d+)", d.name)
+        if m and _is_sysroot(d):
+            found.append((tuple(int(n) for n in m.groups()), d))
+    if not found:
+        raise RuntimeError(f"LEANBOOST_LEAN is slean, and no slean for Lean {version} is installed: run "
+                           f"`elan toolchain install vjeux/slean:v{version}-slean.<version>` with a release from "
+                           "https://github.com/vjeux/slean/releases")
+    return max(found)[1]
+
+
+def worker_lean() -> str:
+    """Which Lean runs warm workers on this machine: `official` (the project's own toolchain) or `slean`."""
+    name = (setting("LEANBOOST_LEAN") or "official").lower()
+    if name not in ("official", "slean"):
+        raise RuntimeError(f"unknown LEANBOOST_LEAN {name!r}; available: official, slean")
+    return name
+
+
+def worker_sysroot(sysroot: Path) -> Path:
+    """The toolchain a warm worker for a project on `sysroot` runs on. With `LEANBOOST_LEAN=slean` that is slean for the
+    same Lean version. It reads the `.olean` files that the project's own toolchain built, and builds none itself."""
+    if worker_lean() == "official" or is_slean(sysroot):
+        return sysroot
+    return slean_sysroot(lean_version(sysroot))
 
 
 def resolve_project_env(

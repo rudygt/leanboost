@@ -16,7 +16,9 @@ from unittest.mock import patch
 
 from leanboost.places import describe
 from leanboost.session import (
+    BUILD_ID,
     FileSessionPool,
+    _can_reuse_daemon,
     ensure_daemon,
     extract_header_info,
     lean_options_for,
@@ -24,7 +26,7 @@ from leanboost.session import (
 )
 from leanboost.session import main as session_cli
 from leanboost.lemmas import built_modules
-from leanboost.toolchain import DYLIB_SUFFIX, find_lean_sysroot, lean_version
+from leanboost.toolchain import DYLIB_SUFFIX, find_lean_sysroot, lean_version, worker_lean, worker_sysroot
 
 
 def _has_toolchain() -> bool:
@@ -669,6 +671,8 @@ class TestFileSession(unittest.TestCase):
         a non-`meta` import into a module. A worker that loads the import's native code runs it before the
         import's `meta_initialize_*`, or `meta` code reads NULL and the worker crashes: while importing
         (`threeSpaces` is computed by the `meta` initializer) or later (the `spaces%` macro)."""
+        if worker_lean() == "slean":
+            self.skipTest("native libraries are not loaded on slean")
         sysroot = find_lean_sysroot()
         name = sysroot.name.replace("---", ":").replace("--", "/")
         proj = self.tmp / "nat"
@@ -1291,6 +1295,54 @@ class TestFileSession(unittest.TestCase):
             self.assertEqual(rc_t, 0)
         finally:
             stop_daemon(sdir)
+
+
+class TestSlean(unittest.TestCase):
+    """`LEANBOOST_LEAN=slean`: which toolchain runs the workers. The toolchains here are empty files."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="leanboost-slean-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        env = patch.dict(os.environ, {"ELAN_HOME": str(self.tmp), "LEANBOOST_LEAN": "slean"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.official = self.toolchain("leanprover--lean4---v4.36.0")
+
+    def toolchain(self, name: str, slean: bool = False) -> Path:
+        d = self.tmp / "toolchains" / name
+        for f in ("bin/lean", "bin/leanc", *(["lib/lean/libslean_rt_static.a"] if slean else [])):
+            (d / f).parent.mkdir(parents=True, exist_ok=True)
+            (d / f).touch()
+        return d
+
+    def test_workers_run_on_the_newest_slean_for_the_project_s_lean(self) -> None:
+        self.toolchain("vjeux--slean---v4.36.0-slean.1.9.0", slean=True)
+        newest = self.toolchain("vjeux--slean---v4.36.0-slean.1.28.0", slean=True)
+        self.toolchain("vjeux--slean---v4.37.0-slean.1.30.0", slean=True)
+        self.toolchain("vjeux--slean---v14.36.0-slean.2.0.0", slean=True)
+        with patch("leanboost.toolchain.lean_version", return_value="4.36.0"):
+            self.assertEqual(worker_sysroot(self.official), newest)
+            self.assertEqual(worker_sysroot(newest), newest)
+            with patch.dict(os.environ, {"LEANBOOST_LEAN": "official"}):
+                self.assertEqual(worker_sysroot(self.official), self.official)
+                self.assertEqual(worker_sysroot(newest), newest)  # a project that pins slean
+
+    def test_a_missing_slean_and_a_wrong_name_are_reported(self) -> None:
+        self.toolchain("vjeux--slean---v4.37.0-slean.1.28.0", slean=True)
+        with patch("leanboost.toolchain.lean_version", return_value="4.36.0"):
+            with self.assertRaisesRegex(RuntimeError, r"no slean for Lean 4\.36\.0 is installed: run `elan toolchain"):
+                worker_sysroot(self.official)
+        with patch.dict(os.environ, {"LEANBOOST_LEAN": "leap"}):
+            with self.assertRaisesRegex(RuntimeError, "unknown LEANBOOST_LEAN 'leap'"):
+                worker_sysroot(self.official)
+
+    def test_a_daemon_on_another_lean_is_replaced(self) -> None:
+        info = {"ok": True, "build": BUILD_ID, "engine": "local", "lean": "official"}
+        self.assertFalse(_can_reuse_daemon(info, no_start=False))
+        self.assertTrue(_can_reuse_daemon({**info, "lean": "slean"}, no_start=False))
+        self.assertTrue(_can_reuse_daemon(info, no_start=True))
+        with patch.dict(os.environ, {"LEANBOOST_LEAN": ""}):
+            self.assertTrue(_can_reuse_daemon(info, no_start=False))
 
 
 class TestHeaderInfo(unittest.TestCase):

@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +36,11 @@ from .toolchain import (
     compile_module,
     discover_native_preload,
     find_lean_sysroot,
+    is_slean,
     link_lean_dynamic,
     prepend_library_path,
     resolve_project_env,
+    worker_sysroot,
 )
 
 WORKER_DIR = Path(__file__).resolve().parent / "worker"
@@ -85,6 +88,9 @@ def _build_session_binary(sysroot: Path, build_dir: Path, bin_path: Path) -> Non
     build_dir.mkdir(parents=True, exist_ok=True)
     _, env = resolve_project_env(project_dir=None, sysroot=sysroot)
     env["LEAN_PATH"] = f"{build_dir}:{sysroot / 'lib' / 'lean'}"
+    if is_slean(sysroot) and (host_cc := shutil.which("cc") or shutil.which("gcc")):
+        # slean brings no C compiler, and would take a `clang` on PATH: an official toolchain's cannot compile alone.
+        env.setdefault("LEAN_CC", host_cc)
     objects = [compile_module(sysroot, source, build_dir, env) for source in WORKER_MODULES]
     runtime_o = build_dir / "runtime.o"
     tmp_bin = build_dir / f"leanboost_session.{os.getpid()}"
@@ -192,7 +198,8 @@ class LocalForkWorker:
         env["MIMALLOC_ALLOW_THP"] = "0"
         env.setdefault("LEANBOOST_NO_FORK", "1" if sys.platform == "darwin" else "0")
         self.in_process = env["LEANBOOST_NO_FORK"] == "1"
-        if PRELOAD_VAR not in env:
+        # Mathlib's native code is compiled for the official runtime, which allocates in another way.
+        if PRELOAD_VAR not in env and not is_slean(sysroot):
             if preload := discover_native_preload(project_dir=project_dir, lean_path=full_lp, env=env):
                 env[PRELOAD_VAR] = preload
 
@@ -417,6 +424,8 @@ class LocalForkEngine:
         self._built: dict[Path, Path] = {}
 
     def start(self, spec: WorkerSpec) -> LocalForkWorker:
+        if self._session_bin is None:
+            spec = replace(spec, sysroot=worker_sysroot(spec.sysroot))
         session_bin = self._session_bin or self._built.get(spec.sysroot)
         if session_bin is None:
             session_bin = self._built[spec.sysroot] = ensure_session_binary(sysroot=spec.sysroot)

@@ -49,6 +49,7 @@ from .toolchain import (
     find_checkout,
     project_lake,
     resolve_project_env,
+    worker_lean,
 )
 
 DEFAULT_SESSIONS_ROOT = CACHE_ROOT / "sessions"
@@ -712,6 +713,7 @@ class FileSessionPool:
         except RuntimeError as exc:
             return False, str(exc)
         env = dict(os.environ)
+        env["SLEAN_PACK"] = "0"  # a project on slean: have its Lake write `.olean` files, not `.slean` packs
         # Keep Lake's artifact cache readable (restores/unpacks CI caches) without writing back:
         # leaving LAKE_ARTIFACT_CACHE unset avoids chmod/copy-up of read-only shared Mathlib
         # overlays and avoids duplicating unpacked CI archives into LAKE_CACHE_DIR/artifacts/.
@@ -827,7 +829,7 @@ class FileSessionPool:
             res["cold_parent"] = cold
             res["parent_startup_s"] = w.startup_s if cold else 0.0
             res["native_preloaded"] = w.native
-            hints = [self.lakefile_error, native_hint(self.root, info["imports"], w.native)] if cold else []
+            hints = [self.lakefile_error, native_hint(self.root, info["imports"], w.native or worker_lean() == "slean")] if cold else []
             if hints := [h for h in hints if h]:
                 res["hint"] = "\n".join(hints)  # once per worker start, not on every check
             return res
@@ -1248,6 +1250,9 @@ def _can_reuse_daemon(info: dict[str, Any] | None, *, no_start: bool) -> bool:
     req_engine = (setting("LEANBOOST_ENGINE") or "").lower()
     if req_engine and info.get("engine") != req_engine:
         return False
+    req_lean = (setting("LEANBOOST_LEAN") or "").lower()
+    if req_lean and info.get("lean", "official") != req_lean:
+        return False
     return str(info.get("build", "")) == BUILD_ID
 
 
@@ -1395,6 +1400,7 @@ def serve_daemon(
                         "pid": os.getpid(),
                         "build": BUILD_ID,
                         "engine": pool.engine.name,
+                        "lean": worker_lean(),
                         "overlays": True,
                     }
                 elif op == "status":
