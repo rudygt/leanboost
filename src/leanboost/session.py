@@ -985,6 +985,16 @@ class FileSessionPool:
             p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True, text=text
         )
 
+    def steps(self, file_path: Path, *, timeout: float = 300.0, text: str | None = None) -> dict[str, Any]:
+        """Every tactic step with the `AlgebraKey` keys of its goals before and after. Elaborates the whole file."""
+        p = file_path.resolve()
+        payload: dict[str, Any] = {"op": "steps", "file_path": str(p)}
+        if text is not None:
+            payload["text"] = text
+        return self._restoring_imports(
+            p, lambda force: self._execute(p, payload, timeout, force), timeout, diagnostics=True, text=text
+        )
+
     def interface(self, file_path: Path, *, timeout: float = 300.0, text: str | None = None) -> dict[str, Any]:
         p = file_path.resolve()
         payload: dict[str, Any] = {"op": "interface", "file_path": str(p)}

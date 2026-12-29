@@ -15,7 +15,7 @@ open Lean Elab Meta
 namespace LeanBoostSession
 
 /-- Ignore synthetic nodes and syntax that just groups or sequences tactics. -/
-private def isTacticStep (stx : Syntax) : Bool :=
+def isTacticStep (stx : Syntax) : Bool :=
   match stx with
   | .node _ kind _ =>
     (stx.getHeadInfo matches .original ..) &&

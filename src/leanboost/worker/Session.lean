@@ -1,5 +1,6 @@
 import Lean
 import Lean.Elab.Frontend
+import AlgebraKey
 import ProofSnapshot
 import NormScan
 
@@ -1484,6 +1485,89 @@ def elaborateTarget (ictx : Parser.InputContext) (fullText cacheKey : String) (p
   let (cp, trees) ← elabCheckpoint ictx fullText pstate cstate staleProofs nextId
   return some (TargetElab.ofCheckpoint ictx cacheKey prevId cstate.env cp trees)
 
+/-- The items of every tactic block and `rw` list in `stx`, by where they start and end: which list they are in, their
+place there, and how many it has. -/
+partial def listItems (fm : FileMap) (stx : Syntax) (out : Array Json := #[]) : Array Json := Id.run do
+  let mut out := out
+  let items? : Option (String × Array Syntax) :=
+    if stx.isOfKind ``Lean.Parser.Tactic.tacticSeq1Indented then some ("tactics", stx[0].getSepArgs)
+    else if stx.isOfKind ``Lean.Parser.Tactic.tacticSeqBracketed then some ("tactics", stx[1].getSepArgs)
+    else if stx.isOfKind ``Lean.Parser.Tactic.rwRuleSeq then some ("rules", stx[1].getSepArgs)
+    else none
+  if let some (kind, items) := items? then
+    let spans := items.filterMap fun i => match i.getPos?, i.getTailPos? with
+      | some a, some b =>
+        let (a, b) := (fm.toPosition a, fm.toPosition b)
+        some (toJson #[a.line, a.column, b.line, b.column])
+      | _, _ => none
+    out := out.push <| Json.mkObj [("kind", Json.str kind), ("items", Json.arr spans)]
+  for a in stx.getArgs do
+    out := listItems fm a out
+  return out
+
+/-- `tacticNodes`, and the rules of a `rw`: Lean records each as a node of the rule and the comma after it. -/
+partial def stepNodes (tree : InfoTree) (ctx? : Option ContextInfo := none) : List (TacticInfo × ContextInfo) :=
+  match tree with
+  | .context ctx t => stepNodes t (ctx.mergeIntoOuter? ctx?)
+  | .node info children =>
+    let rest := children.toList.flatMap (stepNodes · ctx?)
+    match info, ctx? with
+    | .ofTacticInfo i, some ctx =>
+      if isTacticStep i.stx then (i, ctx) :: rest
+      else if i.stx.isOfKind nullKind && i.stx[0].isOfKind ``Lean.Parser.Tactic.rwRule then
+        ({ i with stx := i.stx[0] }, ctx) :: rest
+      else rest
+    | _, _ => rest
+  | .hole _ => []
+
+def goalKeysJson (ctx : ContextInfo) (mctx : MetavarContext) (goals : List MVarId)
+    (cache : IO.Ref AlgebraKey.State) : IO Json := do
+  let (keys, st) ← { ctx with mctx }.runMetaM {} <| (goals.mapM AlgebraKey.goalKey).run (← cache.get)
+  cache.set st
+  return Json.arr <| keys.toArray.map fun k => Json.mkObj <| [
+    ("target", Json.str (toString k.target)), ("hyps", Json.str (toString k.hyps)),
+    ("identity", Json.bool k.identity)] ++ match k.hyp? with
+      | some h => [("hyp", Json.str h.toString)]
+      | none => []
+
+/-- Every tactic step of the file with the keys (`AlgebraKey`) of the goals before and after it, and the lists the
+steps are in. -/
+def runStepsChild (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState) (cstate0 : Command.State)
+    (prefixDiags : Array DiagEntry) (respPath : System.FilePath) : IO Unit := do
+  let mut pstate := pstate0
+  let mut cstate := cstate0
+  let mut diags := prefixDiags
+  let mut steps : Array Json := #[]
+  let mut lists : Array Json := #[]
+  let mut keyNanos := 0
+  let mut failed := 0
+  while true do
+    let step ← stepOneCommand ictx pstate cstate (enableInfo := true)
+    diags := diags ++ step.diags
+    let t0 ← IO.monoNanosNow
+    lists := listItems ictx.fileMap step.stx lists
+    let cache ← IO.mkRef ({} : AlgebraKey.State)
+    for t in step.trees do
+      for (i, ctx) in stepNodes t do
+        if i.goalsBefore.isEmpty then continue
+        let (a, b) := tacticRange i ctx
+        try
+          let before ← goalKeysJson ctx i.mctxBefore i.goalsBefore cache
+          let after ← goalKeysJson ctx i.mctxAfter i.goalsAfter cache
+          steps := steps.push <| Json.mkObj [
+            ("span", toJson #[a.line, a.column, b.line, b.column]), ("kind", Json.str i.stx.getKind.toString),
+            ("before", before), ("after", after)]
+        catch _ => failed := failed + 1
+    keyNanos := keyNanos + ((← IO.monoNanosNow) - t0)
+    pstate := step.parserAfter
+    cstate := cleanStateForCache step.stateAfter
+    if step.isTerm then break
+  let hasErr := diags.any (·.severity == "error")
+  writeResponse respPath <| Json.mkObj [
+    ("ok", Json.bool (!hasErr)), ("has_errors", Json.bool hasErr), ("steps", Json.arr steps),
+    ("lists", Json.arr lists), ("failed_steps", toJson failed), ("key_ms", toJson (keyNanos.toFloat / 1000000.0)),
+    ("diagnostics", Json.arr (diags.map DiagEntry.encodeJson))]
+
 def runGoalsChild (target : TargetElab) (place : Place)
     (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
@@ -2423,6 +2507,12 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let fileBase ← sess.fileBaseState stateRef (str "module_name").toName
   if op == "kimina_check" then
     let cpid ← runChild respPath timeoutMs (runKiminaChild ictx hdrParser fileBase sess.headerDiags (str "infotree") respPath)
+    if cpid == 0xffffffff then
+      return forkFailedAck
+    return childAck cpid []
+
+  if op == "steps" then
+    let cpid ← runChild respPath timeoutMs (runStepsChild ictx hdrParser fileBase sess.headerDiags respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid []
