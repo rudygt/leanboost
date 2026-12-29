@@ -1,0 +1,1102 @@
+diff --git a/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean b/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
+index 8bea16e14..edb4a4c9b 100644
+--- a/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
++++ b/PaperLib/NumberTheory/Diophantine/OddDyadicShift.lean
+@@ -96,21 +96,21 @@ private lemma negTwo_pure_re_pow (a : ℤ) :
+     ∀ k : ℕ, (⟨a, 0⟩ : NegTwoInt) ^ k = ⟨a ^ k, 0⟩
+   | 0 => by ext <;> simp
+   | k + 1 => by
+-    rw [pow_succ, negTwo_pure_re_pow a k, pow_succ]
++    rw [pow_succ, negTwo_pure_re_pow a k]
+     ext <;> simp only [QuadraticAlgebra.re_mul, QuadraticAlgebra.im_mul] <;> ring
+ 
+ private lemma negTwo_pure_im_pow_two_mul (b : ℤ) :
+     ∀ j : ℕ, (⟨0, b⟩ : NegTwoInt) ^ (2 * j) = ⟨(-2) ^ j * b ^ (2 * j), 0⟩
+   | 0 => by ext <;> simp
+   | j + 1 => by
+-    have hb : b ^ (2 * j + 2) = b ^ (2 * j) * (b * b) := by rw [pow_add, pow_two]
++    have hb : b ^ (2 * j + 2) = b ^ (2 * j) * (b * b) := by ring
+     have h2 : (-2 : ℤ) ^ (j + 1) = (-2) ^ j * (-2) := pow_succ _ _
+-    rw [Nat.mul_succ, pow_add, negTwo_pure_im_pow_two_mul b j, pow_two, h2, hb]
++    rw [Nat.mul_succ, pow_add, negTwo_pure_im_pow_two_mul b j, pow_two]
+     ext <;> simp only [QuadraticAlgebra.re_mul, QuadraticAlgebra.im_mul] <;> ring
+ 
+ private lemma negTwo_pure_im_pow_two_mul_add_one (b : ℤ) (j : ℕ) :
+     (⟨0, b⟩ : NegTwoInt) ^ (2 * j + 1) = ⟨0, (-2) ^ j * b ^ (2 * j + 1)⟩ := by
+-  rw [pow_succ, negTwo_pure_im_pow_two_mul, pow_succ]
++  rw [pow_succ, negTwo_pure_im_pow_two_mul]
+   ext <;> simp only [QuadraticAlgebra.re_mul, QuadraticAlgebra.im_mul] <;> ring
+ 
+ private lemma negTwo_pow_odd_im (u v : ℤ) (m : ℕ) :
+@@ -236,7 +236,7 @@ private lemma odd_and_coprime_of_sq_add_two_pow_eq_pow {x k y n : ℕ}
+     exact ⟨2 * qx ^ 2 + 2 * qx + 2 ^ (k - 1), by
+       have h2k : 2 ^ k = 2 * 2 ^ (k - 1) := by
+         conv_lhs => rw [← Nat.sub_add_cancel hk, pow_succ']
+-      rw [h2k]; ring⟩
++      linarith⟩
+   have hy_odd : Odd (y : ℤ) := by
+     rcases Nat.even_or_odd y with hev | ⟨qy, rfl⟩
+     · exact absurd (hev.pow_of_ne_zero (by omega)) (Nat.not_even_iff_odd.mpr hyn_odd)
+@@ -259,9 +259,8 @@ private lemma negTwo_odd_shift_pow_eq {p x a y : ℕ} (hp_odd : Odd p)
+   have : IsDomain NegTwoInt := isDomain_negTwo
+   have : IsPrincipalIdealRing NegTwoInt := isPrincipalIdealRing_negTwo
+   have h2pow : (2 : ℤ) ^ (2 * a + 1) = 2 * ((2 : ℤ) ^ a) ^ 2 := by
+-    rw [pow_succ, mul_comm 2 a, pow_mul]; ring
++    ring
+   have hZ : (x : ℤ) ^ 2 + 2 * ((2 : ℤ) ^ a) ^ 2 = (y : ℤ) ^ p := by
+-    have h1 : (x : ℤ) ^ 2 + (2 : ℤ) ^ (2 * a + 1) = (y : ℤ) ^ p := by exact_mod_cast h
+     linarith
+   set α : NegTwoInt := ⟨(x : ℤ), (2 : ℤ) ^ a⟩ with hα
+   have hprod : α * star α = ((y : ℤ) : NegTwoInt) ^ p := by
+@@ -303,7 +302,7 @@ private lemma negTwo_odd_shift_pow_eq {p x a y : ℕ} (hp_odd : Odd p)
+         (((u ^ 2 + 2 * v ^ 2).toNat : ℤ) ^ p) = (y : ℤ) ^ p)
+     have hp_ne0 : p ≠ 0 := by omega
+     have hnat_eq := Nat.pow_left_injective hp_ne0 hnat_pow
+-    exact_mod_cast (by rw [← Int.toNat_of_nonneg hnn]; exact congrArg Int.ofNat hnat_eq)
++    exact_mod_cast (by rw [← Int.toNat_of_nonneg hnn]; omega)
+   have hu_odd : Odd u := by
+     rw [← Int.not_even_iff_odd]; intro hu_ev
+     exact (Int.not_even_iff_odd.mpr hy_odd)
+@@ -317,7 +316,7 @@ private lemma negTwo_odd_shift_pow_eq {p x a y : ℕ} (hp_odd : Odd p)
+     rw [hm_eq, negTwo_pow_odd_im, ← hm_eq] at him
+     rw [← him, Finset.mul_sum]
+     refine Finset.sum_congr rfl fun j _ ↦ ?_
+-    rw [pow_succ]; ring
++    ring
+   have hS_odd : Odd S := by
+     have hrange : Finset.range (m + 1) = insert 0 (Finset.Icc 1 m) := by
+       ext j; simp only [Finset.mem_range, Finset.mem_insert, Finset.mem_Icc]; omega
+@@ -344,19 +343,17 @@ private lemma negTwo_odd_shift_pow_eq {p x a y : ℕ} (hp_odd : Odd p)
+     (((Int.natAbs_odd.mpr hS_odd).coprime_two_right.pow_right a).gcd_eq_one ▸
+       Nat.dvd_gcd dvd_rfl hdvd_nat)
+   rcases Int.natAbs_eq_iff.mp hS_abs with hS1 | hSm1
+-  · simp only [Nat.cast_one] at hS1
+-    have hv_eq : v = 1 * (2 : ℤ) ^ a := by rw [hS1, mul_one] at him_eq; linarith
++  · have hv_eq : v = 1 * (2 : ℤ) ^ a := by linear_combination -(v) * hS1 + him_eq
+     have hv2 : v ^ 2 = (2 : ℤ) ^ (2 * a) := by rw [hv_eq]; ring
+     refine ⟨u, 1, Or.inl rfl, hu_odd, by rwa [hv_eq] at hpow, ?_, ?_⟩
+-    · rw [hv_eq, one_mul] at hnorm_eq; linarith
++    · linear_combination -2 * hv2 + hnorm_eq
+     · rw [hm_div]
+       refine (Finset.sum_congr rfl fun j _ ↦ ?_).trans hS1
+       rw [pow_mul (a := v), hv2]
+-  · simp only [Nat.cast_one] at hSm1
+-    have hv_eq : v = (-1) * (2 : ℤ) ^ a := by rw [hSm1] at him_eq; linear_combination -him_eq
++  · have hv_eq : v = (-1) * (2 : ℤ) ^ a := by linear_combination (v) * hSm1 + -him_eq
+     have hv2 : v ^ 2 = (2 : ℤ) ^ (2 * a) := by rw [hv_eq]; ring
+     refine ⟨u, -1, Or.inr rfl, hu_odd, by rwa [hv_eq] at hpow, ?_, ?_⟩
+-    · rw [hv_eq, neg_one_mul, neg_sq] at hnorm_eq; linarith
++    · linear_combination -2 * hv2 + hnorm_eq
+     · rw [hm_div]
+       refine (Finset.sum_congr rfl fun j _ ↦ ?_).trans hSm1
+       rw [pow_mul (a := v), hv2]
+@@ -397,7 +394,7 @@ private lemma zmod3_two_pow_cases : ∀ k : ℕ, (2 : ZMod 3) ^ k = 1 ∨ (2 : Z
+   | 0 => Or.inl (by decide)
+   | k + 1 => by
+     rcases zmod3_two_pow_cases k with hk | hk
+-    · right; rw [pow_succ, hk]; decide
++    · right; linear_combination 2 * hk
+     · left; rw [pow_succ, hk]; decide
+ 
+ private lemma negTwo_odd_shift_eps_eq_one {u ε : ℤ} {x a p : ℕ} (hp : Odd p)
+@@ -418,10 +415,7 @@ private lemma negTwo_odd_shift_eps_eq_one {u ε : ℤ} {x a p : ℕ} (hp : Odd p
+   · exfalso
+     have h4 : (2 : ZMod 3) * (1 - (-1 : ZMod 3)) = 1 := by decide
+     have hmul : (2 : ZMod 3) ^ a = 0 := by
+-      calc (2 : ZMod 3) ^ a = (2 : ZMod 3) ^ a * 1 := (mul_one _).symm
+-        _ = (2 : ZMod 3) ^ a * ((2 : ZMod 3) * (1 - (-1 : ZMod 3))) := by rw [h4]
+-        _ = ((2 : ZMod 3) * (2 : ZMod 3) ^ a) * (1 - ((-1 : ℤ) : ZMod 3)) := by push_cast; ring
+-        _ = 0 := hsub
++      linear_combination -(2 ^ a) * h4 + hsub
+     rcases zmod3_two_pow_cases a with ha | ha <;> (rw [ha] at hmul; revert hmul; decide)
+ 
+ private lemma mul_mul_choose_add_two (p k : ℕ) :
+@@ -487,7 +481,7 @@ private lemma two_pow_add_two_dvd_pow_two_pow_sub_one {u : ℤ} (hu : Odd u) :
+     have ih := two_pow_add_two_dvd_pow_two_pow_sub_one hu (k + 1) (by omega)
+     obtain ⟨q, hq⟩ := hu.pow (n := 2 ^ (k + 1))
+     rw [show u ^ (2 ^ (k + 2)) - 1 = (u ^ (2 ^ (k + 1)) - 1) * (u ^ (2 ^ (k + 1)) + 1) by
+-      rw [pow_succ, pow_mul]; ring, show k + 2 + 2 = (k + 1 + 2) + 1 by ring, pow_succ]
++      rw [pow_succ]; ring, pow_succ]
+     exact mul_dvd_mul ih ⟨q + 1, by linarith⟩
+ 
+ end Helpers
+@@ -518,8 +512,7 @@ theorem sq_add_two_pow_odd_ne_pow_of_one_le_of_five_le {p x a y : ℕ} (hp : p.P
+     have h8_fac : (8 : ℤ) ∣ (-2 : ℤ) ^ j * ((2 : ℤ) ^ (2 * a)) ^ j := by
+       have hexp : (-2 : ℤ) ^ j * ((2 : ℤ) ^ (2 * a)) ^ j =
+         (-1) ^ j * (2 : ℤ) ^ (j + 2 * a * j) := by
+-        rw [← _root_.pow_mul, show (-2 : ℤ) ^ j = (-1) ^ j * (2 : ℤ) ^ j by rw [← mul_pow]; ring,
+-          pow_add]
++        rw [show (-2 : ℤ) ^ j = (-1) ^ j * (2 : ℤ) ^ j by rw [← mul_pow]; ring]
+         ring
+       rw [hexp]
+       exact dvd_mul_of_dvd_right
+@@ -538,15 +531,15 @@ theorem sq_add_two_pow_odd_ne_pow_of_one_le_of_five_le {p x a y : ℕ} (hp : p.P
+     exact dvd_neg.mpr (dvd_add (dvd_mul_of_dvd_right h8_u2m (p : ℤ)) h8_tail)
+   have hp4 : 4 ∣ p - 1 := by
+     have : (4 : ℤ) ∣ (p : ℤ) - 1 := dvd_trans (by norm_num : (4 : ℤ) ∣ 8) hp_mod8
+-    exact_mod_cast (by rwa [Nat.cast_sub (by omega : 1 ≤ p), Nat.cast_one] :
++    exact_mod_cast (by rwa [Nat.cast_sub (by omega : 1 ≤ p)] :
+       ((4 : ℕ) : ℤ) ∣ ((p - 1 : ℕ) : ℤ))
+   obtain ⟨s, c, hc_odd, hp_sub⟩ := Nat.exists_eq_two_pow_mul_odd (by omega : p - 1 ≠ 0)
+   have hs2 : 2 ≤ s := by
+     rcases eq_or_ne s 0 with rfl | hs0
+-    · exfalso; rw [pow_zero, one_mul] at hp_sub; rcases hp4 with ⟨q, hq⟩
++    · exfalso; rcases hp4 with ⟨q, hq⟩
+       rcases hc_odd with ⟨qc, hqc⟩; omega
+     · rcases eq_or_ne s 1 with rfl | hs1
+-      · exfalso; rw [pow_one] at hp_sub; rcases hp4 with ⟨q, hq⟩
++      · exfalso; rcases hp4 with ⟨q, hq⟩
+         rcases hc_odd with ⟨qc, hqc⟩; omega
+       · omega
+   have hrhs_dvd : ((2 ^ (s + 1) : ℕ) : ℤ) ∣ T := by
+@@ -556,24 +549,24 @@ theorem sq_add_two_pow_odd_ne_pow_of_one_le_of_five_le {p x a y : ℕ} (hp : p.P
+         ((p.choose (2 * j + 1) : ℕ) : ℤ) * ((2 ^ (2 * a * j) : ℕ) : ℤ) := by
+       exact_mod_cast two_pow_dvd_choose_two_mul_add_one_mul_two_pow hp_sub ha hj1
+     have hpow2 : ((2 : ℤ) ^ (2 * a)) ^ j = ((2 ^ (2 * a * j) : ℕ) : ℤ) := by
+-      rw [← _root_.pow_mul]; push_cast; rfl
++      rw [← _root_.pow_mul]; rfl
+     rw [hpow2]
+     convert dvd_mul_of_dvd_right hint_dvd ((-2 : ℤ) ^ j * u ^ (2 * (m - j))) using 1; ring
+   have hlhs_dvd : ((2 ^ (s + 1) : ℕ) : ℤ) ∣ (p : ℤ) * u ^ (2 * m) - 1 := by
+-    rw [show (p : ℤ) * u ^ (2 * m) - 1 = -T by linarith [hS_one]]; exact dvd_neg.mpr hrhs_dvd
++    rw [show (p : ℤ) * u ^ (2 * m) - 1 = -T by omega]; exact dvd_neg.mpr hrhs_dvd
+   have hu_pow_dvd : ((2 ^ (s + 1) : ℕ) : ℤ) ∣ u ^ (2 * m) - 1 := by
+     rw [show 2 * m = 2 ^ s * c by omega, _root_.pow_mul]
+     have hstep : ((2 ^ (s + 1) : ℕ) : ℤ) ∣ (2 : ℤ) ^ (s + 2) := by
+-      push_cast; exact pow_dvd_pow (2 : ℤ) (by omega)
++      exact pow_dvd_pow (2 : ℤ) (by omega)
+     exact dvd_trans hstep (dvd_trans (two_pow_add_two_dvd_pow_two_pow_sub_one hu_odd s (by omega))
+       (by simpa using sub_dvd_pow_sub_pow (u ^ (2 ^ s)) 1 c))
+   have hp_sub_dvd : ((2 ^ (s + 1) : ℕ) : ℤ) ∣ (p : ℤ) - 1 := by
+     rw [show (p : ℤ) - 1 = ((p : ℤ) * u ^ (2 * m) - 1) - (p : ℤ) * (u ^ (2 * m) - 1) by ring]
+     exact _root_.dvd_sub hlhs_dvd (dvd_mul_of_dvd_right hu_pow_dvd (p : ℤ))
+   have hp_sub_nat : 2 ^ (s + 1) ∣ p - 1 := by
+-    exact_mod_cast (by rwa [Nat.cast_sub (by omega : 1 ≤ p), Nat.cast_one] :
++    exact_mod_cast (by rwa [Nat.cast_sub (by omega : 1 ≤ p)] :
+       ((2 ^ (s + 1) : ℕ) : ℤ) ∣ ((p - 1 : ℕ) : ℤ))
+-  rw [hp_sub, pow_succ] at hp_sub_nat
++  rw [hp_sub] at hp_sub_nat
+   have h2_c : 2 ∣ c :=
+     (mul_dvd_mul_iff_left (Nat.pos_iff_ne_zero.mp (Nat.two_pow_pos s))).mp hp_sub_nat
+   exact (Nat.not_even_iff_odd.mpr hc_odd) (even_iff_two_dvd.mpr h2_c)
+@@ -621,12 +614,11 @@ private lemma zsqrtd_norm_neg_two_descent {U : ℕ} (hU : 1 ≤ U) :
+     set xZ' : ℤ := ((U ^ 2 + 1 : ℕ) : ℤ) * (x : ℤ) - (U : ℤ) * (y : ℤ) * (z : ℤ)
+     set zZ' : ℤ := ((U ^ 2 + 1 : ℕ) : ℤ) * (z : ℤ) - (U : ℤ) * (x : ℤ)
+     have hyZ : (y : ℤ) = (U : ℤ) ^ 2 + 2 := by push_cast [y]; rfl
+-    have heqZ : (x : ℤ) ^ 2 + 2 = (y : ℤ) * (z : ℤ) ^ 2 := by exact_mod_cast heq
++    have heqZ : (x : ℤ) ^ 2 + 2 = (y : ℤ) * (z : ℤ) ^ 2 := by linarith
+     have heqZ_U : (x : ℤ) ^ 2 + 2 = ((U : ℤ) ^ 2 + 2) * (z : ℤ) ^ 2 := by rw [← hyZ]; exact heqZ
+     have heqZ' : xZ' ^ 2 + 2 = (y : ℤ) * zZ' ^ 2 := by
+       dsimp only [xZ', zZ']; push_cast; rw [hyZ]
+-      linear_combination ((U : ℤ) ^ 2 + 1) ^ 2 * heqZ_U -
+-        (U : ℤ) ^ 2 * ((U : ℤ) ^ 2 + 2) * heqZ_U
++      linarith
+     have hzZ'_pos : 0 < zZ' := by
+       have hsq : ((U : ℤ) * (x : ℤ)) ^ 2 < (((U ^ 2 + 1 : ℕ) : ℤ) * (z : ℤ)) ^ 2 := by
+         push_cast
+@@ -636,7 +628,7 @@ private lemma zsqrtd_norm_neg_two_descent {U : ℕ} (hU : 1 ≤ U) :
+           ((((U ^ 2 + 1 : ℕ) : ℤ) * (z : ℤ)) + (U : ℤ) * (x : ℤ)) := by nlinarith
+       nlinarith
+     have hzZ'_lt : zZ' < (z : ℤ) := by
+-      have h1 : (U : ℤ) * (z : ℤ) < (x : ℤ) := by exact_mod_cast hx_gt_Uz
++      have h1 : (U : ℤ) * (z : ℤ) < (x : ℤ) := by omega
+       dsimp only [zZ']; push_cast; nlinarith [show (1 : ℤ) ≤ (U : ℤ) by omega]
+     have hx_inv : (x : ℤ) = ((U ^ 2 + 1 : ℕ) : ℤ) * xZ' + (U : ℤ) * (y : ℤ) * zZ' := by
+       dsimp only [xZ', zZ']; push_cast; rw [hyZ]; ring
+@@ -650,17 +642,17 @@ private lemma zsqrtd_norm_neg_two_descent {U : ℕ} (hU : 1 ≤ U) :
+       have hz_w : (z : ℤ) = ((U ^ 2 + 1 : ℕ) : ℤ) * zZ' - (U : ℤ) * w := by
+         rw [hz_inv]; dsimp only [w]; ring
+       rcases eq_or_ne zZ' 1 with hz'1 | hz'_ne1
+-      · rw [hz'1, one_pow, mul_one, hyZ] at hweq
++      · rw [hz'1, hyZ] at hweq
+         have hwU : w = (U : ℤ) := by nlinarith
+         rw [hz'1, hwU] at hz_w
+-        have hz_eq1 : (z : ℤ) = 1 := by push_cast at hz_w; linear_combination hz_w
++        have hz_eq1 : (z : ℤ) = 1 := by push_cast at hz_w; linarith
+         omega
+       · have hz'2 : 2 ≤ zZ' := by omega
+         have hw_gt : (U : ℤ) * zZ' < w := by
+           have : ((U : ℤ) * zZ') ^ 2 < w ^ 2 := by rw [hyZ] at hweq; nlinarith
+           nlinarith
+         have hzz' : (z : ℤ) < zZ' := by
+-          rw [hz_w]; push_cast; nlinarith [show (1 : ℤ) ≤ (U : ℤ) by omega]
++          rw [hz_w]; nlinarith [show (1 : ℤ) ≤ (U : ℤ) by omega]
+         omega
+     set x' : ℕ := xZ'.toNat
+     set z' : ℕ := zZ'.toNat
+@@ -682,7 +674,6 @@ private lemma zsqrtd_norm_neg_two_descent {U : ℕ} (hU : 1 ≤ U) :
+       ext <;> simp only [Zsqrtd.re_mul, Zsqrtd.im_mul] <;> ring
+     have h2pow : (⟨(2 : ℤ) ^ (k + 1), 0⟩ : Zsqrtd (y : ℤ)) =
+         (⟨2, 0⟩ : Zsqrtd (y : ℤ)) * ⟨(2 : ℤ) ^ k, 0⟩ := by
+-      rw [pow_succ']
+       ext <;> simp only [Zsqrtd.re_mul, Zsqrtd.im_mul] <;> ring
+     calc (⟨(2 : ℤ) ^ (k + 1), 0⟩ : Zsqrtd (y : ℤ)) * ⟨(x : ℤ), (z : ℤ)⟩
+         = ((⟨2, 0⟩ : Zsqrtd (y : ℤ)) * ⟨((U ^ 2 + 1 : ℕ) : ℤ), (U : ℤ)⟩) *
+@@ -692,7 +683,7 @@ private lemma zsqrtd_norm_neg_two_descent {U : ℕ} (hU : 1 ≤ U) :
+             (⟨(U : ℤ), 1⟩ : Zsqrtd (y : ℤ)) ^ (2 * k + 1) := by
+           rw [← hη_sq, hk]
+       _ = (⟨(U : ℤ), 1⟩ : Zsqrtd (y : ℤ)) ^ (2 * (k + 1) + 1) := by
+-          rw [← pow_add]; congr 1; omega
++          ring
+ 
+ private lemma choose_le_two_mul_choose : ∀ k j : ℕ, k.choose j ≤ (2 * k).choose (2 * j)
+   | 0, 0 => by simp
+@@ -719,7 +710,7 @@ private lemma lower_bound_of_zsqrtd_im_eq {U y z k : ℕ} (hy : y = U ^ 2 + 2)
+   have hbinom : (2 * (U ^ 2 + 1)) ^ k ≤ 2 ^ k * z := by
+     rw [hsum, show 2 * (U ^ 2 + 1) = y + U ^ 2 by omega, add_pow]
+     refine Finset.sum_le_sum fun j _ ↦ ?_
+-    rw [show (U ^ 2) ^ (k - j) = U ^ (2 * (k - j)) by rw [← pow_mul, mul_comm]]
++    rw [show (U ^ 2) ^ (k - j) = U ^ (2 * (k - j)) by ring]
+     calc y ^ j * U ^ (2 * (k - j)) * k.choose j
+         = k.choose j * U ^ (2 * (k - j)) * y ^ j := by ring
+       _ ≤ (2 * k + 1).choose (2 * j + 1) * U ^ (2 * (k - j)) * y ^ j := by
+@@ -758,8 +749,7 @@ private lemma three_mul_choose_three : ∀ m : ℕ, 3 * m.choose 3 = m * ((m - 1
+       · exact ⟨(t + 1) * (n + 1), by rw [show n + 2 = 2 * (t + 1) by omega]; ring⟩
+     have heq2 : 2 * ((n + 2) * (n + 1) / 2) = (n + 2) * (n + 1) := Nat.mul_div_cancel' hdiv
+     rw [show n + 3 - 1 = n + 2 by omega, show n + 3 - 2 = n + 1 by omega]
+-    rw [show n + 2 + 1 = n + 3 by omega, show (2 : ℕ) + 1 = 3 by rfl] at h1
+-    rw [show n + 1 + 1 = n + 2 by omega, show (1 : ℕ) + 1 = 2 by rfl, h3] at h2
++    rw [h3] at h2
+     have hmul : 2 * (3 * (n + 3).choose 3) = 2 * ((n + 3) * ((n + 2) * (n + 1) / 2)) := by
+       calc 2 * (3 * (n + 3).choose 3)
+           = 2 * ((n + 3).choose 3 * 3) := by ring
+@@ -788,7 +778,7 @@ private lemma prime_ge_five_factorization_le {U y z k q : ℕ} (hy : y = U ^ 2 +
+   have hz_pos : z ≠ 0 := by
+     intro hz0; rw [hz0, mul_zero] at hsum
+     have hU0 : 0 < U := Nat.pos_of_ne_zero fun h0 ↦
+-      hq_ndvd_2 (by rw [hy, h0] at hqy; norm_num at hqy; exact hqy)
++      hq_ndvd_2 (by rw [hy, h0] at hqy; omega)
+     have h0 : 0 < (2 * k + 1) * U ^ (2 * k) := by positivity
+     have hle : (2 * k + 1).choose (2 * 0 + 1) * U ^ (2 * (k - 0)) * y ^ 0 ≤
+         ∑ j ∈ Finset.range (k + 1),
+@@ -923,11 +913,11 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+       have hmul3 : 3 * (m.choose 3 * y) = m * ((m - 1) * (m - 2) / 2) * y := by
+         rw [← mul_assoc, three_mul_choose_three]
+       have h3r2 : 3 ^ (r + 2) ∣ 3 * (m.choose 3 * y) := by
+-        rw [hmul3, show r + 2 = r + 2 by rfl, pow_add]
+-        exact mul_dvd_mul (dvd_mul_of_dvd_left (Nat.ordProj_dvd m 3) _) (by simpa using h9)
++        rw [hmul3, pow_add]
++        exact mul_dvd_mul (dvd_mul_of_dvd_left (Nat.ordProj_dvd m 3) _) (by omega)
+       have h3r1 : 3 ^ (r + 1) ∣ m.choose 3 * y :=
+         (mul_dvd_mul_iff_left (by decide : 3 ≠ 0)).mp (by
+-          rw [show r + 2 = 1 + (r + 1) by omega, pow_add, pow_one] at h3r2; exact h3r2)
++          rw [show r + 2 = 1 + (r + 1) by omega, pow_add] at h3r2; exact h3r2)
+       rw [mul_right_comm]
+       exact dvd_mul_of_dvd_left h3r1 (U ^ (2 * (k - 1)))
+     have h0_dvd : 3 ^ (r + 1) ∣ m * U ^ (2 * k) := (Nat.dvd_add_left h3_t1).mp hhead_dvd
+@@ -947,7 +937,7 @@ private lemma three_factorization_le_of_not_case_four {U y z k : ℕ} (hk : 1 
+         m * U ^ (2 * (k - 1)) * (U ^ 2 + ((m - 1) * (m - 2) / 2) * Y₀) := by
+       have hk1 : 2 * k = 2 * (k - 1) + 2 := by omega
+       rw [hy3_eq, show m.choose 3 * U ^ (2 * (k - 1)) * (3 * Y₀) =
+-        (3 * m.choose 3) * U ^ (2 * (k - 1)) * Y₀ by ring, three_mul_choose_three, hk1, pow_add]
++        (3 * m.choose 3) * U ^ (2 * (k - 1)) * Y₀ by ring, three_mul_choose_three, hk1]
+       ring
+     rw [hhead_fac] at hhead_dvd
+     have hcop_U : Nat.Coprime (3 ^ (r + 1)) (U ^ (2 * (k - 1))) :=
+@@ -1035,7 +1025,7 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+   set y₀ : ℕ := U ^ 2 + 2
+   have hy_eq : y = y₀ := by
+     exact_mod_cast (show (y : ℤ) = (y₀ : ℤ) by
+-      dsimp only [y₀, U]; push_cast; rw [sq_abs]; norm_num at huv_norm; linarith [huv_norm])
++      dsimp only [y₀, U]; push_cast; rw [sq_abs]; omega)
+   subst hy_eq
+   set e : ℕ := (p - 1) / 2
+   have he2 : 2 ≤ e := by dsimp [e]; omega
+@@ -1085,7 +1075,7 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+       intro q hq
+       by_cases hq_dvd : q ∣ Y₀ ^ e
+       · have hqY0 : q ∣ Y₀ := hq.dvd_of_dvd_pow hq_dvd
+-        have hqy : q ∣ y₀ := dvd_trans hqY0 ⟨3, by rw [hy3_eq]; ring⟩
++        have hqy : q ∣ y₀ := dvd_trans hqY0 ⟨3, by omega⟩
+         have hq_ne2 : q ≠ 2 := fun h2 ↦
+           (Nat.not_even_iff_odd.mpr hy₀_odd) (even_iff_two_dvd.mpr (h2 ▸ hqy))
+         have hq_ne3 : q ≠ 3 := fun h3 ↦ by
+@@ -1097,7 +1087,7 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+             first | exact hq_ne2 rfl | exact hq_ne3 rfl | exact absurd hq (by decide)
+         calc (Y₀ ^ e).factorization q ≤ z.factorization q :=
+               (Nat.factorization_le_iff_dvd (pow_pos (by omega) e).ne'
+-                (by omega)).mpr (pow_dvd_pow_of_dvd ⟨3, by rw [hy3_eq]; ring⟩ e) q
++                (by omega)).mpr (pow_dvd_pow_of_dvd ⟨3, by omega⟩ e) q
+           _ ≤ (2 * k + 1).factorization q :=
+               prime_ge_five_factorization_le rfl hz_sum hq hq5 hqy
+       · rw [Nat.factorization_eq_zero_of_not_dvd hq_dvd]; exact Nat.zero_le _
+@@ -1111,7 +1101,7 @@ theorem sq_add_two_ne_pow_of_five_le {p x y : ℕ} (hp : p.Prime) (hp5 : 5 ≤ p
+     have hz_lt : z < (3 * Y₀ - 1) ^ k :=
+       calc z = (3 * Y₀) ^ e := by dsimp only [z]; rw [hy3_eq]
+         _ < ((3 * Y₀ - 1) ^ 2) ^ e := Nat.pow_lt_pow_left h3Y0_lt (by omega)
+-        _ = (3 * Y₀ - 1) ^ (2 * e) := by rw [← pow_mul]
++        _ = (3 * Y₀ - 1) ^ (2 * e) := by ring
+         _ ≤ (3 * Y₀ - 1) ^ k := Nat.pow_le_pow_right (by omega) h2e_lt_k.le
+     have hU2_eq : U ^ 2 + 1 = 3 * Y₀ - 1 := by omega
+     rw [hU2_eq] at hz_lo
+@@ -1145,7 +1135,7 @@ theorem sq_add_two_pow_odd_ne_pow_of_five_le {p x a y : ℕ} (hp : p.Prime)
+     (hp5 : 5 ≤ p) (hx : Odd x) :
+     x ^ 2 + 2 ^ (2 * a + 1) ≠ y ^ p := by
+   rcases eq_or_ne a 0 with rfl | ha0
+-  · exact sq_add_two_ne_pow_of_five_le hp hp5 (by simpa using hx)
++  · exact sq_add_two_ne_pow_of_five_le hp hp5 (by omega)
+   · exact sq_add_two_pow_odd_ne_pow_of_one_le_of_five_le hp hp5 hx (by omega)
+ 
+ /-! ### 3. Complete $n \ge 3$ Classifications and Sharpness Witnesses -/
+@@ -1164,8 +1154,8 @@ private lemma pow_sub_one_eq_two_pow_cases {y m r : ℕ} (hy : 2 ≤ y) (hm : 2
+   · have hyk_ge1 : 1 ≤ y ^ k := Nat.one_le_pow k y (by omega)
+     have hfac' : (y ^ k - 1) * (y ^ k + 1) = 2 ^ r := by
+       zify [hyk_ge1]
+-      have h2 : (y : ℤ) ^ (k + k) = 2 ^ r + 1 := by exact_mod_cast hpow_eq
+-      rw [pow_add] at h2; ring_nf at h2 ⊢; linarith
++      have h2 : (y : ℤ) ^ (k + k) = 2 ^ r + 1 := by linarith
++      rw [pow_add] at h2; linarith
+     obtain ⟨u, _, hu⟩ := (Nat.dvd_prime_pow Nat.prime_two).mp ⟨y ^ k + 1, hfac'.symm⟩
+     obtain ⟨v, _, hv⟩ :=
+       (Nat.dvd_prime_pow Nat.prime_two).mp ⟨y ^ k - 1, by rw [mul_comm, hfac']⟩
+@@ -1196,7 +1186,7 @@ private lemma pow_sub_one_eq_two_pow_cases {y m r : ℕ} (hy : 2 ≤ y) (hm : 2
+     subst hv2
+     have hbr : r = 3 := Nat.pow_right_injective (by decide : 2 ≤ 2)
+       (by rw [← hfac', hu, hv]; norm_num : 2 ^ r = 2 ^ 3)
+-    exact ⟨by simpa using hyk3, by omega, hbr⟩
++    exact ⟨by linarith, by omega, hbr⟩
+   · exfalso
+     have hgeom : (y - 1) * ∑ j ∈ Finset.range m, y ^ j = 2 ^ r := by
+       have h1 : (∑ j ∈ Finset.range m, y ^ j) * (y - 1) = y ^ m - 1 := by
+@@ -1215,13 +1205,13 @@ private lemma pow_sub_one_eq_two_pow_cases {y m r : ℕ} (hy : 2 ≤ y) (hm : 2
+     have hs0 : s = 0 := by
+       rcases s with _ | s'
+       · rfl
+-      · exfalso; rw [pow_succ'] at hs; rcases hsum_odd with ⟨t, ht⟩; omega
++      · exfalso; rcases hsum_odd with ⟨t, ht⟩; omega
+     subst hs0
+     have hge3 : 3 ≤ ∑ j ∈ Finset.range m, y ^ j := by
+       have h01 : ({0, 1} : Finset ℕ) ⊆ Finset.range m := by
+         intro j hj; simp only [Finset.mem_insert, Finset.mem_singleton] at hj
+         rw [Finset.mem_range]; omega
+-      calc 3 ≤ y ^ 0 + y ^ 1 := by simp only [pow_zero, pow_one]; omega
++      calc 3 ≤ y ^ 0 + y ^ 1 := by linarith
+         _ = ∑ j ∈ ({0, 1} : Finset ℕ), y ^ j := by simp
+         _ ≤ ∑ j ∈ Finset.range m, y ^ j := Finset.sum_le_sum_of_subset h01
+     omega
+@@ -1238,7 +1228,7 @@ private lemma odd_shift_pow_two_mul_cases {x a y m : ℕ} (hx : Odd x) (hm : 2 
+     have : 1 ≤ 2 ^ (2 * a + 1) := Nat.one_le_two_pow; omega
+   have hfac : (y ^ m - x) * (y ^ m + x) = 2 ^ (2 * a + 1) := by
+     zify [hlt.le]
+-    linear_combination -((by exact_mod_cast h : (x : ℤ) ^ 2 + 2 ^ (2 * a + 1) = (y ^ m : ℤ) ^ 2))
++    linarith
+   obtain ⟨u, _, hu_eq⟩ := (Nat.dvd_prime_pow Nat.prime_two).mp ⟨y ^ m + x, hfac.symm⟩
+   obtain ⟨v, _, hv_eq⟩ :=
+     (Nat.dvd_prime_pow Nat.prime_two).mp ⟨y ^ m - x, by rw [mul_comm, hfac]⟩
+@@ -1281,16 +1271,15 @@ private lemma odd_shift_pow_three_cases {x a y : ℕ} (hx : Odd x)
+     norm_num at hsum
+     linarith
+   have hsum'' : 3 * u ^ 2 - (2 : ℤ) ^ (2 * a + 1) = ε := by
+-    rw [← hsum', show (2 : ℤ) ^ (2 * a + 1) = 2 * (2 : ℤ) ^ (2 * a) by
+-      rw [pow_add, pow_one, mul_comm]]
++    omega
+   rcases eq_or_ne a 0 with rfl | ha0
+   · rcases hε with rfl | rfl
+     · have hu2 : u ^ 2 = 1 := by norm_num at hsum'; linarith
+       have hy3 : y = 3 := by
+-        exact_mod_cast (show (y : ℤ) = 3 by rw [← huv_norm, hu2]; norm_num)
++        exact_mod_cast (show (y : ℤ) = 3 by linear_combination hu2 + -huv_norm)
+       subst hy3
+       exact ⟨Nat.pow_left_injective (by decide : 2 ≠ 0) (by omega : x ^ 2 = 5 ^ 2), rfl, rfl⟩
+-    · exfalso; norm_num at hsum'; omega
++    · exfalso; omega
+   · exfalso
+     have h8_pow : (8 : ℤ) ∣ (2 : ℤ) ^ (2 * a + 1) :=
+       dvd_trans (by norm_num : (8 : ℤ) ∣ 2 ^ 3) (pow_dvd_pow (2 : ℤ) (by omega))
+@@ -1303,7 +1292,7 @@ private lemma eq_and_eq_one_of_pow_eq_three {y q : ℕ} (h : y ^ q = 3) :
+   rcases eq_or_ne q 0 with rfl | hq0
+   · simp at h
+   · rcases eq_or_ne q 1 with rfl | hq1
+-    · exact ⟨by simpa using h, rfl⟩
++    · exact ⟨by linarith, rfl⟩
+     · exfalso
+       rcases y with _ | _ | y'
+       · rw [zero_pow hq0] at h; omega
+@@ -1312,7 +1301,7 @@ private lemma eq_and_eq_one_of_pow_eq_three {y q : ℕ} (h : y ^ q = 3) :
+           (Nat.prime_three.eq_one_or_self_of_dvd (y' + 2) (h ▸ dvd_pow_self _ hq0)).resolve_left
+             (by omega)
+         have hlt : (y' + 2) ^ 1 < (y' + 2) ^ q := Nat.pow_lt_pow_right (by omega) (by omega)
+-        rw [pow_one, h, hy3] at hlt; omega
++        rw [h, hy3] at hlt; omega
+ 
+ /-- Complete iff classification of odd-shift $2$-power Lebesgue–Nagell equations
+ $x^2 + 2^{2 a + 1} = y^n$ over $\mathbb{N}$ for odd $x$ and $3 \le n$, proved under standard Lean
+@@ -1371,7 +1360,7 @@ theorem sq_add_two_pow_odd_eq_pow_iff {x y : ℤ} {a n : ℕ} (hx : Odd x) (hy :
+       exact_mod_cast (show ((x.natAbs ^ 2 + 2 ^ (2 * a + 1) : ℕ) : ℤ) =
+           ((y.natAbs ^ n : ℕ) : ℤ) by
+         rw [Nat.cast_add, natAbs_sq_eq, Nat.cast_pow, Nat.cast_pow, Int.natAbs_of_nonneg hy]
+-        simpa using h)
++        omega)
+     rcases (Nat.sq_add_two_pow_odd_eq_pow_iff hx_odd_nat hn).mp hnat with
+       ⟨hx5, rfl, hy3, rfl⟩ | ⟨hx7, rfl, hy3, rfl⟩
+     · exact Or.inl ⟨abs_eq_of_natAbs_eq hx5, rfl,
+diff --git a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+index be866c107..169de25fc 100644
+--- a/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
++++ b/PaperLib/NumberTheory/EulerBrick/PrimitiveCounting.lean
+@@ -98,7 +98,7 @@ theorem mem_posPrimitiveBelow {K : ℕ} {t : ℤ × ℤ × ℤ} :
+ theorem posPrimitiveBelow_mono {K₁ K₂ : ℕ} (h : K₁ ≤ K₂) :
+     posPrimitiveBelow K₁ ⊆ posPrimitiveBelow K₂ := fun _ ht ↦
+   mem_posPrimitiveBelow.mpr ⟨(mem_posPrimitiveBelow.mp ht).1,
+-    (mem_posPrimitiveBelow.mp ht).2.trans_le (by exact_mod_cast h)⟩
++    (mem_posPrimitiveBelow.mp ht).2.trans_le (by omega)⟩
+ 
+ /-- No positive primitive Pythagorean triple has hypotenuse strictly below `5`. -/
+ theorem posPrimitiveBelow_eq_empty_of_le_five {K : ℕ} (hK : K ≤ 5) :
+@@ -262,7 +262,6 @@ private lemma integral_sqrt_sub_sq {R B : ℝ} (hR : 0 ≤ R) (hB : Real.sqrt R
+       (cont_intervalIntegrable hcont (-1) 0) (cont_intervalIntegrable hcont 0 1)
+     have hneg := intervalIntegral.integral_comp_neg (a := (-1 : ℝ)) (b := (0 : ℝ))
+       (fun x ↦ Real.sqrt (1 - x ^ 2))
+-    simp_rw [neg_sq] at hneg
+     have hsymm : (∫ x in (-1 : ℝ)..0, Real.sqrt (1 - x ^ 2)) =
+         ∫ x in (0 : ℝ)..1, Real.sqrt (1 - x ^ 2) := by simpa using hneg
+     rw [hsymm, integral_sqrt_one_sub_sq] at hadd; linarith
+@@ -285,7 +284,7 @@ private lemma integral_sqrt_sub_sq {R B : ℝ} (hR : 0 ≤ R) (hB : Real.sqrt R
+     have hmain : ∫ x in (0 : ℝ)..s, Real.sqrt (R - x ^ 2) = (Real.pi / 4) * R := by
+       have hcongr : ∀ x : ℝ, Real.sqrt (R - x ^ 2) = s * Real.sqrt (1 - (x / s) ^ 2) := fun x ↦ by
+         have hrew : R - x ^ 2 = s ^ 2 * (1 - (x / s) ^ 2) := by
+-          rw [← hs_sq]; field_simp [hs_pos.ne']
++          rw [← hs_sq]; field_simp
+         rw [hrew, Real.sqrt_mul (sq_nonneg s), Real.sqrt_sq hs_pos.le]
+       simp_rw [hcongr]
+       rw [intervalIntegral.integral_const_mul,
+@@ -385,7 +384,7 @@ private lemma abs_stepDiskCount_sub_le {k : ℕ} (hk : 0 < k) {R : ℝ} (hR : 0
+       dsimp [h]; simp_rw [div_eq_mul_inv, mul_comm _ (k : ℝ)⁻¹]
+       rw [intervalIntegral.integral_const_mul,
+         intervalIntegral.integral_comp_mul_add (fun u ↦ Real.sqrt (R - u ^ 2)) hk_pos.ne']
+-      simp only [mul_zero, zero_add, smul_eq_mul]; ring
++      ring
+     have hcont : Continuous fun u : ℝ ↦ Real.sqrt (R - u ^ 2) := by fun_prop
+     have hadj := intervalIntegral.integral_add_adjacent_intervals
+       (cont_intervalIntegrable hcont 0 1)
+@@ -535,7 +534,7 @@ private lemma card_stepCoprimeBelow_eq_moebius_sum {k : ℕ} (hk : k = 1 ∨ k =
+       rw [lt_div_iff₀ hdR_pos] at hsqR
+       have hsq : (d * (k * a + 1)) ^ 2 + (d * (k * b + 1)) ^ 2 < K := by
+         have : ((d * (k * a + 1) : ℕ) : ℝ) ^ 2 + ((d * (k * b + 1) : ℕ) : ℝ) ^ 2 < (K : ℝ) := by
+-          push_cast at hsqR ⊢; nlinarith [hsqR]
++          push_cast at hsqR ⊢; linarith
+         exact_mod_cast this
+       have hma : (d * (k * a + 1)) % k = 1 % k := by
+         rcases hk with rfl | rfl <;> [exact Nat.mod_one _; (rw [Nat.mul_mod, hd.2]; omega)]
+@@ -591,7 +590,7 @@ private lemma hasSum_moebiusSqTerm : HasSum moebiusSqTerm (6 / Real.pi ^ 2) := b
+         rw [Finset.sum_div]
+         refine Finset.sum_congr rfl fun p hp ↦ ?_
+         dsimp [moebiusSqTerm, g]
+-        rw [← (Nat.mem_divisorsAntidiagonal.mp hp).1, Nat.cast_mul, mul_pow]; ring
++        rw [← (Nat.mem_divisorsAntidiagonal.mp hp).1, Nat.cast_mul]; ring
+       rw [hterm, Nat.sum_divisorsAntidiagonal (f := fun d _ ↦ (μ d : ℝ)),
+         sum_divisors_moebius_real]
+       split_ifs with hn1 <;> [(subst hn1; norm_num); simp]
+@@ -633,7 +632,7 @@ private lemma hasSum_oddMoebiusSqTerm : HasSum oddMoebiusSqTerm (8 / Real.pi ^ 2
+     have hden : ((2 * (2 * m + 1) : ℕ) : ℝ) ^ 2 = 4 * ((2 * m + 1 : ℕ) : ℝ) ^ 2 := by
+       push_cast; ring
+     rw [moebiusSqTerm, moebiusSqTerm, hmu, hden, Int.cast_neg]; ring
+-  rw [tsum_congr hzero_4, tsum_zero, zero_add, tsum_congr h2odd, tsum_mul_left] at hsplit2
++  rw [tsum_congr hzero_4, tsum_zero, tsum_congr h2odd, tsum_mul_left] at hsplit2
+   have hfOdd_eq : ∑' n, oddMoebiusSqTerm n = ∑' k, moebiusSqTerm (2 * k + 1) := by
+     rw [← tsum_even_add_odd (f := oddMoebiusSqTerm)
+       (hfOdd_sum.comp_injective (mul_right_injective₀ (two_ne_zero' ℕ)))
+@@ -668,7 +667,7 @@ private lemma sum_Icc_inv_le_two_sqrt (M : ℕ) :
+       nlinarith [Real.sqrt_pos.mpr (by positivity : 0 < v ^ 2)]
+     have hdiff : (v - u) * (v + u) = 1 := by
+       calc (v - u) * (v + u) = v ^ 2 - u ^ 2 := by ring
+-        _ = ((k + 1 : ℕ) : ℝ) - k := by rw [hv2, hu2]
++        _ = ((k + 1 : ℕ) : ℝ) - k := by linear_combination hv2 + -hu2
+         _ = 1 := by push_cast; ring
+     have h2 : (v - u) * v ≤ (v - u) * ((k + 1 : ℕ) : ℝ) :=
+       mul_le_mul_of_nonneg_left hv_le (sub_nonneg.mpr huv)
+@@ -751,8 +750,7 @@ private lemma tendsto_stepCoprimeBelow_div {k : ℕ} (hk : k = 1 ∨ k = 2) {L :
+           have hinv := sum_Icc_inv_le_two_sqrt K.sqrt
+           nlinarith [Real.sqrt_nonneg K]
+   have hsum := herr.add (hsum_lim.const_mul c)
+-  rw [zero_add] at hsum
+-  exact hsum.congr fun _ ↦ sub_add_cancel _ _
++  simpa using hsum
+ 
+ /-- **Lehmer's Theorem (ratio limit, 1900)**: the proportion `(posPrimitiveBelow K).card / K` of
+ positive primitive Pythagorean triples with hypotenuse below `K` converges to `1 / π` as
+@@ -765,8 +763,8 @@ theorem tendsto_card_posPrimitiveBelow_div :
+   have ht2 := tendsto_stepCoprimeBelow_div (k := 2) (Or.inr rfl) hasSum_oddMoebiusSqTerm
+   have hcomb : (Real.pi / (4 * (1 : ℕ) ^ 2 : ℝ)) * (6 / Real.pi ^ 2) -
+       (Real.pi / (4 * (2 : ℕ) ^ 2 : ℝ)) * (8 / Real.pi ^ 2) = 1 / Real.pi := by
+-    have hpi : Real.pi ≠ 0 := Real.pi_ne_zero
+-    push_cast; field_simp [hpi]; ring
++    field_simp
++    ring
+   rw [← hcomb]
+   exact (ht1.sub ht2).congr fun K ↦ by rw [← sub_div, ← card_posPrimitiveBelow_eq_stepCoprime_sub]
+ 
+@@ -781,8 +779,7 @@ theorem card_posPrimitiveBelow_sub_div_pi_isLittleO :
+     rw [sub_self] at h
+     refine h.congr' ?_
+     filter_upwards [eventually_gt_atTop 0] with K hK
+-    have hK_ne : (K : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr hK.ne'
+-    field_simp [hK_ne]
++    field_simp
+   · filter_upwards [eventually_gt_atTop 0] with K hK h0
+     exact absurd h0 (Nat.cast_ne_zero.mpr hK.ne')
+ 
+@@ -851,7 +848,7 @@ private lemma hasSum_rowSum :
+       (∑' p : ℕ × ℕ, euclidWeight p) :=
+   summable_euclidWeight.hasSum.prod_fiberwise fun m ↦
+     hasSum_sum_of_ne_finset_zero fun n hn ↦ by
+-      rw [Finset.mem_range, not_lt] at hn
++      rw [Finset.mem_range] at hn
+       have hnot : ¬ IsEuclidPair (m, n) := fun h ↦ by have := h.2.1; omega
+       simp [euclidWeight, hnot]
+ 
+@@ -901,7 +898,7 @@ Pythagorean triples is summable. -/
+ theorem summable_inv_hyp_sq :
+     Summable (fun t : PosPrimitiveTriple ↦ (1 : ℝ) / (t.1.2.2 : ℝ) ^ 2) :=
+   ((hasSum_inv_two_mul_hyp_sq.mul_left (2 : ℝ)).congr_fun fun _ ↦ by
+-    rw [← one_div_mul_one_div]; ring).summable
++    ring).summable
+ 
+ /-- The inverse-square hypotenuse sum equals twice the normalized series
+ `∑' t, 1 / (2 * r(t) ^ 2)`. -/
+@@ -909,7 +906,7 @@ theorem tsum_inv_hyp_sq_eq_two_mul :
+     (∑' t : PosPrimitiveTriple, (1 : ℝ) / (t.1.2.2 : ℝ) ^ 2) =
+       2 * ∑' t : PosPrimitiveTriple, (1 : ℝ) / (2 * (t.1.2.2 : ℝ) ^ 2) := by
+   rw [← tsum_mul_left]
+-  exact tsum_congr fun _ ↦ by rw [← one_div_mul_one_div]; ring
++  ring
+ 
+ /-- Every finite partial sum of `1 / (2 * r ^ 2)` over `posPrimitiveBelow K` is bounded above by
+ the full series over `PosPrimitiveTriple`. -/
+@@ -992,10 +989,9 @@ private lemma rowSum_le_telescope {m : ℕ} (hm : 7 ≤ m) :
+           (by positivity) (by positivity)
+     _ = (1 / 4 : ℝ) *
+           (1 / (((m - 1 : ℕ) : ℝ) * (m : ℝ)) - 1 / ((m : ℝ) * ((m + 1 : ℕ) : ℝ))) := by
+-        rw [Nat.cast_sub (by omega : 1 ≤ m), Nat.cast_one, Nat.cast_add, Nat.cast_one]
+-        have hne2 : (m : ℝ) ≠ 0 := by linarith
+-        have hne3 : (m : ℝ) + 1 ≠ 0 := by linarith
+-        field_simp [hm1_pos.ne', hne2, hne3]; ring
++        rw [Nat.cast_sub (by omega : 1 ≤ m), Nat.cast_add, Nat.cast_one]
++        field_simp
++        ring
+ 
+ /-- Sharp upper bound `< 0.06` on the inverse-square hypotenuse series over positive primitive
+ Pythagorean triples. -/
+@@ -1016,8 +1012,8 @@ theorem tsum_inv_two_mul_hyp_sq_lt_six_hundredths :
+             ∑ k ∈ Finset.range N,
+               (1 / (((k + 6 : ℕ) : ℝ) * ((k + 7 : ℕ) : ℝ)) -
+                 1 / (((k + 1 + 6 : ℕ) : ℝ) * ((k + 1 + 7 : ℕ) : ℝ))) :=
+-          Finset.sum_congr rfl fun _ _ ↦ by push_cast; ring
+-        rw [hcongr, Finset.sum_range_sub'
++          Finset.sum_congr rfl fun _ _ ↦ by ring
++        rw [Finset.sum_range_sub'
+           (fun k : ℕ ↦ (1 : ℝ) / (((k + 6 : ℕ) : ℝ) * ((k + 7 : ℕ) : ℝ))) N]; norm_num
+       simp_rw [htel_eq]
+       have h6 : Tendsto (fun N : ℕ ↦ ((N + 6 : ℕ) : ℝ)) atTop atTop := by
+diff --git a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+index c1866450c..d43abd38e 100644
+--- a/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
++++ b/PaperLib/Probability/MarkovProcess/ExponentialExit.lean
+@@ -118,12 +118,10 @@ private lemma lintegral_Ici_le_of_geometric_step_decay {G : ℝ → ℝ} {L q :
+       ∫⁻ t in Set.Icc a b, ENNReal.ofReal (G t)
+           ≤ ∫⁻ _ in Set.Icc a b, ENNReal.ofReal (q ^ (M + k)) := hmono
+       _ = ENNReal.ofReal (q ^ (M + k)) * volume (Set.Icc a b) := by
+-          rw [setLIntegral_const, mul_comm]
++          rw [setLIntegral_const]
+       _ = ENNReal.ofReal (q ^ (M + k)) * ENNReal.ofReal L := by rw [hvol]
+       _ = ENNReal.ofReal (L * q ^ M * q ^ k) := by
+           rw [← ENNReal.ofReal_mul (pow_nonneg hq0 _)]
+-          congr 1
+-          rw [pow_add]
+           ring
+   have hsum_nn : ∀ k : ℕ, 0 ≤ L * q ^ M * q ^ k := fun k ↦
+     mul_nonneg (mul_nonneg hL.le (pow_nonneg hq0 M)) (pow_nonneg hq0 k)
+@@ -278,20 +276,20 @@ private lemma exp_neg_one_le_four_ninths : Real.exp (-1) ≤ 4 / 9 := by
+   have h1 : (3 / 2 : ℝ) ≤ Real.exp (1 / 2) := by linarith [Real.add_one_le_exp (1 / 2 : ℝ)]
+   have h2 : (9 / 4 : ℝ) ≤ Real.exp 1 := by
+     have hmul := mul_le_mul h1 h1 (by norm_num) (Real.exp_nonneg _)
+-    rw [← Real.exp_add] at hmul; norm_num at hmul ⊢; exact hmul
++    rw [← Real.exp_add] at hmul; linarith
+   rw [Real.exp_neg]
+   have hinv := inv_anti₀ (by norm_num : (0 : ℝ) < 9 / 4) h2
+-  norm_num at hinv ⊢; exact hinv
++  linarith
+ 
+ private lemma nine_sixteenths_le_exp_neg_half : (9 / 16 : ℝ) ≤ Real.exp (-(1 / 2)) := by
+   have h1 : (3 / 4 : ℝ) ≤ Real.exp (-(1 / 4)) := by linarith [Real.add_one_le_exp (-(1 / 4 : ℝ))]
+   have hmul := mul_le_mul h1 h1 (by norm_num) (Real.exp_nonneg _)
+-  rw [← Real.exp_add] at hmul; norm_num at hmul ⊢; exact hmul
++  rw [← Real.exp_add] at hmul; linarith
+ 
+ private lemma exp_half_le_two : Real.exp (1 / 2) ≤ 2 := by
+   have h1 : (1 / 2 : ℝ) ≤ Real.exp (-(1 / 2)) := by linarith [Real.add_one_le_exp (-(1 / 2 : ℝ))]
+   have hinv := inv_anti₀ (by norm_num : (0 : ℝ) < 1 / 2) h1
+-  rw [Real.exp_neg, inv_inv] at hinv; norm_num at hinv ⊢; exact hinv
++  rw [Real.exp_neg, inv_inv] at hinv; linarith
+ 
+ private lemma abs_exp_neg_sub_exp_neg_le {a b : ℝ} (ha : 0 ≤ a) (hb : 0 ≤ b) :
+     |Real.exp (-a) - Real.exp (-b)| ≤ |a - b| := by
+@@ -300,7 +298,7 @@ private lemma abs_exp_neg_sub_exp_neg_le {a b : ℝ} (ha : 0 ≤ a) (hb : 0 ≤
+   rw [abs_of_nonneg (sub_nonneg.mpr (Real.exp_le_exp.mpr (neg_le_neg hab))),
+     abs_of_nonpos (sub_nonpos.mpr hab), neg_sub,
+     show Real.exp (-a) - Real.exp (-b) = Real.exp (-a) * (1 - Real.exp (-(b - a))) by
+-      rw [mul_sub, mul_one, ← Real.exp_add]; ring_nf]
++      rw [mul_sub, ← Real.exp_add]; ring_nf]
+   have h1 : 1 - Real.exp (-(b - a)) ≤ b - a := by linarith [Real.add_one_le_exp (-(b - a))]
+   have h1_nn : 0 ≤ 1 - Real.exp (-(b - a)) := by
+     have : Real.exp (-(b - a)) ≤ Real.exp 0 := Real.exp_le_exp.mpr (by linarith)
+@@ -323,8 +321,8 @@ private lemma mul_exp_neg_le_inv_sixty_four {A α β : ℝ} (hA : 0 < A) (hα :
+   have hlog : Real.log (64 * A) ≤ α * β := mul_comm β α ▸ (div_le_iff₀ hα).mp hβ
+   have hexp : Real.exp (-α * β) ≤ (64 * A)⁻¹ := by
+     rw [← Real.exp_log (by positivity : 0 < 64 * A), ← Real.exp_neg]
+-    exact Real.exp_le_exp.mpr (by linarith only [hlog])
+-  exact (mul_le_mul_of_nonneg_left hexp hA.le).trans_eq (by field_simp [hA.ne'])
++    exact Real.exp_le_exp.mpr (by linarith)
++  exact (mul_le_mul_of_nonneg_left hexp hA.le).trans_eq (by field_simp)
+ 
+ private lemma rescaled_iter_upper {g : ℝ → ℝ} {η : ℝ}
+     (hg_bounds : ∀ t ≥ 0, 0 ≤ g t ∧ g t ≤ 1)
+@@ -335,7 +333,7 @@ private lemma rescaled_iter_upper {g : ℝ → ℝ} {η : ℝ}
+   | zero => simp [(hg_bounds 0 le_rfl).2]
+   | succ n ih =>
+     have hn_nn : 0 ≤ (n : ℝ) * (h + η) := mul_nonneg (Nat.cast_nonneg n) (add_nonneg hh hη)
+-    rw [show ((n + 1 : ℕ) : ℝ) * (h + η) = (n : ℝ) * (h + η) + h + η by push_cast; ring, pow_succ]
++    rw [show ((n + 1 : ℕ) : ℝ) * (h + η) = (n : ℝ) * (h + η) + h + η by push_cast; ring]
+     exact (hg_upper _ hn_nn h hh).trans
+       (mul_le_mul_of_nonneg_right ih (add_nonneg (hg_bounds h hh).1 hη))
+ 
+@@ -376,7 +374,7 @@ private lemma rescaled_geom_decay {g : ℝ → ℝ} {η : ℝ}
+     have hfactor : Real.exp (-1) + η ≤ Real.exp (-(1 / 2)) := by
+       linarith [exp_neg_one_le_four_ninths, nine_sixteenths_le_exp_neg_half]
+     exact (hanti.trans hup).trans ((mul_le_mul ih hfactor (by positivity)
+-      (Real.exp_nonneg _)).trans_eq (by rw [← Real.exp_add]; congr 1; push_cast; ring))
++      (Real.exp_nonneg _)).trans_eq (by rw [← Real.exp_add]; push_cast; ring))
+ 
+ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+     (hg_bounds : ∀ t ≥ 0, 0 ≤ g t ∧ g t ≤ 1) (hg_anti : AntitoneOn g (Set.Ici 0))
+@@ -390,9 +388,9 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+   have hs_pos : 0 < s := Real.rpow_pos_of_pos hη0 _
+   have hs_cubed : s ^ 3 = η := by rw [← Real.rpow_natCast s 3, ← Real.rpow_mul hη0.le]; norm_num
+   have hs_le : s ≤ 1 / 4 := le_of_pow_le_pow_left₀ (by norm_num : 3 ≠ 0) (by norm_num)
+-    (by rw [hs_cubed]; norm_num; exact hη64)
++    (by rw [hs_cubed]; linarith)
+   have hfour_le_inv : 4 ≤ s⁻¹ := by
+-    rw [le_inv_comm₀ (by norm_num : (0 : ℝ) < 4) hs_pos]; norm_num; exact hs_le
++    rw [le_inv_comm₀ (by norm_num : (0 : ℝ) < 4) hs_pos]; linarith
+   let m : ℕ := ⌊s⁻¹⌋₊
+   have hm4 : 4 ≤ m := Nat.le_floor hfour_le_inv
+   have hm1 : 1 ≤ m := by omega
+@@ -408,7 +406,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+   have hm_eta : (m : ℝ) * η ≤ s ^ 2 := by
+     rw [← hs_cubed]
+     exact (mul_le_mul_of_nonneg_right hm_le_inv (by positivity)).trans_eq
+-      (by field_simp [hs_pos.ne'])
++      (by field_simp)
+   have hs2_le_s : s ^ 2 ≤ s := by nlinarith [hs_le, hs_pos]
+   have hs2_le_sixteenth : s ^ 2 ≤ 1 / 16 := by nlinarith [hs_le, hs_pos]
+   have h2eta_s : 2 * η ≤ s := by rw [← hs_cubed]; nlinarith [hs2_le_sixteenth, hs_pos]
+@@ -417,7 +415,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+   have heta_le_inv_m : η ≤ 1 / (m : ℝ) := by
+     linarith [h2eta_le, one_div_le_one_div_of_le hm_pos (by linarith : (m : ℝ) ≤ 2 * (m : ℝ)), hη0]
+   have hexp_pow : (Real.exp (-1 / (m : ℝ))) ^ m = Real.exp (-1) := by
+-    rw [← Real.exp_nat_mul]; congr 1; field_simp [hm_pos.ne']
++    rw [← Real.exp_nat_mul]; field_simp
+   have hstep_low : Real.exp (-1 / (m : ℝ)) - η ≤ g (1 / (m : ℝ) - η) := by
+     have hiter := rescaled_iter_upper hg_bounds hg_upper hη0.le (sub_nonneg.mpr heta_le_inv_m) m
+     rw [sub_add_cancel, mul_one_div_cancel hm_pos.ne', hg_one, ← hexp_pow] at hiter
+@@ -450,11 +448,11 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+         (add_nonneg (one_div_nonneg.mpr hm_pos.le) hη0.le) n
+       rw [show 1 / (m : ℝ) + η + η = u_step by simp [u_step]; ring] at hiter
+       exact hanti.trans (hiter.trans (pow_le_pow_left₀
+-        (add_nonneg (hg_bounds _ (by positivity)).1 hη0.le) (by linarith only [hstep_high]) n))
++        (add_nonneg (hg_bounds _ (by positivity)).1 hη0.le) (by linarith) n))
+     have hbase_exp : Real.exp (-1 / (m : ℝ)) + 2 * η ≤ Real.exp (-1 / (m : ℝ) + 4 * η) := by
+       rw [show Real.exp (-1 / (m : ℝ)) + 2 * η =
+         Real.exp (-1 / (m : ℝ)) * (1 + 2 * η * Real.exp (1 / (m : ℝ))) by
+-          rw [mul_add, mul_one, mul_left_comm, ← Real.exp_add]; simp [neg_div], Real.exp_add]
++          rw [mul_add, mul_left_comm, ← Real.exp_add]; simp [neg_div], Real.exp_add]
+       exact mul_le_mul_of_nonneg_left (by linarith [Real.add_one_le_exp (4 * η), h2eta_exp])
+         (Real.exp_nonneg _)
+     have hg_exp : g t ≤ Real.exp (-(n : ℝ) / (m : ℝ) + 4 * (n : ℝ) * η) :=
+@@ -495,11 +493,11 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+       exact (div_le_iff₀ hl_pos).mp hlt
+     have hn_upper : (n : ℝ) * l_step ≤ t + l_step := by
+       have hmul := (le_div_iff₀ hl_pos).mp (Nat.floor_le (div_nonneg ht0 hl_pos.le))
+-      rw [show (n : ℝ) = (⌊t / l_step⌋₊ : ℝ) + 1 by simp [n], add_one_mul]; linarith
++      rw [show (n : ℝ) = (⌊t / l_step⌋₊ : ℝ) + 1 by simp [n]]; linarith
+     have hn_bound : (n : ℝ) ≤ 2 * t * (m : ℝ) + 1 := by
+       have h1 : (⌊t / l_step⌋₊ : ℝ) ≤ t / l_step := Nat.floor_le (div_nonneg ht0 hl_pos.le)
+       have h2 := (div_le_div_of_nonneg_left ht0 (by positivity) hl_ge).trans_eq
+-        (by field_simp [hm_pos.ne'] : t / (1 / (2 * (m : ℝ))) = 2 * t * (m : ℝ))
++        (by field_simp : t / (1 / (2 * (m : ℝ))) = 2 * t * (m : ℝ))
+       rw [show (n : ℝ) = (⌊t / l_step⌋₊ : ℝ) + 1 by simp [n]]; linarith
+     have hbase_pos : 0 ≤ Real.exp (-1 / (m : ℝ)) - 2 * η := by
+       have h := Real.add_one_le_exp (-(1 / (m : ℝ)))
+@@ -523,7 +521,7 @@ private lemma rescaled_approx_exp_finite {g : ℝ → ℝ} {η t : ℝ}
+         rwa [mul_assoc, ← Real.exp_add, add_neg_cancel, Real.exp_zero, mul_one, one_mul] at hmul
+       rw [show Real.exp (-1 / (m : ℝ)) - 2 * η =
+         Real.exp (-1 / (m : ℝ)) * (1 - 2 * η * Real.exp (1 / (m : ℝ))) by
+-          rw [mul_sub, mul_one, mul_left_comm, ← Real.exp_add]; simp [neg_div],
++          rw [mul_sub, mul_left_comm, ← Real.exp_add]; simp [neg_div],
+         sub_eq_add_neg, Real.exp_add]
+       exact mul_le_mul_of_nonneg_left (by linarith) (Real.exp_nonneg _)
+     have hg_exp : Real.exp (-(n : ℝ) / (m : ℝ) - 8 * (n : ℝ) * η) ≤ g t := by
+@@ -598,14 +596,14 @@ theorem approx_exp_of_almost_multiplicative {C δ : ℝ} (hC : 0 < C) (hδ : 0 <
+     intro a ha b hb
+     have harg1 : 0 ≤ c * a + c * b + s₂ := by positivity
+     have harg2 : c * a + c * b + s₂ ≤ c * (a + b + η) := by
+-      linarith [hs₂_le, show c * (a + b + η) = c * a + c * b + c * η by ring]
++      linarith
+     exact (hg_anti harg1 (harg1.trans harg2) harg2).trans
+       ((hg_upper (c * a) (mul_nonneg hc.le ha) (c * b) (mul_nonneg hc.le hb)).trans
+         (mul_le_mul_of_nonneg_left (by linarith) (hg_bounds _ (mul_nonneg hc.le ha)).1))
+   have hgTil_lower : ∀ a ≥ 0, ∀ b ≥ 0, (gTil (a + η) - η) * gTil b ≤ gTil (a + b) := by
+     intro a ha b hb; dsimp only [gTil]
+     have hanti := hg_anti (show 0 ≤ c * a + s₂ by positivity) (show 0 ≤ c * (a + η) by positivity)
+-      (by linarith [hs₂_le, show c * (a + η) = c * a + c * η by ring])
++      (by linarith)
+     have hga_le : ε₂ * g (c * a) ≤ η :=
+       (mul_le_mul_of_nonneg_left (hg_bounds (c * a) (mul_nonneg hc.le ha)).2 hε₂).trans
+         (by linarith)
+@@ -613,7 +611,7 @@ theorem approx_exp_of_almost_multiplicative {C δ : ℝ} (hC : 0 < C) (hδ : 0 <
+     exact (mul_le_mul_of_nonneg_right (by linarith) (hg_bounds _ (mul_nonneg hc.le hb)).1).trans
+       (hg_lower (c * a) (mul_nonneg hc.le ha) (c * b) (mul_nonneg hc.le hb))
+   have hs_eq : η ^ ((1 : ℝ) / 3) = C₁ * Real.exp (-(δ / 3) * β) := by
+-    simp only [η, C₁]; rw [Real.mul_rpow hC.le (Real.exp_nonneg _), ← Real.exp_mul]; congr 2; ring
++    simp only [η, C₁]; rw [Real.mul_rpow hC.le (Real.exp_nonneg _), ← Real.exp_mul]; field_simp
+   rcases le_or_gt t (4 * β) with ht_small | ht_large
+   · have hsmall : (6 * t + 3) * η ^ ((1 : ℝ) / 3) ≤ 1 / 2 := by
+       rw [hs_eq]
+@@ -640,7 +638,8 @@ theorem approx_exp_of_almost_multiplicative {C δ : ℝ} (hC : 0 < C) (hδ : 0 <
+         _ ≤ 27 * C₁ * (6 / δ) * (δ / (324 * C₁)) :=
+               mul_le_mul (mul_le_mul_of_nonneg_left hβ_exp (by positivity)) hexp6
+                 (Real.exp_nonneg _) (by positivity)
+-        _ = 1 / 2 := by field_simp [hδ.ne', hC₁.ne']; norm_num
++        _ = 1 / 2 := by field_simp
++                        ring
+     have hfin := rescaled_approx_exp_finite hgTil_bounds hgTil_anti hgTil_one
+       hgTil_upper hgTil_lower hη_pos hη64 ht hsmall
+     rw [hs_eq] at hfin
+@@ -737,7 +736,7 @@ theorem le_calibrated_scale_of_short_survival {g : ℝ → ℝ} {c s₁ ε₁ :
+ private lemma exp_neg_half_le_two_thirds : Real.exp (-(1 / 2)) ≤ 2 / 3 := by
+   have h1 : (3 / 2 : ℝ) ≤ Real.exp (1 / 2) := by linarith [Real.add_one_le_exp (1 / 2 : ℝ)]
+   have hinv := inv_anti₀ (by norm_num : (0 : ℝ) < 3 / 2) h1
+-  rw [Real.exp_neg]; norm_num at hinv ⊢; exact hinv
++  rw [Real.exp_neg]; linarith
+ 
+ private lemma integral_Ico_exp_neg_div {c a b : ℝ} (hc : 0 < c) (hab : a ≤ b) :
+     ∫ t in Set.Ico a b, Real.exp (-t / c) = c * (Real.exp (-a / c) - Real.exp (-b / c)) := by
+@@ -745,10 +744,10 @@ private lemma integral_Ico_exp_neg_div {c a b : ℝ} (hc : 0 < c) (hab : a ≤ b
+   let F : ℝ → ℝ := fun t ↦ -c * Real.exp ((-1 / c) * t)
+   have hderiv : ∀ x ∈ Set.uIcc a b, HasDerivAt F (Real.exp (-x / c)) x := fun x _ ↦ by
+     refine (((hasDerivAt_id x).const_mul (-1 / c)).exp.const_mul (-c)).congr_deriv ?_
+-    rw [id_eq, mul_one, show (-1 / c) * x = -x / c by ring]; field_simp [hc.ne']
++    rw [id_eq]; field_simp
+   rw [intervalIntegral.integral_eq_sub_of_hasDerivAt hderiv
+     ((by fun_prop : Continuous (fun x : ℝ ↦ Real.exp (-x / c))).intervalIntegrable a b)]
+-  simp only [F]; rw [show (-1 / c) * b = -b / c by ring, show (-1 / c) * a = -a / c by ring]; ring
++  simp only [F]; ring
+ 
+ private lemma setIntegral_Ico_le_add_const {f h : ℝ → ℝ} {a b E : ℝ} (hab : a ≤ b)
+     (hf : IntegrableOn f (Set.Ico a b)) (hh : IntegrableOn h (Set.Ico a b))
+@@ -801,7 +800,6 @@ private lemma step_geom_decay {f : ℝ → ℝ} {c s₂ ε₂ : ℝ}
+       push_cast; linarith
+     have hfac : Real.exp (-1) + ε₂ ≤ Real.exp (-(1 / 2)) := by
+       linarith [exp_neg_one_le_four_ninths, nine_sixteenths_le_exp_neg_half]
+-    rw [pow_succ]
+     exact ((hf_anti harg1 (harg1.trans harg2) harg2).trans (hf_step _ (by positivity))).trans
+       (mul_le_mul ih hfac (by positivity) (pow_nonneg (Real.exp_nonneg _) m))
+ 
+@@ -883,12 +881,12 @@ theorem approx_meanSurvival_of_almost_multiplicative {C δ : ℝ} (hC : 0 < C) (
+     by linarith only [(abs_sub_le_iff.mp (hpt t ht.1)).1]
+   have hIco_low := setIntegral_Ico_ge_sub_const (E := E₀) hT0 hg_Ico hh_int fun t ht ↦
+     by linarith only [(abs_sub_le_iff.mp (hpt t ht.1)).2]
+-  rw [integral_Ico_exp_neg_div hc hT0, neg_zero, zero_div, Real.exp_zero, sub_zero]
++  rw [integral_Ico_exp_neg_div hc hT0, neg_zero, zero_div, Real.exp_zero]
+     at hIco_up hIco_low
+   have htail_nn : 0 ≤ ∫ t in Set.Ici T, g t :=
+     setIntegral_nonneg measurableSet_Ici fun t ht ↦ (hg_bounds t (hT0.trans ht)).1
+   have hexp_T : Real.exp (-T / c) ≤ Real.exp (-(1 / 2) * β) := by
+-    rw [neg_div, show T / c = 2 * (M : ℝ) by dsimp [T]; field_simp [hc.ne']]
++    rw [neg_div, show T / c = 2 * (M : ℝ) by dsimp [T]; field_simp]
+     exact Real.exp_le_exp.mpr (by linarith only [hM_ge, hβ1])
+   have hTE₀ : T * E₀ ≤ 6 * C₀ * c * (β ^ 2 * Real.exp (-ρ₀ * β)) :=
+     (mul_le_mul_of_nonneg_right hT_le (by positivity : 0 ≤ E₀)).trans_eq (by dsimp [E₀]; ring)
+@@ -922,7 +920,7 @@ private lemma abs_exp_neg_mul_sub_exp_neg_le {r t : ℝ} (hr : 1 / 2 ≤ r) (ht
+     rcases le_total (r * t) t with h | h
+     · rw [abs_of_nonneg (sub_nonneg.mpr (Real.exp_le_exp.mpr (neg_le_neg h)))]
+       simp [a, b, min_eq_left h, max_eq_right h]
+-    · rw [abs_of_nonpos (sub_nonpos.mpr (Real.exp_le_exp.mpr (neg_le_neg h))), neg_sub]
++    · rw [abs_of_nonpos (sub_nonpos.mpr (Real.exp_le_exp.mpr (neg_le_neg h)))]
+       simp [a, b, min_eq_right h, max_eq_left h]
+   have hba : b - a = |r - 1| * t := by
+     rcases le_total r 1 with h | h
+@@ -935,9 +933,9 @@ private lemma abs_exp_neg_mul_sub_exp_neg_le {r t : ℝ} (hr : 1 / 2 ≤ r) (ht
+   have hexp_a : Real.exp (-a) ≤ Real.exp (-(t / 2)) := Real.exp_le_exp.mpr (by linarith)
+   have h1_le : 1 - Real.exp (-(b - a)) ≤ b - a := by linarith [Real.add_one_le_exp (-(b - a))]
+   have h1_nn : 0 ≤ 1 - Real.exp (-(b - a)) := by
+-    linarith [Real.exp_zero, Real.exp_le_exp.mpr (by linarith only [hab] : -(b - a) ≤ 0)]
++    linarith [Real.exp_zero, Real.exp_le_exp.mpr (by linarith : -(b - a) ≤ 0)]
+   rw [habs_eq, show Real.exp (-a) - Real.exp (-b) =
+-    Real.exp (-a) * (1 - Real.exp (-(b - a))) by rw [mul_sub, mul_one, ← Real.exp_add]; ring_nf]
++    Real.exp (-a) * (1 - Real.exp (-(b - a))) by rw [mul_sub, ← Real.exp_add]; ring_nf]
+   exact ((mul_le_mul hexp_a h1_le h1_nn (Real.exp_nonneg _)).trans_eq
+     (by rw [hba]; ring : Real.exp (-(t / 2)) * (b - a) = (t * Real.exp (-(t / 2))) * |r - 1|)).trans
+     (mul_le_mul_of_nonneg_right ht_exp (abs_nonneg _))
+@@ -948,7 +946,7 @@ private lemma sq_mul_exp_neg_le {ρ β : ℝ} (hρ : 0 < ρ) (hβ : 0 ≤ β) :
+     by linarith [Real.add_one_le_exp ((ρ / 4) * β)]
+   have hsq : ((ρ / 4) * β) ^ 2 ≤ Real.exp ((ρ / 2) * β) := by
+     have hpow := pow_le_pow_left₀ (by positivity) h1 2
+-    rwa [← Real.exp_nat_mul, show (2 : ℕ) * ((ρ / 4) * β) = (ρ / 2) * β by push_cast; ring] at hpow
++    rwa [← Real.exp_nat_mul, show (2 : ℕ) * ((ρ / 4) * β) = (ρ / 2) * β by ring] at hpow
+   have hmul := mul_le_mul_of_nonneg_right hsq (Real.exp_nonneg (-(ρ / 2) * β))
+   rw [← Real.exp_add, show (ρ / 2) * β + -(ρ / 2) * β = 0 by ring, Real.exp_zero] at hmul
+   rw [le_div_iff₀ (by positivity : 0 < ρ ^ 2)]; nlinarith only [hmul]
+@@ -1001,18 +999,18 @@ private lemma basin_single_mean_bounds {g Gu : ℝ → ℝ} {c s₂ ε₂ η κ
+       have h1 : Gu t ≤ ε₂ + g (t - s₂) := by simpa [add_sub_cancel] using hGu_upper (t - s₂) hts
+       have h2 : g (t - s₂) ≤ Real.exp (-((t - s₂) / c)) + E₀ := by
+         have hp := (abs_sub_le_iff.mp (hg_pt ((t - s₂) / c) (div_nonneg hts hc.le))).1
+-        rw [mul_div_cancel₀ _ hc.ne'] at hp; linarith only [hp]
++        rw [mul_div_cancel₀ _ hc.ne'] at hp; linarith
+       have h3 : Real.exp (-((t - s₂) / c)) - Real.exp (-t / c) ≤ 2 * η := by
+         rw [show Real.exp (-((t - s₂) / c)) - Real.exp (-t / c) =
+           Real.exp (-t / c) * (Real.exp (s₂ / c) - 1) by
+-            rw [mul_sub, mul_one, ← Real.exp_add]; ring_nf]
++            rw [mul_sub, ← Real.exp_add]; ring_nf]
+         have hexp_t : Real.exp (-t / c) ≤ 1 := by
+           rw [← Real.exp_zero]
+           exact Real.exp_le_exp.mpr (by
+             have : 0 ≤ t / c := div_nonneg (hs₂.trans ht.1) hc.le
+             linarith [show -t / c = -(t / c) by ring])
+         have hsc0 : 0 ≤ s₂ / c := div_nonneg hs₂ hc.le
+-        have hsc_η : s₂ / c ≤ η := (div_le_iff₀ hc).mpr (by linarith only [hs₂_η])
++        have hsc_η : s₂ / c ≤ η := (div_le_iff₀ hc).mpr (by linarith)
+         have hexp_s : Real.exp (s₂ / c) - 1 ≤ 2 * η :=
+           (exp_sub_one_le_two_mul hsc0 (hsc_η.trans (by linarith only [hη64]))).trans
+             (by linarith only [hsc_η])
+@@ -1039,13 +1037,13 @@ private lemma basin_single_mean_bounds {g Gu : ℝ → ℝ} {c s₂ ε₂ η κ
+       exact setIntegral_mono_on (hg_int.const_mul (1 - κ)) hGu_int measurableSet_Ici hGu_lower
+     have hg_low : c * (1 - E_g) ≤ meanSurvival g := by
+       have h := (abs_sub_le_iff.mp hg_mean).2
+-      rw [one_sub_div hc.ne', div_le_iff₀ hc] at h; linarith only [h]
++      rw [one_sub_div hc.ne', div_le_iff₀ hc] at h; linarith
+     have hprod : c * (1 - κ - E_g) ≤ (1 - κ) * (c * (1 - E_g)) := by
+       have hnn : 0 ≤ c * (κ * E_g) := by positivity
+-      linarith [show (1 - κ) * (c * (1 - E_g)) = c * (1 - κ - E_g) + c * (κ * E_g) by ring]
++      linarith
+     have hGu_low : c * (1 - κ - E_g) ≤ meanSurvival Gu :=
+       hprod.trans ((mul_le_mul_of_nonneg_left hg_low (sub_nonneg.mpr hκ1)).trans hmono)
+-    rw [one_sub_div hc.ne', div_le_iff₀ hc]; linarith only [hGu_low]
++    rw [one_sub_div hc.ne', div_le_iff₀ hc]; linarith
+ 
+ /-- Quantitative metastability survival and mean-ratio theorem for a basin-indexed family of
+ survival functions $G : B \to \mathbb{R} \to \mathbb{R}$ sandwiched against a calibrated
+@@ -1133,7 +1131,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+     have hexp2 : Real.exp (-(ρ / 2) * β) ≤ ρ ^ 2 / (32 * C_m) := by
+       have h1 : Real.exp (-(ρ / 2) * β) ≤ M₂⁻¹ := by
+         rw [← Real.exp_log hM₂, ← Real.exp_neg]
+-        exact Real.exp_le_exp.mpr (by linarith only [hlog])
++        exact Real.exp_le_exp.mpr (by linarith)
+       have h2 := inv_anti₀ (by positivity : 0 < 32 * C_m / ρ ^ 2)
+         (le_max_right 1 (32 * C_m / ρ ^ 2))
+       exact h1.trans (by simpa [inv_div] using h2)
+@@ -1143,7 +1141,8 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+         rw [show -ρ * β = -(ρ / 2) * β + -(ρ / 2) * β by ring, Real.exp_add]; ring
+       _ ≤ C_m * (16 / ρ ^ 2) * (ρ ^ 2 / (32 * C_m)) :=
+         mul_le_mul (mul_le_mul_of_nonneg_left hsq hC_m.le) hexp2 (Real.exp_nonneg _) (by positivity)
+-      _ = 1 / 2 := by field_simp [hρ.ne', hC_m.ne']; norm_num
++      _ = 1 / 2 := by field_simp
++                      ring
+   have hGu_all : ∀ u : B, IntegrableOn (G u) (Set.Ici 0) ∧
+       |meanSurvival (G u) / c - 1| ≤ E_m ∧ 1 / 2 ≤ meanSurvival (G u) / c ∧
+       0 < meanSurvival (G u) := by
+@@ -1199,7 +1198,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+   · obtain ⟨_, hu_abs, hu_half, hu_pos⟩ := hGu_all u
+     let m_u : ℝ := meanSurvival (G u)
+     let r : ℝ := m_u / c
+-    have hmu_eq : m_u * t = c * (r * t) := by dsimp [r]; field_simp [hc.ne']
++    have hmu_eq : m_u * t = c * (r * t) := by dsimp [r]; field_simp
+     have hrt0 : 0 ≤ r * t := mul_nonneg (by linarith only [hu_half]) ht
+     have hexp_rt := abs_exp_neg_mul_sub_exp_neg_le hu_half ht
+     have hlow_diff : Real.exp (-t) - G u (m_u * t) ≤ κ + E₀ + 2 * E_m := by
+@@ -1210,7 +1209,7 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+         rw [hmu_eq]; linarith only [(abs_sub_le_iff.mp (hg_pt (r * t) hrt0)).2]
+       have h3 : Real.exp (-(r * t)) - κ - E₀ ≤ (1 - κ) * (Real.exp (-(r * t)) - E₀) := by
+         have hexp_le1 : Real.exp (-(r * t)) ≤ 1 := by
+-          rw [← Real.exp_zero]; exact Real.exp_le_exp.mpr (by linarith only [hrt0])
++          rw [← Real.exp_zero]; exact Real.exp_le_exp.mpr (by linarith)
+         nlinarith only [hκ0, hκ1, hexp_le1, show 0 ≤ E₀ by positivity]
+       have hGu_ge := h3.trans ((mul_le_mul_of_nonneg_left h2 (sub_nonneg.mpr hκ1)).trans h1)
+       linarith only [hGu_ge, (abs_sub_le_iff.mp hexp_rt).2, hu_abs]
+@@ -1230,9 +1229,9 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+           linarith only [(abs_sub_le_iff.mp (hg_pt (x / c) (div_nonneg hx0 hc.le))).1]
+         have h3 : |Real.exp (-(x / c)) - Real.exp (-(r * t))| ≤ η := by
+           refine (abs_exp_neg_sub_exp_neg_le (div_nonneg hx0 hc.le) hrt0).trans ?_
+-          rw [show x / c - r * t = -(s₂ / c) by dsimp [x, r]; field_simp [hc.ne']; ring,
++          rw [show x / c - r * t = -(s₂ / c) by dsimp [x, r]; ring,
+             abs_neg, abs_of_nonneg (div_nonneg hs₂ hc.le)]
+-          exact (div_le_iff₀ hc).mpr (by linarith only [hs₂_η])
++          exact (div_le_iff₀ hc).mpr (by linarith)
+         linarith only [h1, h2, (abs_sub_le_iff.mp h3).1, (abs_sub_le_iff.mp hexp_rt).1,
+           hu_abs, hε₂_η]
+     have habs : |G u (m_u * t) - Real.exp (-t)| ≤ 2 * η + κ + E₀ + 4 * E_m :=
+@@ -1243,7 +1242,8 @@ theorem approx_exp_and_mean_ratio_of_basin_sandwich {C δ K θ : ℝ}
+     obtain ⟨_, hv_abs, hv_half, hv_pos⟩ := hGu_all v
+     rw [show meanSurvival (G u) / meanSurvival (G v) - 1 =
+       ((meanSurvival (G u) / c - 1) - (meanSurvival (G v) / c - 1)) /
+-        (meanSurvival (G v) / c) by field_simp [hc.ne', hv_pos.ne']; ring,
++        (meanSurvival (G v) / c) by field_simp
++                                    ring,
+       abs_div, abs_of_pos (by linarith only [hv_half] : 0 < meanSurvival (G v) / c)]
+     have hnum : |(meanSurvival (G u) / c - 1) - (meanSurvival (G v) / c - 1)| ≤ 2 * E_m :=
+       ((abs_sub _ _).trans (add_le_add hu_abs hv_abs)).trans_eq (by ring)
+@@ -1309,9 +1309,9 @@ theorem meanSurvival_expSurvival : meanSurvival expSurvival = 1 := by
+       antitoneOn_expSurvival geom_expSurvival M
+     rw [mul_one] at htail_up
+     have hpow : Real.exp (-1) ^ M = Real.exp (-(M : ℝ)) := by
+-      rw [← Real.exp_nat_mul]; congr 1; ring
++      rw [← Real.exp_nat_mul]; field_simp
+     have h2 : 1 * Real.exp (-1) ^ M / (1 - Real.exp (-1)) ≤ 2 * Real.exp (-(M : ℝ)) := by
+-      rw [one_mul, hpow, div_le_iff₀ (by linarith [exp_neg_one_le_four_ninths])]
++      rw [hpow, div_le_iff₀ (by linarith [exp_neg_one_le_four_ninths])]
+       nlinarith [exp_neg_one_le_four_ninths, Real.exp_nonneg (-(M : ℝ))]
+     rw [meanSurvival_apply, hsplit, hIco]
+     exact abs_sub_le_iff.mpr ⟨by linarith [htail_up.trans h2, Real.exp_nonneg (-(M : ℝ))],
+@@ -1369,9 +1369,9 @@ theorem exists_lagged_almost_multiplicative_not_approx_exp :
+   have hexp_ge_quarter : (1 / 4 : ℝ) ≤ Real.exp (-1) := by
+     have h4 : Real.exp 1 ≤ 4 := by
+       have hmul := mul_le_mul exp_half_le_two exp_half_le_two (Real.exp_nonneg _) (by norm_num)
+-      rw [← Real.exp_add] at hmul; norm_num at hmul ⊢; exact hmul
++      rw [← Real.exp_add] at hmul; linarith
+     have hinv := inv_anti₀ (Real.exp_pos 1) h4
+-    rw [Real.exp_neg]; norm_num at hinv ⊢; exact hinv
++    rw [Real.exp_neg]; linarith
+   have hg_bounds : ∀ t : ℝ, 0 ≤ g t ∧ g t ≤ 1 := fun t ↦ by
+     dsimp [g]; split_ifs <;> exact ⟨by positivity, by linarith [exp_neg_one_le_four_ninths]⟩
+   have hg_anti : AntitoneOn g (Set.Ici 0) := fun a _ b _ hab ↦ by
+@@ -1418,12 +1418,12 @@ theorem exists_lagged_almost_multiplicative_not_approx_exp :
+     have hi1 : ∫ t in Set.Ico (0 : ℝ) 1, g t = 1 := by
+       rw [setIntegral_congr_fun (g := fun _ : ℝ ↦ (1 : ℝ)) measurableSet_Ico fun t ht ↦ by
+         dsimp [g]; exact ite_eq_left_iff.mpr fun h ↦ absurd ht.2 h]
+-      rw [setIntegral_const, smul_eq_mul, Measure.real, Real.volume_Ico]; norm_num
++      rw [setIntegral_const, Measure.real, Real.volume_Ico]; norm_num
+     have hi2 : ∫ t in Set.Ico (1 : ℝ) 2, g t = Real.exp (-1) := by
+       rw [setIntegral_congr_fun (g := fun _ : ℝ ↦ Real.exp (-1)) measurableSet_Ico fun t ht ↦ by
+         dsimp [g]; rw [ite_eq_right_iff.mpr fun h ↦ absurd h (not_lt.mpr ht.1),
+           ite_eq_left_iff.mpr fun h ↦ absurd ht.2 h]]
+-      rw [setIntegral_const, smul_eq_mul, Measure.real, Real.volume_Ico]; norm_num
++      rw [setIntegral_const, Measure.real, Real.volume_Ico]; norm_num
+     have hi3 : ∫ t in Set.Ici (2 : ℝ), g t = 0 := by
+       rw [setIntegral_congr_fun (g := fun _ : ℝ ↦ (0 : ℝ)) measurableSet_Ici fun t ht ↦ by
+         dsimp [g]; simp only [Set.mem_Ici] at ht
+diff --git a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+index beb892635..17d122c20 100644
+--- a/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
++++ b/PaperLib/Probability/Martingale/NegativeDriftMoments.lean
+@@ -107,7 +107,7 @@ private lemma rpow_add_sub_le_of_abs_le_half {s x d : ℝ} (hs : 1 < s) (hx : 0
+     have h1 : HasDerivAt (fun u : ℝ ↦ s * (x + u * d) ^ (s - 1) * d)
+         (s * (s - 1) * (x + t * d) ^ (s - 2) * d ^ 2) t :=
+       (((hlin.rpow_const (p := s - 1) (Or.inl hpos.ne')).const_mul s).mul_const d).congr_deriv
+-        (by rw [show s - 1 - 1 = s - 2 by ring]; ring)
++        (by ring)
+     have h2 : HasDerivAt (fun u : ℝ ↦ K * u) K t := by
+       simpa using (hasDerivAt_id t).const_mul K
+     exact (h1.sub_const (s * x ^ (s - 1) * d)).sub h2
+@@ -226,7 +226,7 @@ private lemma rpow_le_one_add_rpow_of_le {x q p : ℝ} (hx : 0 ≤ x) (hq : 0 
+   have hxp : 0 ≤ x ^ p := Real.rpow_nonneg hx p
+   rcases le_or_gt x 1 with hx1 | hx1
+   · rcases hq.eq_or_lt with rfl | _
+-    · simp [hxp]
++    · simpa using hxp
+     · linarith [Real.one_rpow q ▸ Real.rpow_le_rpow hx hx1 hq]
+   · linarith [Real.rpow_le_rpow_of_exponent_le hx1.le hqp]
+ 
+@@ -411,11 +411,12 @@ private lemma young_rpow_mul_le {u v b p : ℝ} (hu : 0 ≤ u) (hv : 0 ≤ v) (h
+   have hpb_pos : 0 < p - b := by linarith
+   have hgm := Real.geom_mean_le_arith_mean2_weighted (w₁ := (p - b) / p) (w₂ := b / p)
+     (p₁ := u ^ (a * p / (p - b))) (p₂ := v ^ p) (by positivity) (by positivity)
+-    (Real.rpow_nonneg hu _) (Real.rpow_nonneg hv _) (by field_simp; ring)
++    (Real.rpow_nonneg hu _) (Real.rpow_nonneg hv _) (by field_simp
++                                                        ring)
+   have h1 : (u ^ (a * p / (p - b))) ^ ((p - b) / p) = u ^ a := by
+-    rw [← Real.rpow_mul hu]; congr 1; field_simp
++    rw [← Real.rpow_mul hu]; field_simp
+   have h2 : (v ^ p) ^ (b / p) = v ^ b := by
+-    rw [← Real.rpow_mul hv]; congr 1; field_simp
++    rw [← Real.rpow_mul hv]; field_simp
+   rwa [h1, h2] at hgm
+ 
+ private lemma stronglyMeasurable_clamped_rpow {Ω : Type*} {m : MeasurableSpace Ω} {Z : Ω → ℝ}
+@@ -704,7 +705,7 @@ private lemma setIntegral_excursionProc_succ_le {Ω : Type*} {mΩ : MeasurableSp
+     have hlin1 := condExp_smul (μ := P) ((2 : ℝ) ^ p) g_dom (ℱ m)
+     have hlin2 := condExp_add (hInc_int m) (integrable_const (γ ^ p)) (ℱ m)
+     filter_upwards [hmono, hlin1, hlin2, hmom m] with ω h1 h2 h3 h4
+-    rw [h2, Pi.smul_apply, smul_eq_mul, show g_dom = _ from rfl, h3, Pi.add_apply,
++    rw [h2, Pi.smul_apply, h3, Pi.add_apply,
+       condExp_const hm_le] at h1
+     exact h1.trans (mul_le_mul_of_nonneg_left (by linarith) (Real.rpow_nonneg (by norm_num) p))
+   have hce_sq : P[fun ω' ↦ (d_tilde ω') ^ 2 | ℱ m] ≤ᵐ[P] fun _ ↦ 1 + θ_tilde := by
+@@ -954,7 +955,6 @@ theorem exists_uniform_rpow_moment_bound_of_neg_drift_of_integral_le
+         have hstay0 : ω ∈ stayAboveEvent B X 0 n := by
+           refine mem_stayAboveEvent_of_forall_gt fun j hj ↦ ?_
+           by_contra hnot
+-          push Not at hnot
+           have hmem : j ∈ S :=
+             Finset.mem_filter.mpr ⟨Finset.mem_range.mpr hj, by simpa using hnot⟩
+           rw [hS] at hmem
+@@ -1149,7 +1149,7 @@ private lemma integral_fairCoinBool (f : Bool → ℝ) :
+     ∫ b, f b ∂fairCoinBool = (f true + f false) / 2 := by
+   rw [fairCoinBool, integral_smul_measure,
+     integral_add_measure (integrable_dirac (by simp)) (integrable_dirac (by simp)),
+-    integral_dirac, integral_dirac, ENNReal.toReal_inv, ENNReal.toReal_ofNat, smul_eq_mul]
++    integral_dirac, integral_dirac, ENNReal.toReal_inv, ENNReal.toReal_ofNat]
+   ring
+ 
+ /-- Non-vacuity witness on `Bool`: exhibits a probability measure `P`, filtration `ℱ`, and
+diff --git a/PaperLib/Topology/Connected/CrookedWalk.lean b/PaperLib/Topology/Connected/CrookedWalk.lean
+index 30e479ae3..74c224c8a 100644
+--- a/PaperLib/Topology/Connected/CrookedWalk.lean
++++ b/PaperLib/Topology/Connected/CrookedWalk.lean
+@@ -311,7 +311,7 @@ lemma crookedWalk_step_le_one : ∀ (n : ℕ) ⦃k : ℕ⦄ (hk : k + 1 < (crook
+     have hAB := step_le_one_append hAne hBne hA hB hseamAB
+     have hABne : A ++ B ≠ [] := List.append_ne_nil_of_left_ne_nil hAne B
+     have hseamABC : Int.natAbs (((A ++ B).getLast hABne : ℤ) - C.head hCne) ≤ 1 := by
+-      rw [getLast_append_right hBne, hBlast, hChead, sub_self]; decide
++      rw [getLast_append_right hBne, hBlast, hChead]; decide
+     have hk' : k + 1 < (A ++ B ++ C).length := heq ▸ hk
+     rw [getElem_of_eq heq (by omega), getElem_of_eq heq hk]
+     exact step_le_one_append hABne hCne hAB hC hseamABC hk'
+@@ -440,9 +440,7 @@ private lemma isCrookedWalk3_map_add {w : List ℕ} (hw : IsCrookedWalk3 w) (c :
+   have hmap_j : (w.map (· + c))[j] = w[j'] + c := by simp [Fin.getElem_fin, j']
+   rw [hmap_i, hmap_j] at h3
+   have h3' : 3 ≤ Int.natAbs ((w[i'] : ℤ) - (w[j'] : ℤ)) := by
+-    have : ((w[i'] + c : ℕ) : ℤ) - ((w[j'] + c : ℕ) : ℤ) = (w[i'] : ℤ) - (w[j'] : ℤ) := by
+-      push_cast; ring
+-    rwa [this] at h3
++    omega
+   obtain ⟨r, s, hir, hrs, hsj, hr, hs⟩ := hw (i := i') (j := j') hij h3'
+   let r' : Fin (w.map (· + c)).length := ⟨r.1, by simp [List.length_map, r.isLt]⟩
+   let s' : Fin (w.map (· + c)).length := ⟨s.1, by simp [List.length_map, s.isLt]⟩
+@@ -1104,7 +1102,8 @@ lemma plInterp_grid {w : List ℕ} (hw_ne : w ≠ []) (hL : 2 ≤ w.length) (N :
+   · have hseg := plInterp_segment hw_ne hL N hjlt (t := (j : ℝ) / ((w.length - 1 : ℕ) : ℝ))
+       le_rfl (div_le_div_of_nonneg_right (by exact_mod_cast Nat.le_succ j) hLpos.le)
+     have hu0 : ((w.length - 1 : ℕ) : ℝ) * ((j : ℝ) / ((w.length - 1 : ℕ) : ℝ)) - j = 0 := by
+-      field_simp [hLpos.ne']; ring
++      field_simp
++      ring
+     rcases hseg with ⟨_, _, heq⟩; rw [hu0] at heq; simpa using heq
+   · have hjeq : j = w.length - 1 := by omega
+     subst hjeq
+@@ -1179,7 +1178,7 @@ lemma plWalkMap_one {w : List ℕ} {N : ℕ} (hw_ne : w ≠ []) (hL : 2 ≤ w.le
+   have hLpos : ((w.length - 1 : ℕ) : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
+   have h1 : ((1 : unitInterval) : ℝ) =
+       ((w.length - 1 : ℕ) : ℝ) / ((w.length - 1 : ℕ) : ℝ) := by
+-    change (1 : ℝ) = _; exact (div_self hLpos).symm
++    change (1 : ℝ) = _; field_simp
+   have hNpos : (N : ℝ) ≠ 0 := Nat.cast_ne_zero.mpr (by omega)
+   calc (plWalkMap w N hw_ne hL hN hbd 1 : ℝ)
+       = plInterp w N (((w.length - 1 : ℕ) : ℝ) / ((w.length - 1 : ℕ) : ℝ)) := by
+@@ -1187,7 +1186,7 @@ lemma plWalkMap_one {w : List ℕ} {N : ℕ} (hw_ne : w ≠ []) (hL : 2 ≤ w.le
+     _ = (w[w.length - 1]'(Nat.sub_lt (List.length_pos_of_ne_nil hw_ne) Nat.one_pos) : ℝ) / N :=
+           plInterp_grid hw_ne hL N le_rfl
+     _ = (N : ℝ) / N := by rw [hwlast]
+-    _ = ((1 : unitInterval) : ℝ) := by change (N : ℝ) / N = 1; exact div_self hNpos
++    _ = ((1 : unitInterval) : ℝ) := by change (N : ℝ) / N = 1; field_simp
+ 
+ /-- `plWalkMap` is surjective onto `unitInterval` whenever `w[0] = 0` and `w[w.length - 1] = N`. -/
+ theorem surjective_plWalkMap {w : List ℕ} {N : ℕ} (hw_ne : w ≠ []) (hL : 2 ≤ w.length)
