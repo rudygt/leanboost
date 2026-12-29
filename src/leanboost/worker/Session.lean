@@ -1526,7 +1526,8 @@ def goalKeysJson (ctx : ContextInfo) (mctx : MetavarContext) (goals : List MVarI
   cache.set st
   return Json.arr <| keys.toArray.map fun k => Json.mkObj <| [
     ("target", Json.str (toString k.target)), ("hyps", Json.str (toString k.hyps)),
-    ("identity", Json.bool k.identity)] ++ match k.hyp? with
+    ("identity", Json.bool k.identity)] ++ (if k.combos.isEmpty then [] else [("combos", toJson k.combos)]) ++
+    match k.hyp? with
       | some h => [("hyp", Json.str h.toString)]
       | none => []
 

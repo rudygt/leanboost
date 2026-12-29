@@ -6,15 +6,19 @@
 - `rule`:  the same for one rule of a `rw [...]`
 - `ring`:  the goal is an equation that arithmetic alone proves: `ring` in place of the rest of the block
 - `hyp`:   a hypothesis says the same as the goal: `linarith` or the like in place of the rest of the block
+- `combo`: the goal is a combination of equations in context: `linear_combination` in place of the rest of the block
+- `loop`:  some steps later the goals have the same keys again: delete the steps between
 - `blind`: a deletion picked at random among the steps no key suggests, to compare with
 
-Each edit is checked with leanboost and kept if the file still compiles without a new warning. The file on disk is
-never written: the result goes to `--out`.
+Each edit is tried with `try_many` at the goal of the step it is in: the rest of the block, with the edit, has to
+close the goal. Those that do are applied together, and kept if the file compiles without a new warning. Then the
+same again on the result. The file on disk is never written: the result goes to `--out`.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import random
 import re
@@ -27,9 +31,10 @@ from typing import Any
 from leanboost.fidelity import compare_interface, compare_profile
 from leanboost.local_engine import LocalForkEngine
 from leanboost.session import FileSessionPool
+from leanboost.toolchain import find_lean_sysroot
 
 Span = tuple[int, int, int, int]
-CLOSERS = {"ring": ["ring"], "hyp": ["linarith", "omega", "exact_mod_cast {h}", "simpa using {h}"]}
+CLOSERS = {"ring": ["ring", "field_simp", "field_simp\nring"], "hyp": ["linarith", "omega", "exact_mod_cast {h}", "simpa using {h}"]}
 
 
 @dataclass(frozen=True)
@@ -62,7 +67,8 @@ def goal_keys(goals: list[dict[str, Any]]) -> list[tuple[str, str]]:
     return [(g["target"], g["hyps"]) for g in goals]
 
 
-def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], blind: int, seed: int) -> list[Edit]:
+def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], blind: int, seed: int,
+            single: bool = False) -> list[Edit]:
     # A tactic after `<;>` or in a macro runs several times: it counts as algebra only if every run is.
     runs: dict[Span, list[dict[str, Any]]] = defaultdict(list)
     for s in report["steps"]:
@@ -104,6 +110,14 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
             i = j + 1
         if kind == "rule":
             continue
+        before_keys = [[goal_keys(s["before"]) for s in runs.get(sp, [])] for sp in spans]
+        for i in range(n):
+            if not flags[i] and before_keys[i]:
+                for j in range(n - 1, i + 1, -1):
+                    if before_keys[i] == before_keys[j]:
+                        group += 1
+                        edits.append(Edit("loop", items[i][0], items[j][0], "", src.text[items[i][0]:items[j][0]], group))
+                        break
         # The first steps of a block from which a closing tactic could finish, the longest rest first.
         tried = 0
         for i, sp in enumerate(spans):
@@ -111,16 +125,22 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
             if not before or any(len(g) != 1 for g in before):
                 continue
             old = src.text[items[i][0]:items[-1][1]]
+            # `omega` for `exact h` is a token less, but the proof is no simpler.
+            if i == n - 1 and not single and re.fullmatch(r"(exact|assumption|apply)\b\s*[\w'.✝]*", old):
+                continue
             goals = [g[0] for g in before]
             found = "ring" if all(g["identity"] for g in goals) else "hyp" if all(g.get("hyp") for g in goals) else ""
+            options = closers.get(found, [])
+            if not found and goals[0].get("combos") and all(g.get("combos") == goals[0]["combos"] for g in goals):
+                found, options = "combo", [f"linear_combination {c}" for c in goals[0]["combos"]]
             if not found:
                 continue
             hyp = goals[0].get("hyp") or ""
             group += 1
-            for c in closers[found]:
+            for c in options:
                 if "{h}" in c and ("✝" in hyp or not hyp):
                     continue
-                new = c.format(h=hyp)
+                new = c if found == "combo" else c.format(h=hyp).replace("\n", "\n" + " " * spans[i][1])
                 if tokens(new) < tokens(old):
                     edits.append(Edit(found, items[i][0], items[-1][1], new, old, group))
             tried += 1
@@ -140,53 +160,153 @@ def warnings(res: dict[str, Any]) -> Counter[str]:
     return Counter(d["message"] for d in res.get("diagnostics") or [] if d["severity"] == "warning")
 
 
+def dedent(text: str, col: int) -> str:
+    """`text`, which starts at column `col`, moved to column 0."""
+    first, *rest = text.split("\n")
+    return "\n".join([first, *(ln[min(col, len(ln) - len(ln.lstrip())):] for ln in rest)])
+
+
+def chunk_of(text: str, pos: int) -> tuple[int, int]:
+    """The top-level command around `pos`, roughly: from one line that starts in column 0 after a blank to the next."""
+    starts = [m.start() for m in re.finditer(r"(?m)(?<=\n\n)^\S", text)]
+    k = bisect.bisect_right(starts, pos)
+    return (starts[k - 1] if k else 0, starts[k] if k < len(starts) else len(text))
+
+
+@dataclass(frozen=True)
+class Probe:
+    """The rest of the innermost block from the step an edit is in, before and after the edit."""
+
+    line: int
+    col: int
+    old: str
+    new: str
+
+
+def probe_of(src: Source, blocks: list[list[tuple[int, int, int, int]]], e: Edit) -> Probe | None:
+    for spans in blocks:  # the smallest first
+        items = [(src.at(a, b), src.at(c, d)) for a, b, c, d in spans]
+        if items[0][0] <= e.start and e.end <= items[-1][1]:
+            i = next(i for i, it in enumerate(items) if it[1] >= e.start)
+            start, end = items[i][0], items[-1][1]
+            if e.start < start:
+                return None
+            new = src.text[start:e.start] + e.text + src.text[e.end:end]
+            col = spans[i][1]
+            return Probe(spans[i][0], col, dedent(src.text[start:end], col), dedent(new, col))
+    return None
+
+
+def probe(pool: FileSessionPool, file: Path, src: Source, report: dict[str, Any], edits: list[Edit],
+          args: argparse.Namespace, deadline: float) -> list[tuple[Edit, str, float]]:
+    """For each edit, whether the block still closes its goal with it (`ok`, `no`, or why it is not known), and the
+    time it takes in proportion to the time the block took."""
+    blocks = [[tuple(x) for x in lst["items"]] for lst in report["lists"] if lst["kind"] == "tactics" and lst["items"]]
+    blocks.sort(key=lambda sp: src.at(*sp[-1][2:]) - src.at(*sp[0][:2]))
+    places: dict[tuple[int, int, str], list[tuple[Edit, str]]] = defaultdict(list)
+    out: list[tuple[Edit, str, float]] = []
+    for e in edits:
+        if (p := probe_of(src, blocks, e)) is None:
+            out.append((e, "no place", 0))
+        else:
+            places[p.line, p.col, p.old].append((e, p.new))
+    for (line, col, old), group in sorted(places.items()):
+        if time.monotonic() > deadline:
+            out += [(e, "no time", 0) for e, _ in group]
+            continue
+        tactics = [old, *dict.fromkeys(new for _, new in group)]
+        res = pool.try_many(file, line, tactics, col=col, text=src.text, timeout=args.try_timeout, stop_on_proved=False,
+                            max_parallel=args.parallel)
+        by = {r.get("tactic"): r for r in res.get("results") or []}
+
+        def proved(t: str, by: dict[Any, dict[str, Any]] = by) -> bool:
+            return by.get(t, {}).get("proof_status") == "Completed" or by.get(t, {}).get("status") == "proved"
+
+        base_ms = by.get(old, {}).get("elab_ms") or 0
+        for e, new in group:
+            ms = by.get(new, {}).get("elab_ms") or 0
+            verdict = "ok" if proved(new) else "no" if proved(old) else "original fails here"
+            out.append((e, verdict, ms / (base_ms + 200)))  # not to call 20 ms instead of 2 ms slow
+    return out
+
+
+def works(pool: FileSessionPool, file: Path, text: str, base_warn: Counter[str], args: argparse.Namespace) -> list[int]:
+    """The lines with errors or new warnings."""
+    res = pool.check(file, text=text, timeout=args.timeout)
+    diags = res.get("diagnostics") or []
+    bad = [d.get("line") or 1 for d in diags if d["severity"] == "error"]
+    if warnings(res) - base_warn:
+        bad += [d.get("line") or 1 for d in diags if d["severity"] == "warning" and d["message"] not in base_warn]
+    return bad if bad or res.get("ok") else [1]
+
+
 def run(pool: FileSessionPool, file: Path, text: str, args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.monotonic()
-    report = pool.steps(file, text=text, timeout=args.timeout)
-    if not report.get("ok"):
-        return {"ok": False, "error": report.get("error") or report.get("diagnostics")}
-    src = Source(text)
-    closers = {k: v for k, v in CLOSERS.items()}
-    edits = suggest(src, report, closers, args.blind, args.seed)
-    out: dict[str, Any] = {
-        "steps": len(report["steps"]), "key_ms": report["key_ms"], "steps_s": round(time.monotonic() - t0, 1),
-        "suggested": Counter(e.kind for e in edits), "results": [],
-    }
-    base = pool.check(file, text=text, timeout=args.timeout)
-    base_warn = warnings(base)
-    taken: list[Edit] = []
-    done: set[int] = set()
-    stats: dict[str, Counter[str]] = defaultdict(Counter)
-    # The largest edit first, so that a small one inside it does not rule it out.
-    for e in sorted(edits, key=lambda e: (e.start - e.end, e.start, tokens(e.text))):
-        if e.group in done or any(t.start < e.end and e.start < t.end for t in taken):
-            continue
-        if time.monotonic() - t0 > args.budget:
-            out["stopped"] = "time budget"
-            break
-        cand = apply(text, [*taken, e])
+    deadline = t0 + args.budget
+    original = text
+    out: dict[str, Any] = {"rounds": [], "results": [], "suggested": Counter(), "key_ms": 0.0, "steps": 0}
+    base_warn = warnings(pool.check(file, text=text, timeout=args.timeout))
+    tried: set[tuple[str, int, int, str]] = set()  # in a command that did not change since, an edit fails again
+    for number in range(args.rounds):
         t1 = time.monotonic()
-        res = pool.check(file, text=cand, timeout=args.timeout)
-        ok = bool(res.get("ok")) and not res.get("has_errors") and not (warnings(res) - base_warn)
-        stats[e.kind]["ok" if ok else "no"] += 1
-        out["results"].append({"kind": e.kind, "ok": ok, "start": e.start, "line": text.count("\n", 0, e.start) + 1,
-                               "old": e.what[:400], "new": e.text, "s": round(time.monotonic() - t1, 2)})
-        if ok and e.kind != "blind":
-            done.add(e.group)
-            taken.append(e)
-    out["stats"] = {k: dict(v) for k, v in stats.items()}
+        report = pool.steps(file, text=text, timeout=args.timeout)
+        if not report.get("ok"):
+            return {"ok": False, "error": report.get("error") or report.get("diagnostics")}
+        src = Source(text)
+        out["key_ms"] += report["key_ms"]
+        out["steps"] = out["steps"] or len(report["steps"])
+        edits = []
+        for e in suggest(src, report, CLOSERS, 0 if number else args.blind, args.seed, args.single):
+            a, b = chunk_of(text, e.start)
+            key = (text[a:b], e.start - a, e.end - a, e.text)
+            if key not in tried:
+                tried.add(key)
+                edits.append(e)
+        out["suggested"].update(e.kind for e in edits)
+        t2 = time.monotonic()
+        verdicts = probe(pool, file, src, report, edits, args, deadline)
+        t3 = time.monotonic()
+        taken: list[Edit] = []
+        for e, verdict, ratio in sorted(verdicts, key=lambda v: (v[0].start - v[0].end, v[0].start, tokens(v[0].text), v[2])):
+            slow = ratio > args.max_slowdown
+            if verdict == "ok" and e.kind != "blind" and not slow and not any(
+                    t.group == e.group or (t.start < e.end and e.start < t.end) for t in taken):
+                taken.append(e)
+        # Together they can fail where each works alone: then drop those in the commands with errors, and try them singly.
+        dropped: list[Edit] = []
+        new = apply(text, taken)
+        while taken and (bad := works(pool, file, new, base_warn, args)):
+            at = [chunk_of(new, Source(new).at(ln, 0)) for ln in bad]
+            heads = {new[a:b].split("\n", 1)[0] for a, b in at}
+            out_now = [e for e in taken if text[slice(*chunk_of(text, e.start))].split("\n", 1)[0] in heads] or taken
+            dropped += out_now
+            taken = [e for e in taken if e not in out_now]
+            new = apply(text, taken)
+        for e in dropped:
+            if time.monotonic() > deadline + 120:
+                break
+            if not works(pool, file, apply(text, [*taken, e]), base_warn, args):
+                taken.append(e)
+        kept = set(taken)
+        for e, verdict, ratio in verdicts:
+            out["results"].append({"round": number, "kind": e.kind, "verdict": verdict, "kept": e in kept,
+                                   "slowdown": round(ratio, 2), "line": text.count("\n", 0, e.start) + 1,
+                                   "old": e.what[:400], "new": e.text})
+        out["rounds"].append({"suggested": len(edits), "worked": sum(v == "ok" for _, v, _ in verdicts),
+                              "kept": len(taken), "steps_s": round(t2 - t1, 1), "probe_s": round(t3 - t2, 1),
+                              "check_s": round(time.monotonic() - t3, 1)})
+        text = apply(text, taken)
+        if not taken or time.monotonic() > deadline:
+            break
     out["loop_s"] = round(time.monotonic() - t0, 1)
-    current = apply(text, taken)
-    if taken:
-        reports = [(pool.interface(file, text=t, timeout=args.timeout), pool.profile(file, text=t, fresh=True,
-                                                                                    timeout=args.timeout))
-                   for t in (text, current)]
-        out["fidelity"] = compare_interface(reports[0][0], reports[1][0], strict_binder_names=True,
-                                            forbid_added_public=True)
-        diff = compare_profile(reports[0][1], reports[1][1])
-        out["profile"] = {k: v for k, v in diff.items() if k != "decl_deltas"}
-    out["ok"] = True
-    return {**out, "text": current}
+    if any(r["verdict"] == "no time" for r in out["results"]):
+        out["stopped"] = "time budget"
+    if text != original:
+        a, b = [(pool.interface(file, text=t, timeout=args.timeout),
+                 pool.profile(file, text=t, fresh=True, timeout=args.timeout)) for t in (original, text)]
+        out["fidelity"] = compare_interface(a[0], b[0], strict_binder_names=True, forbid_added_public=True)
+        out["profile"] = {k: v for k, v in compare_profile(a[1], b[1]).items() if k != "decl_deltas"}
+    return {**out, "ok": True, "text": text}
 
 
 def main() -> None:
@@ -194,14 +314,25 @@ def main() -> None:
     ap.add_argument("files", nargs="+")
     ap.add_argument("--root", type=Path, default=Path())
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--lean-path", help="compiled libraries, for a folder without a Lake build")
+    ap.add_argument("--single", action="store_true", help="also replace a lone `exact h`, which only saves a token")
     ap.add_argument("--blind", type=int, default=0, help="how many random deletions to try as well")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--budget", type=float, default=1800, help="seconds per file")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--parallel", type=int, default=2)
+    ap.add_argument("--try-timeout", type=float, default=20, help="seconds per edit")
+    ap.add_argument("--max-slowdown", type=float, default=1e9, help="drop an edit that takes this many times longer")
     args = ap.parse_args()
     root = args.root.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     pool = FileSessionPool(root=root, max_open=1, engine=LocalForkEngine())
+    if args.lean_path:
+        found = (find_lean_sysroot(root), tuple(args.lean_path.split(":")))
+        pool._resolve_context = lambda imports: found  # type: ignore[method-assign]
+        # Else the pool finds no Lake build here and starts one, of Mathlib too.
+        pool._restoring_imports = lambda p, run, timeout, **_: run(False)  # type: ignore[method-assign]
     try:
         for name in args.files:
             file = root / name
@@ -211,7 +342,7 @@ def main() -> None:
                 (args.out / f"{stem}.lean").write_text(res.pop("text"), encoding="utf-8")
             (args.out / f"{stem}.json").write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
             p = res.get("profile") or {}
-            print(name, res.get("suggested") and dict(res["suggested"]), res.get("stats"),
+            print(name, res.get("suggested") and dict(res["suggested"]), res.get("rounds"),
                   {k: p.get(k) for k in ("delta_tactics", "delta_tokens", "delta_lines", "delta_heartbeats")},
                   "fidelity", sorted({f"{v['kind']}: {v['detail']}" for v in (res.get("fidelity") or {}).get("violations", [])})
                   or "ok", f"{res.get('loop_s')} s", res.get("error") or "",

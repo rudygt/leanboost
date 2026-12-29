@@ -187,6 +187,73 @@ structure GoalKey where
   identity : Bool
   /-- A hypothesis that says the same as the target. -/
   hyp?   : Option Name
+  /-- Terms `e` for `linear_combination e`, the simplest first. -/
+  combos : Array String := #[]
+
+/-- The two sides of an equation in a commutative ring, and the ring. -/
+def ringEq? (type : Expr) : M (Option (Expr × Nat)) := do
+  let (``Eq, #[α, a, b]) := type.consumeMData.getAppFnArgs | return none
+  unless (← kindOf α).ring do return none
+  return some (α, ((← value false #[] a) + (prime - (← value false #[] b))) % prime)
+
+/-- Subterms of `e` of type `α`, without bound variables, that can be coefficients. -/
+partial def coefficients (α : Expr) (e : Expr) (seen : ExprStructMap Unit) (out : Array Expr) :
+    MetaM (ExprStructMap Unit × Array Expr) := do
+  if out.size ≥ 60 || seen.contains (ExprStructEq.mk e) then return (seen, out)
+  let mut seen := seen.insert (ExprStructEq.mk e) ()
+  let mut out := out
+  if e.isApp || e.isFVar then
+    unless e.hasLooseBVars || (lit? e).isSome do
+      if ← (try return (← inferType e) == α catch _ => return false) then out := out.push e
+  for a in e.getAppArgs do
+    if a.isApp || a.isFVar then (seen, out) ← coefficients α a seen out
+  return (seen, out)
+
+/-- Ways to write the target equation as a combination of one or two hypotheses, each times a small coefficient:
+`a - b = c * (x - y) + c' * (x' - y')` holds for the values too, so arithmetic on them finds the coefficients. -/
+def combinations (target : Expr) : M (Array String) := do
+  let some (α, d) ← ringEq? target | return #[]
+  if d == 0 then return #[]
+  let mut eqs : Array (Expr × Nat × Nat) := #[]
+  let mut terms : ExprStructMap Unit × Array Expr := ← coefficients α target {} #[]
+  for h in (← getLCtx).decls.toArray.reverse.filterMap id do
+    if h.isImplementationDetail || h.userName.hasMacroScopes || eqs.size ≥ 12 then continue
+    let type ← instantiateMVars h.type
+    if let some (β, v) ← ringEq? type then
+      if β == α && v != 0 then
+        eqs := eqs.push (h.toExpr, v, powMod prime v (prime - 2))
+        terms ← coefficients α type terms.1 terms.2
+  if eqs.isEmpty then return #[]
+  let field := (← kindOf α).field
+  -- By value: how to write the coefficient, none for 1.
+  let mut coefs : Array (Nat × String) := #[(1, ""), (prime - 1, "-"), (2, "2 * "), (prime - 2, "-2 * ")]
+  if field then
+    coefs := coefs ++ #[(powMod prime 2 (prime - 2), "1 / 2 * "), (prime - powMod prime 2 (prime - 2), "-1 / 2 * ")]
+  for t in terms.2 do
+    let v ← value false #[] t
+    if v == 0 then continue
+    let s := toString (← ppExpr t)
+    if s.contains '✝' || s.contains '\n' || s.contains '⋯' || s.length > 60 then continue
+    coefs := coefs ++ #[(v, s!"({s}) * "), (prime - v, s!"-({s}) * ")]
+    if field then
+      let i := powMod prime v (prime - 2)
+      coefs := coefs ++ #[(i, s!"({s})⁻¹ * "), (prime - i, s!"-({s})⁻¹ * ")]
+  let mut table : Std.HashMap Nat String := {}
+  for (v, s) in coefs do
+    if !table.contains v then table := table.insert v s
+  let mut out : Array String := #[]
+  for (h, _, inv) in eqs do
+    if let some c := table[d * inv % prime]? then out := out.push s!"{c}{← ppExpr h}"
+  if out.isEmpty then
+    for i in [0:eqs.size] do
+      let (h, v, _) := eqs[i]!
+      for (c, s) in coefs do
+        let rest := (d + (prime - c * v % prime)) % prime
+        for j in [i+1:eqs.size] do
+          let (h', _, inv) := eqs[j]!
+          if let some c' := table[rest * inv % prime]? then
+            out := out.push s!"{s}{← ppExpr h} + {c'}{← ppExpr h'}"
+  return (out.qsort (·.length < ·.length)).extract 0 3
 
 def goalKey (g : MVarId) : M GoalKey := g.withContext do
   let target ← instantiateMVars (← g.getType)
@@ -209,6 +276,7 @@ def goalKey (g : MVarId) : M GoalKey := g.withContext do
       let kind ← kindOf α
       if kind.semiring then pure ((← value false #[] a) == (← value false #[] b)) else pure false
     | _ => pure false
-  return { target := t, hyps, identity, hyp? }
+  let combos ← if identity || hyp?.isSome then pure #[] else combinations target
+  return { target := t, hyps, identity, hyp?, combos }
 
 end AlgebraKey
