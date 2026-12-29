@@ -12,6 +12,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from leanboost.places import describe
@@ -1291,6 +1292,51 @@ class TestFileSession(unittest.TestCase):
             self.assertEqual(rc_t, 0)
         finally:
             stop_daemon(sdir)
+
+    def test_steps_after_an_edit_are_those_of_a_fresh_session(self) -> None:
+        f = self.tmp / "Steps.lean"
+        one = "theorem a (x y : Int) (h : x < y) : y > x := by\n  have g := h\n  exact g\n"
+        two = ("theorem b (x y : Nat) : x + y < y + x + 1 := by\n  rw [Nat.add_comm x y,\n    Nat.add_comm y x]\n"
+               "  omega\n")
+        three = "def c (n : Nat) (h : n = n) : Nat := by\n  have := h\n  exact n\n"
+        last = "theorem d (x : Nat) : x + 0 = x := by\n  simp\n"
+        texts = {
+            "first": "\n".join([one, two, three, last]),
+            "a longer proof": "\n".join([one.replace("  exact g", "  have k := g\n\n  exact k"), two, three, last]),
+            "a new command": "\n".join([one, "-- A comment\ntheorem n : True := by\n  trivial\n", two, three, last]),
+            "an error": "\n".join([one, two.replace("omega", "exact rfl"), three, last]),
+        }
+
+        def seen(r: dict[str, Any]) -> tuple[Any, ...]:
+            # Lean numbers the variables anew in each session, so keys only compare within a command.
+            steps = [{"span": s["span"], "kind": s["kind"], "same": s["before"] == s["after"],
+                      "goals": [[(g["prop"], g["identity"], g.get("hyp")) for g in s[k]] for k in ("before", "after")]}
+                     for s in r["steps"]]
+            return (r["ok"], steps, r["lists"], r["failed_steps"],
+                    [(d["line"], d["severity"], d["message"]) for d in r["diagnostics"]])
+
+        warm = {}
+        for name, text in texts.items():
+            r = self.pool.steps(f, text=text)
+            self.assertEqual(r["elaborated_again"], 0, name)
+            warm[name] = seen(r)
+        checked = self.tmp / "Checked.lean"
+        for name, text in texts.items():
+            with self.subTest(name):
+                fresh = FileSessionPool()
+                self.addCleanup(fresh.close)
+                # Commands of a check before the first request have no steps yet.
+                self.assertIn("diagnostics", fresh.check(checked, text=text))
+                r = fresh.steps(checked, text=text)
+                self.assertGreater(r["elaborated_again"], 0)
+                self.assertEqual(seen(r), warm[name])
+        ok, steps, *_ = warm["first"]
+        self.assertTrue(ok)
+        lines = texts["first"].split("\n")
+        at = {lines[s["span"][0] - 1][s["span"][1]:]: s for s in steps}
+        self.assertFalse(at["have := h"]["goals"][0][0][0])
+        self.assertTrue(at["omega"]["goals"][0][0][0])
+        self.assertIn("exact n", at)
 
 
 class TestHeaderInfo(unittest.TestCase):

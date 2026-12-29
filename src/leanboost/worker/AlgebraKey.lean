@@ -181,6 +181,8 @@ end
 /-- A goal as keys. -/
 structure GoalKey where
   target : Nat
+  /-- Whether the goal is a proposition. In a definition, a tactic that also closes the goal can change its value. -/
+  prop   : Bool
   /-- Of the hypotheses together, whatever their order. -/
   hyps   : Nat
   /-- The target is an equation whose two sides are the same by arithmetic alone. -/
@@ -258,13 +260,14 @@ def combinations (target : Expr) : M (Array String) := do
 def goalKey (g : MVarId) : M GoalKey := g.withContext do
   let target ← instantiateMVars (← g.getType)
   let t ← value false #[] target
+  let prop ← try isProp target catch _ => pure false
   let mut hyps := 0
   let mut hyp? : Option Name := none
   for d in ← getLCtx do
     if d.isImplementationDetail then continue
     let type ← instantiateMVars d.type
     let k ← value false #[] type
-    if k == t && !type.isSort then hyp? := some d.userName
+    if k == t && prop then hyp? := some d.userName
     let val ← match d.value? with
       | some x => value false #[] (← instantiateMVars x)
       | none => pure 0
@@ -277,6 +280,6 @@ def goalKey (g : MVarId) : M GoalKey := g.withContext do
       if kind.semiring then pure ((← value false #[] a) == (← value false #[] b)) else pure false
     | _ => pure false
   let combos ← if identity || hyp?.isSome then pure #[] else combinations target
-  return { target := t, hyps, identity, hyp?, combos }
+  return { target := t, prop, hyps, identity, hyp?, combos }
 
 end AlgebraKey

@@ -73,7 +73,9 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
     runs: dict[Span, list[dict[str, Any]]] = defaultdict(list)
     for s in report["steps"]:
         runs[tuple(s["span"])].append(s)
-    same = {span: all(goal_keys(s["before"]) == goal_keys(s["after"]) for s in ss) for span, ss in runs.items()}
+    # Not in definitions, where another proof is another value.
+    same = {span: all(goal_keys(s["before"]) == goal_keys(s["after"]) and all(g["prop"] for g in s["before"]) for s in ss)
+            for span, ss in runs.items()}
     edits: list[Edit] = []
     others: list[Edit] = []
     group = 0
@@ -112,7 +114,7 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
             continue
         before_keys = [[goal_keys(s["before"]) for s in runs.get(sp, [])] for sp in spans]
         for i in range(n):
-            if not flags[i] and before_keys[i]:
+            if not flags[i] and before_keys[i] and all(g["prop"] for s in runs[spans[i]] for g in s["before"]):
                 for j in range(n - 1, i + 1, -1):
                     if before_keys[i] == before_keys[j]:
                         group += 1
@@ -122,7 +124,7 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
         tried = 0
         for i, sp in enumerate(spans):
             before = [s["before"] for s in runs.get(sp, [])]
-            if not before or any(len(g) != 1 for g in before):
+            if not before or any(len(g) != 1 or not g[0]["prop"] for g in before):
                 continue
             old = src.text[items[i][0]:items[-1][1]]
             # `omega` for `exact h` is a token less, but the proof is no simpler.
@@ -154,10 +156,6 @@ def apply(text: str, edits: list[Edit]) -> str:
     for e in sorted(edits, key=lambda e: -e.start):
         text = text[:e.start] + e.text + text[e.end:]
     return text
-
-
-def warnings(res: dict[str, Any]) -> Counter[str]:
-    return Counter(d["message"] for d in res.get("diagnostics") or [] if d["severity"] == "warning")
 
 
 def dedent(text: str, col: int) -> str:
@@ -201,6 +199,7 @@ def probe(pool: FileSessionPool, file: Path, src: Source, report: dict[str, Any]
           args: argparse.Namespace, deadline: float) -> list[tuple[Edit, str, float]]:
     """For each edit, whether the block still closes its goal with it (`ok`, `no`, or why it is not known), and the
     time it takes in proportion to the time the block took."""
+    commands = pool.profile(file, text=src.text, timeout=args.timeout).get("commands") or []
     blocks = [[tuple(x) for x in lst["items"]] for lst in report["lists"] if lst["kind"] == "tactics" and lst["items"]]
     blocks.sort(key=lambda sp: src.at(*sp[-1][2:]) - src.at(*sp[0][:2]))
     places: dict[tuple[int, int, str], list[tuple[Edit, str]]] = defaultdict(list)
@@ -214,30 +213,36 @@ def probe(pool: FileSessionPool, file: Path, src: Source, report: dict[str, Any]
         if time.monotonic() > deadline:
             out += [(e, "no time", 0) for e, _ in group]
             continue
-        tactics = [old, *dict.fromkeys(new for _, new in group)]
-        res = pool.try_many(file, line, tactics, col=col, text=src.text, timeout=args.try_timeout, stop_on_proved=False,
-                            max_parallel=args.parallel)
-        by = {r.get("tactic"): r for r in res.get("results") or []}
+        def attempt(tactics: list[str], limit: float) -> dict[Any, dict[str, Any]]:
+            res = pool.try_many(file, line, tactics, col=col, text=src.text, timeout=limit, stop_on_proved=False,
+                                max_parallel=args.parallel)
+            return {r.get("tactic"): r for r in res.get("results") or []}
 
-        def proved(t: str, by: dict[Any, dict[str, Any]] = by) -> bool:
-            return by.get(t, {}).get("proof_status") == "Completed" or by.get(t, {}).get("status") == "proved"
+        def proved(r: dict[str, Any] | None) -> bool:
+            return bool(r) and (r.get("proof_status") == "Completed" or r.get("status") == "proved")
 
-        base_ms = by.get(old, {}).get("elab_ms") or 0
+        # The block as it is goes along with the first edits: if it cannot be tried here, nor can an edit. An edit gets
+        # the time of the whole command, with room, and once the block's own time is known, that.
+        whole = next((c["elab_ms"] for c in commands if c["start_line"] <= line <= c["end_line"]), 1000 * args.try_timeout)
+        news = list(dict.fromkeys(new for _, new in group))
+        now = max(1, args.parallel - 1)
+        by = attempt([old, *news[:now]], min(args.try_timeout, 2 + 3 * whole / 1000))
+        base = by.get(old)
+        if not proved(base):
+            out += [(e, "original fails here", 0) for e, _ in group]
+            continue
+        base_ms = (base or {}).get("elab_ms") or 0
+        if news[now:]:
+            by |= attempt(news[now:], min(args.try_timeout, 1 + 2 * base_ms / 1000))
         for e, new in group:
             ms = by.get(new, {}).get("elab_ms") or 0
-            verdict = "ok" if proved(new) else "no" if proved(old) else "original fails here"
+            verdict = "ok" if proved(by.get(new)) else "no"
             out.append((e, verdict, ms / (base_ms + 200)))  # not to call 20 ms instead of 2 ms slow
     return out
 
 
-def works(pool: FileSessionPool, file: Path, text: str, base_warn: Counter[str], args: argparse.Namespace) -> list[int]:
-    """The lines with errors or new warnings."""
-    res = pool.check(file, text=text, timeout=args.timeout)
-    diags = res.get("diagnostics") or []
-    bad = [d.get("line") or 1 for d in diags if d["severity"] == "error"]
-    if warnings(res) - base_warn:
-        bad += [d.get("line") or 1 for d in diags if d["severity"] == "warning" and d["message"] not in base_warn]
-    return bad if bad or res.get("ok") else [1]
+def problems(res: dict[str, Any]) -> Counter[str]:
+    return Counter(d["message"] for d in res.get("diagnostics") or [] if d["severity"] in ("error", "warning"))
 
 
 def run(pool: FileSessionPool, file: Path, text: str, args: argparse.Namespace) -> dict[str, Any]:
@@ -245,13 +250,19 @@ def run(pool: FileSessionPool, file: Path, text: str, args: argparse.Namespace) 
     deadline = t0 + args.budget
     original = text
     out: dict[str, Any] = {"rounds": [], "results": [], "suggested": Counter(), "key_ms": 0.0, "steps": 0}
-    base_warn = warnings(pool.check(file, text=text, timeout=args.timeout))
+    # The first request elaborates the file; everything after it reuses that, command by command.
+    report = pool.steps(file, text=text, timeout=args.timeout)
+    if "steps" not in report:
+        return {"ok": False, "error": report.get("error") or report.get("diagnostics")}
+    known = problems(report)
+    out["baseline_errors"] = sum(d["severity"] == "error" for d in report["diagnostics"])
+    before = (pool.interface(file, text=text, timeout=args.timeout), pool.profile(file, text=text, timeout=args.timeout))
+    out["load_s"] = round(time.monotonic() - t0, 1)
     tried: set[tuple[str, int, int, str]] = set()  # in a command that did not change since, an edit fails again
     for number in range(args.rounds):
         t1 = time.monotonic()
-        report = pool.steps(file, text=text, timeout=args.timeout)
-        if not report.get("ok"):
-            return {"ok": False, "error": report.get("error") or report.get("diagnostics")}
+        if number:
+            report = pool.steps(file, text=text, timeout=args.timeout)
         src = Source(text)
         out["key_ms"] += report["key_ms"]
         out["steps"] = out["steps"] or len(report["steps"])
@@ -266,27 +277,29 @@ def run(pool: FileSessionPool, file: Path, text: str, args: argparse.Namespace) 
         t2 = time.monotonic()
         verdicts = probe(pool, file, src, report, edits, args, deadline)
         t3 = time.monotonic()
-        taken: list[Edit] = []
+        chosen: list[Edit] = []
         for e, verdict, ratio in sorted(verdicts, key=lambda v: (v[0].start - v[0].end, v[0].start, tokens(v[0].text), v[2])):
             slow = ratio > args.max_slowdown
             if verdict == "ok" and e.kind != "blind" and not slow and not any(
-                    t.group == e.group or (t.start < e.end and e.start < t.end) for t in taken):
-                taken.append(e)
-        # Together they can fail where each works alone: then drop those in the commands with errors, and try them singly.
-        dropped: list[Edit] = []
-        new = apply(text, taken)
-        while taken and (bad := works(pool, file, new, base_warn, args)):
-            at = [chunk_of(new, Source(new).at(ln, 0)) for ln in bad]
-            heads = {new[a:b].split("\n", 1)[0] for a, b in at}
-            out_now = [e for e in taken if text[slice(*chunk_of(text, e.start))].split("\n", 1)[0] in heads] or taken
-            dropped += out_now
-            taken = [e for e in taken if e not in out_now]
-            new = apply(text, taken)
-        for e in dropped:
-            if time.monotonic() > deadline + 120:
-                break
-            if not works(pool, file, apply(text, [*taken, e]), base_warn, args):
-                taken.append(e)
+                    t.group == e.group or (t.start < e.end and e.start < t.end) for t in chosen):
+                chosen.append(e)
+
+        def fine(edits: list[Edit], src: str = text) -> bool:
+            return not problems(pool.check(file, text=apply(src, edits), timeout=args.timeout)) - known
+
+        # One command at a time: leanboost elaborates that one and keeps the rest. Together edits can fail where each
+        # works alone; then one after another.
+        taken: list[Edit] = []
+        commands: dict[int, list[Edit]] = defaultdict(list)
+        for e in chosen:
+            commands[chunk_of(text, e.start)[0]].append(e)
+        for _, group in sorted(commands.items()):
+            if fine([*taken, *group]):
+                taken += group
+            elif len(group) > 1:
+                for e in group:
+                    if fine([*taken, e]):
+                        taken.append(e)
         kept = set(taken)
         for e, verdict, ratio in verdicts:
             out["results"].append({"round": number, "kind": e.kind, "verdict": verdict, "kept": e in kept,
@@ -298,14 +311,14 @@ def run(pool: FileSessionPool, file: Path, text: str, args: argparse.Namespace) 
         text = apply(text, taken)
         if not taken or time.monotonic() > deadline:
             break
-    out["loop_s"] = round(time.monotonic() - t0, 1)
     if any(r["verdict"] == "no time" for r in out["results"]):
         out["stopped"] = "time budget"
     if text != original:
-        a, b = [(pool.interface(file, text=t, timeout=args.timeout),
-                 pool.profile(file, text=t, fresh=True, timeout=args.timeout)) for t in (original, text)]
-        out["fidelity"] = compare_interface(a[0], b[0], strict_binder_names=True, forbid_added_public=True)
-        out["profile"] = {k: v for k, v in compare_profile(a[1], b[1]).items() if k != "decl_deltas"}
+        after = (pool.interface(file, text=text, timeout=args.timeout), pool.profile(file, text=text, timeout=args.timeout))
+        out["fidelity"] = compare_interface(before[0], after[0], strict_binder_names=True, forbid_added_public=True)
+        out["profile"] = {k: v for k, v in compare_profile(before[1], after[1]).items() if k != "decl_deltas"}
+        out["final_problems"] = sum((problems(after[1]) - known).values())
+    out["loop_s"] = round(time.monotonic() - t0, 1)
     return {**out, "ok": True, "text": text}
 
 

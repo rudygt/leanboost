@@ -986,7 +986,11 @@ class FileSessionPool:
         )
 
     def steps(self, file_path: Path, *, timeout: float = 300.0, text: str | None = None) -> dict[str, Any]:
-        """Every tactic step with the `AlgebraKey` keys of its goals before and after. Elaborates the whole file."""
+        """Every tactic step with the `AlgebraKey` keys of its goals before and after.
+
+        From the first such request on, the worker keeps the steps of each command it elaborates, so after an edit only
+        the changed commands are elaborated again.
+        """
         p = file_path.resolve()
         payload: dict[str, Any] = {"op": "steps", "file_path": str(p)}
         if text is not None:

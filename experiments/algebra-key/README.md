@@ -23,6 +23,11 @@ google-deepmind/formal-papers at `7308d77`, Lean 4.36.0. Tactic steps removed:
 The edits are in `paperlib.patch`. All six results pass `fidelity`, and compile with `lake lean` without errors, warnings
 or `sorry`. Heartbeats went up by about 0.5% in all. The run took 20 minutes of work, almost all of it Lean's.
 
+The first request elaborates the file once, and the session keeps the keys of every command. After an edit only the
+changed commands are read again, and the comparison at the end reuses what is there. On `CrookedWalk`, side by side on
+the same machine, this took 111 s against 139 s before, with the same result. Definitions are left alone: a tactic that
+also closes the goal can change their value.
+
 | Suggested by | Tried | Worked |
 |---|---|---|
 | a goal that is a combination of equations in context (`linear_combination`) | 15 | 11 |
