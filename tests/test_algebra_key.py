@@ -66,6 +66,39 @@ class TestAlgebraKey(unittest.TestCase):
             ("x = 0 ^ n", "x = 0 ^ m"),
         ], False)
 
+    def test_the_order_of_variables_and_hypotheses(self) -> None:
+        self.check([
+            ("∀ p q : Int, p - q = 5", "∀ q p : Int, p - q = 5"),
+            ("∀ p q : Int, 0 < p → 1 < q → 2 < p * q", "∀ q p : Int, 1 < q → 0 < p → 2 < q * p"),
+            ("∀ p : Int, 0 < p → ∀ q : Int, 1 < q → p < q * a", "∀ q r : Int, 1 < r → 0 < q → q < a * r"),
+            # Variables with the same part.
+            ("∀ p q r s : Int, p * q + r * s = 0 → p = r", "∀ s r q p : Int, q * p + s * r = 0 → r = p"),
+            # A type that depends on another variable.
+            ("∀ (i j : Nat) (u : Fin i) (v : Fin j), u.1 < v.1 → i ≤ j",
+             "∀ (j : Nat) (v : Fin j) (i : Nat) (u : Fin i), u.1 < v.1 → i ≤ j"),
+            # Inside a hypothesis, and functions.
+            ("∀ p q : Int, (∀ r s : Int, r - s = p) → q = 0", "∀ q p : Int, (∀ s r : Int, r - s = p) → q = 0"),
+            ("∀ (f : (Nat → Nat) → Nat) (i j : Nat), f (fun t => t + i) = 1 → f (fun t => t * j) = 2 → i = j",
+             "∀ (j i : Nat) (f : (Nat → Nat) → Nat), f (fun t => t * j) = 2 → f (fun t => t + i) = 1 → i = j"),
+        ], True)
+        self.check([
+            ("∀ p q : Int, 0 < p → p < q", "∀ p q : Int, 0 < q → p < q"),
+            ("∀ p q : Int, p ≤ q ∨ q ≤ p", "∀ p q : Int, p ≤ p ∨ q ≤ q"),
+            ("∀ p : Int, ∃ t : Int, (∀ q : Int, q ≤ p) → t = 0", "∀ p : Int, ∃ t : Int, (∀ q : Int, q ≤ q) → t = 0"),
+            ("∀ (f : Int → Int → Int) (p q : Int), 0 < p → f p q = 0",
+             "∀ (f : Int → Int → Int) (p q : Int), 0 < p → f q p = 0"),
+            ("∀ (f : Int → Int → Int) (p q r s : Int), f p q + f q r + f r s + f s p = 0",
+             "∀ (f : Int → Int → Int) (p q r s : Int), f p q + f q p + f r s + f s r = 0"),
+        ], False)
+
+    def test_a_statement_with_many_variables_of_one_type(self) -> None:
+        names = [f"v{i}" for i in range(40)]
+        chain = " → ".join(f"{p} ≤ {q}" for p, q in zip(names, names[1:]))
+        same = " + ".join(names)
+        there, back = (f"∀ {' '.join(vs)} : Int" for vs in (names, names[::-1]))
+        self.check([(f"{there}, {chain} → v0 ≤ v39", f"{back}, {chain} → v0 ≤ v39"),
+                    (f"{there}, {same} = 0", f"{back}, {same} = 0")], True)
+
     def test_powers_of_minus_one(self) -> None:
         """Variables get other values in every session, and each point has an even chance to tell `(-1) ^ n` from 1."""
         cases = [(f"x = (-1) ^ (n + {i} * m)", "x = 1") for i in range(1, 41)]

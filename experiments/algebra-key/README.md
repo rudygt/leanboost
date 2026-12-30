@@ -57,3 +57,12 @@ The same six files, on the same machine:
 
 Four of the six results are the same to the letter. A first version stopped looking for a `linear_combination` once a
 hypothesis was a multiple of the goal, and lost three steps in `OddDyadicShift`: `linarith` does nothing in `ZMod 3`.
+
+## The order of variables and hypotheses (30 December 2026)
+
+`∀ a b, a - b = 5` and `∀ b a, a - b = 5` had two keys, since a bound variable was named by its position. Now it is named
+after the part it has: the key of the whole statement with that variable marked. Of 1,500 random statements, reordered,
+renamed and rearranged, all keep their key; before, 47 of 500 did. Of 1,500 with two variables of the goal exchanged, 610
+have the same key, and trying every permutation shows that each of those says the same. It misses 7 that also do, where a
+variable cancels, as in `x - x`. A statement with 40 variables of one type takes under 50 ms. The six files above come out
+the same to the letter.
