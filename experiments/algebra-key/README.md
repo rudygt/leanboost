@@ -1,7 +1,7 @@
 # Algebra keys
 
 Can a fingerprint of the goals shorten proofs without a model? A key (`worker/AlgebraKey.lean`) is the value of an
-expression at pseudorandom points modulo 2^127 - 1, so it is the same for whatever ring arithmetic makes equal. The
+expression at 8 pseudorandom points modulo a prime, so it is the same for whatever ring arithmetic makes equal. The
 worker's `steps` report gives the keys of the goals before and after every tactic, `simplify.py` turns them into edits,
 and leanboost keeps those Lean accepts. `report.py` summarizes a run.
 
@@ -38,3 +38,22 @@ also closes the goal can change their value.
 | nothing: random deletions, to compare | 120 | 6 |
 
 Not measured: how often `ring` or `linarith` would work where no key suggests them.
+
+## Eight points modulo a safe prime (30 December 2026)
+
+The run above used one point modulo 2^127 - 1, where the powers of 2 repeat after 127: 2,000 variables `n` gave 127 keys
+for `2 ^ n`, and about half of them made `(-1) ^ n` equal to 1. `0 ^ n` was 0, though it is 1 at `n = 0`. Now `p` and
+`(p - 1) / 2` are both prime, there are 8 points, and `0 ^ n` is a term of its own unless the exponent cannot be 0. The
+2,000 variables give 2,000 keys for `2 ^ n`, and `(-1) ^ n` looks like 1 for about one in 256. An equation also has the
+key of its multiples, as `2 * a = 2 * b` and `a = b`; an inequality does not, since the key would not tell `a ≤ b` from
+`b ≤ a`.
+
+The same six files, on the same machine:
+
+| | Tactic steps | Rough tokens | Heartbeats | Time |
+|---|---|---|---|---|
+| One point | -89 | -1155 | +4.9 million | 1411 s |
+| Eight points | -90 | -1165 | +9.1 million | 1391 s |
+
+Four of the six results are the same to the letter. A first version stopped looking for a `linear_combination` once a
+hypothesis was a multiple of the goal, and lost three steps in `OddDyadicShift`: `linarith` does nothing in `ZMod 3`.

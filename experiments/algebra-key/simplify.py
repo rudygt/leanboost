@@ -5,7 +5,8 @@
 - `step`:  a tactic whose goals keep their keys only rearranged algebra: delete it, or a run of such tactics
 - `rule`:  the same for one rule of a `rw [...]`
 - `ring`:  the goal is an equation that arithmetic alone proves: `ring` in place of the rest of the block
-- `hyp`:   a hypothesis says the same as the goal: `linarith` or the like in place of the rest of the block
+- `hyp`:   a hypothesis says the same as the goal, or an equation that is a multiple of it: `linarith` or the like in place
+           of the rest of the block
 - `combo`: the goal is a combination of equations in context: `linear_combination` in place of the rest of the block
 - `loop`:  some steps later the goals have the same keys again: delete the steps between
 - `blind`: a deletion picked at random among the steps no key suggests, to compare with
@@ -133,8 +134,11 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
             goals = [g[0] for g in before]
             found = "ring" if all(g["identity"] for g in goals) else "hyp" if all(g.get("hyp") for g in goals) else ""
             options = closers.get(found, [])
-            if not found and goals[0].get("combos") and all(g.get("combos") == goals[0]["combos"] for g in goals):
-                found, options = "combo", [f"linear_combination {c}" for c in goals[0]["combos"]]
+            combos = goals[0].get("combos") or []
+            if found != "ring" and combos and all(g.get("combos") == combos for g in goals):
+                # With a hypothesis that is the goal up to a factor, after the simpler closers.
+                found = found or "combo"
+                options = options + [f"linear_combination {c}" for c in combos]
             if not found:
                 continue
             hyp = goals[0].get("hyp") or ""
@@ -142,7 +146,7 @@ def suggest(src: Source, report: dict[str, Any], closers: dict[str, list[str]], 
             for c in options:
                 if "{h}" in c and ("✝" in hyp or not hyp):
                     continue
-                new = c if found == "combo" else c.format(h=hyp).replace("\n", "\n" + " " * spans[i][1])
+                new = c if c.startswith("linear_") else c.format(h=hyp).replace("\n", "\n" + " " * spans[i][1])
                 if tokens(new) < tokens(old):
                     edits.append(Edit(found, items[i][0], items[-1][1], new, old, group))
             tried += 1

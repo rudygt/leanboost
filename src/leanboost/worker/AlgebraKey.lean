@@ -3,20 +3,28 @@ import NormScan
 
 /-! A key for expressions that is the same for everything ring arithmetic makes equal.
 
-Each variable, and each term that is no arithmetic, gets a pseudorandom value, and `+`, `*`, `-`, powers and numerals
-are computed on the values modulo a prime. Two terms that are equal as polynomials always get the same value;
-two that are not get the same one with negligible probability (Schwartz-Zippel). A function's key is computed from its
-arguments' keys, so `f (x + y)` and `f (y + x)` agree too.
+Each variable, and each term that is no arithmetic, gets pseudorandom values at a few points, and `+`, `*`, `-`, powers
+and numerals are computed on the values modulo a prime. Two terms that are equal as polynomials always get the same
+values; two that are not get the same ones with negligible probability (Schwartz-Zippel), but for `(-1) ^ n`: it is 1 or
+-1 at each point, so it looks like 1 at all of them once in `2 ^ points` times. A function's key is computed from its
+arguments' keys, so `f (x + y)` and `f (y + x)` agree too. So do equations when one is a multiple of the other.
 
 A key only suggests: subtraction on `ℕ` is a function like any other, but division is taken as `x * y⁻¹` with
-`x * x⁻¹ = 1`, which needs `x ≠ 0`. Whatever a key proposes has to be checked by Lean. -/
+`x * x⁻¹ = 1`, which needs `x ≠ 0`, and `2 * a = 2 * b` says less than `a = b` in some rings. Whatever a key proposes
+has to be checked by Lean. -/
 
 open Lean Meta
 
 namespace AlgebraKey
 
-/-- 2 ^ 127 - 1, a prime. Values live modulo `prime`, exponents modulo `prime - 1`. -/
-def prime : Nat := 170141183460469231731687303715884105727
+/-- Values live modulo this prime below 2 ^ 61, exponents modulo `prime - 1`. `(prime - 1) / 2` is a prime too, so the
+powers of any number but 0, 1 and -1 repeat only after that many. (Modulo 2 ^ 127 - 1, those of 2 do after 127.) -/
+def prime : Nat := 2305843009213691579
+
+def points : Nat := 8
+
+/-- The values of a term at the points. -/
+abbrev Vals := Array Nat
 
 def powMod (m a n : Nat) : Nat := Id.run do
   let mut (r, b, k) := (1 % m, a % m, n)
@@ -26,13 +34,32 @@ def powMod (m a n : Nat) : Nat := Id.run do
     k := k / 2
   return r
 
-/-- A pseudorandom number below 2 ^ 128 from a tag and values. -/
-def mix (tag : UInt64) (xs : Array Nat) : Nat := Id.run do
+def Vals.const (n : Nat) : Vals := Array.replicate points n
+def Vals.map2 (f : Nat → Nat → Nat) (x y : Vals) : Vals := Array.zipWith f x y
+def Vals.add (m : Nat) (x y : Vals) : Vals := Vals.map2 (fun a b => (a + b) % m) x y
+def Vals.sub (m : Nat) (x y : Vals) : Vals := Vals.map2 (fun a b => (a + (m - b)) % m) x y
+def Vals.mul (m : Nat) (x y : Vals) : Vals := Vals.map2 (fun a b => a * b % m) x y
+def Vals.neg (m : Nat) (x : Vals) : Vals := x.map fun a => (m - a) % m
+/-- Inverses modulo `prime`, with `0⁻¹ = 0`. -/
+def Vals.inv (x : Vals) : Vals := x.map (powMod prime · (prime - 2))
+def Vals.isZero (x : Vals) : Bool := x.all (· == 0)
+
+def absorb (tag : UInt64) (xs : Array Nat) : NormScan.Hash128 := Id.run do
   let mut s : NormScan.Hash128 := ⟨0x9e37 + tag, 0x79b9 ^^^ tag⟩
   for x in xs do
     s := NormScan.mix128 s 1 (UInt64.ofNat (x % 18446744073709551616))
-    s := NormScan.mix128 s 2 (UInt64.ofNat (x / 18446744073709551616))
-  return s.h1.toNat * 18446744073709551616 + s.h2.toNat
+    if x ≥ 18446744073709551616 then s := NormScan.mix128 s 2 (UInt64.ofNat (x / 18446744073709551616))
+  return s
+
+/-- A pseudorandom number below 2 ^ 128 from a tag and numbers. -/
+def digest (tag : UInt64) (xs : Array Nat) : Nat :=
+  let s := absorb tag xs
+  s.h1.toNat * 18446744073709551616 + s.h2.toNat
+
+/-- Pseudorandom values, one for each point, from a tag and numbers. -/
+def mix (tag : UInt64) (xs : Array Nat) : Vals :=
+  let s := absorb tag xs
+  (Array.range points).map fun i => (NormScan.mix128 s 3 (UInt64.ofNat i)).h1.toNat
 
 def ofName (n : Name) : Nat :=
   let (h, _) := NormScan.hashName128 n {}
@@ -50,8 +77,8 @@ structure Kind where
 
 structure State where
   kinds  : ExprStructMap Kind := {}
-  values : ExprStructMap Nat := {}
-  exps   : ExprStructMap Nat := {}
+  values : ExprStructMap Vals := {}
+  exps   : ExprStructMap Vals := {}
 
 abbrev M := StateRefT State MetaM
 
@@ -83,72 +110,92 @@ def lit? (e : Expr) : Option Nat := match e with
   | .app (.app (.app (.const ``OfNat.ofNat _) _) (.lit (.natVal n))) _ => some n
   | _ => none
 
+/-- What the values of `c * d` have in common for all numbers `c` but 0: their ratios. -/
+def shape (d : Vals) : Vals := match d.find? (· != 0) with
+  | some x => let i := powMod prime x (prime - 2); d.map (· * i % prime)
+  | none => d
+
+/-- Whether an exponent is not 0, whatever its variables are. -/
+partial def nonzero (nat : Bool) (e : Expr) : Bool :=
+  let e := e.consumeMData
+  match lit? e, e.getAppFn, e.getAppArgs with
+  | some n, _, _ => n != 0
+  | _, .const ``Nat.succ _, #[_] => true
+  | _, .const ``HAdd.hAdd _, #[_, _, _, _, a, b] => nat && (nonzero nat a || nonzero nat b)
+  | _, .const ``HMul.hMul _, #[_, _, _, _, a, b] => nonzero nat a && nonzero nat b
+  | _, .const ``Neg.neg _, #[_, _, a] => nonzero nat a
+  | _, _, _ => false
+
 mutual
 
-/-- The value of `e`, modulo `prime - 1` for an exponent and modulo `prime` otherwise. `env` holds the values of the
+/-- The values of `e`, modulo `prime - 1` for an exponent and modulo `prime` otherwise. `env` holds the values of the
 bound variables, innermost last. -/
-partial def value (exp : Bool) (env : Array Nat) (e : Expr) : M Nat := do
+partial def value (exp : Bool) (env : Array Vals) (e : Expr) : M Vals := do
   if !e.hasLooseBVars then
     let st ← get
     let cache := if exp then st.exps else st.values
     if let some v := cache[ExprStructEq.mk e]? then return v
   let m := if exp then prime - 1 else prime
-  let v := (← value' exp m env e) % m
+  let v := (← value' exp m env e).map (· % m)
   if !e.hasLooseBVars then
     if exp then modify fun s => { s with exps := s.exps.insert (ExprStructEq.mk e) v }
     else modify fun s => { s with values := s.values.insert (ExprStructEq.mk e) v }
   return v
 
-partial def value' (exp : Bool) (m : Nat) (env : Array Nat) (e : Expr) : M Nat := do
+partial def value' (exp : Bool) (m : Nat) (env : Array Vals) (e : Expr) : M Vals := do
   let e := NormScan.rewriteNormApp e.consumeMData.headBeta
   let v := value exp env
-  let other : M Nat := do
+  let other : M Vals := do
     -- Keys of parts are always taken modulo `prime`, so an atom is the same thing in an exponent.
     let k := value false env
     let bound := mix 90 #[env.size]
     match e with
     | .app f a =>
       if let .const n _ := a.getAppFn then
-        if ← isInstance n then return mix 1 #[← k f, 0]
-      return mix 1 #[← k f, ← k a]
-    | .lam _ t b _ => return mix 2 #[← k t, ← value false (env.push bound) b]
-    | .forallE _ t b _ => return mix 3 #[← k t, ← value false (env.push bound) b]
-    | .letE _ t x b _ => return mix 5 #[← k t, ← k x, ← value false (env.push bound) b]
-    | .proj s i b => return mix 6 #[ofName s, i, ← k b]
-    | .const n _ => return ofName n
+        if ← isInstance n then return mix 1 ((← k f).push 0)
+      return mix 1 ((← k f) ++ (← k a))
+    | .lam _ t b _ => return mix 2 ((← k t) ++ (← value false (env.push bound) b))
+    | .forallE _ t b _ => return mix 3 ((← k t) ++ (← value false (env.push bound) b))
+    | .letE _ t x b _ => return mix 5 ((← k t) ++ (← k x) ++ (← value false (env.push bound) b))
+    | .proj s i b => return mix 6 (#[ofName s, i] ++ (← k b))
+    | .const n _ => return mix 4 #[ofName n]
     | .fvar id => return mix 9 #[ofName id.name]
     | .mvar id => return mix 10 #[ofName id.name]
-    | .lit (.natVal n) => return n
+    | .lit (.natVal n) => return .const n
     | .lit l => return mix 11 #[(hash l).toNat]
     | .sort l => return mix 7 #[if l.isZero then 0 else 1]
     | .bvar i => return env[env.size - 1 - i]?.getD (mix 12 #[i])
     | _ => return mix 8 #[e.hash.toNat]
   if !e.isApp then
-    return ← if e.isConstOf ``Nat.zero then pure 0 else other
+    return ← if e.isConstOf ``Nat.zero then pure (.const 0) else other
   let args := e.getAppArgs
   let .const c _ := e.getAppFn | return ← other
   match c, args with
-  | ``HAdd.hAdd, #[α, _, _, _, a, b] => if (← kindOf α).semiring then return (← v a) + (← v b) else other
-  | ``HMul.hMul, #[α, _, _, _, a, b] => if (← kindOf α).semiring then return (← v a) * (← v b) else other
-  | ``HSub.hSub, #[α, _, _, _, a, b] => if (← kindOf α).ring then return (← v a) + (m - (← v b)) else other
-  | ``Neg.neg, #[α, _, a] => if (← kindOf α).ring then return m - (← v a) else other
-  | ``Inv.inv, #[α, _, a] => if !exp && (← kindOf α).field then return powMod m (← v a) (m - 2) else other
+  | ``HAdd.hAdd, #[α, _, _, _, a, b] => if (← kindOf α).semiring then return .add m (← v a) (← v b) else other
+  | ``HMul.hMul, #[α, _, _, _, a, b] => if (← kindOf α).semiring then return .mul m (← v a) (← v b) else other
+  | ``HSub.hSub, #[α, _, _, _, a, b] => if (← kindOf α).ring then return .sub m (← v a) (← v b) else other
+  | ``Neg.neg, #[α, _, a] => if (← kindOf α).ring then return .neg m (← v a) else other
+  | ``Inv.inv, #[α, _, a] => if !exp && (← kindOf α).field then return .inv (← v a) else other
   | ``HDiv.hDiv, #[α, _, _, _, a, b] =>
-    if !exp && (← kindOf α).field then return (← v a) * powMod m (← v b) (m - 2) else other
+    if !exp && (← kindOf α).field then return .mul m (← v a) (.inv (← v b)) else other
   | ``HSMul.hSMul, #[α, β, _, _, a, b] =>
-    if (α == β || α.isConstOf ``Nat || α.isConstOf ``Int) && (← kindOf β).semiring then return (← v a) * (← v b)
+    if (α == β || α.isConstOf ``Nat || α.isConstOf ``Int) && (← kindOf β).semiring then return .mul m (← v a) (← v b)
     else other
   | ``HPow.hPow, #[α, β, _, _, a, n] =>
     let kind ← kindOf α
     if !kind.semiring then other
-    else if let some n := lit? n then return powMod m (← v a) n
+    else if let some n := lit? n then return (← v a).map (powMod m · n)
     else if !exp && (β.isConstOf ``Nat || (β.isConstOf ``Int && kind.field)) then
-      return powMod m (← v a) (← value true env n)
+      let x ← v a
+      let k ← value true env n
+      -- `0 ^ n` is 1 when `n` is 0.
+      if x.isZero && !nonzero (β.isConstOf ``Nat) n then return mix 13 k
+      return .map2 (powMod m) x k
     else other
   | ``OfNat.ofNat, #[α, _, _] => match lit? e with
-    | some n => if (← kindOf α).semiring then return n else other
+    | some n => if (← kindOf α).semiring then return .const n else other
     | none => other
-  | ``Nat.succ, #[a] => return (← v a) + 1
+  | ``Nat.succ, #[a] => return .add m (← v a) (.const 1)
   | ``Nat.cast, #[α, _, a] | ``Int.cast, #[α, _, a] | `Rat.cast, #[α, _, a] =>
     if (← kindOf α).semiring then v a else other
   | ``LE.le, #[α, _, a, b] => order env false false α a b other
@@ -162,19 +209,19 @@ partial def value' (exp : Bool) (m : Nat) (env : Array Nat) (e : Expr) : M Nat :
   | ``Eq, #[α, a, b] =>
     let kind ← kindOf α
     if kind.ring || kind.isNat then
-      let d := ((← value false env a) + (prime - (← value false env b))) % prime
-      return mix 22 #[min d (prime - d)]
+      return mix 22 (shape (Vals.sub prime (← value false env a) (← value false env b)))
     else other
   | _, _ => other
 
-/-- `a ≤ b` is `0 ≤ b - a`; `¬ a ≤ b` is `b < a` in a linear order; and `a < b` is `a + 1 ≤ b` on whole numbers. -/
-partial def order (env : Array Nat) (neg strict : Bool) (α a b : Expr) (other : M Nat) : M Nat := do
+/-- `a ≤ b` is `0 ≤ b - a`; `¬ a ≤ b` is `b < a` in a linear order; and `a < b` is `a + 1 ≤ b` on whole numbers. Not up
+to a factor, as for equations: the values do not show its sign. -/
+partial def order (env : Array Vals) (neg strict : Bool) (α a b : Expr) (other : M Vals) : M Vals := do
   let kind ← kindOf α
   unless (kind.ring || kind.isNat) && (!neg || kind.linear) do return ← other
   let (a, b, strict) := if neg then (b, a, !strict) else (a, b, strict)
-  let d := ((← value false env b) + (prime - (← value false env a))) % prime
-  if kind.whole then return mix 20 #[if strict then (d + prime - 1) % prime else d]
-  return mix (if strict then 21 else 20) #[d]
+  let d := Vals.sub prime (← value false env b) (← value false env a)
+  if kind.whole then return mix 20 (if strict then Vals.sub prime d (.const 1) else d)
+  return mix (if strict then 21 else 20) d
 
 end
 
@@ -187,16 +234,16 @@ structure GoalKey where
   hyps   : Nat
   /-- The target is an equation whose two sides are the same by arithmetic alone. -/
   identity : Bool
-  /-- A hypothesis that says the same as the target. -/
+  /-- A hypothesis that says the same as the target, for an equation up to a factor. -/
   hyp?   : Option Name
   /-- Terms `e` for `linear_combination e`, the simplest first. -/
   combos : Array String := #[]
 
 /-- The two sides of an equation in a commutative ring, and the ring. -/
-def ringEq? (type : Expr) : M (Option (Expr × Nat)) := do
+def ringEq? (type : Expr) : M (Option (Expr × Vals)) := do
   let (``Eq, #[α, a, b]) := type.consumeMData.getAppFnArgs | return none
   unless (← kindOf α).ring do return none
-  return some (α, ((← value false #[] a) + (prime - (← value false #[] b))) % prime)
+  return some (α, .sub prime (← value false #[] a) (← value false #[] b))
 
 /-- Subterms of `e` of type `α`, without bound variables, that can be coefficients. -/
 partial def coefficients (α : Expr) (e : Expr) (seen : ExprStructMap Unit) (out : Array Expr) :
@@ -212,48 +259,60 @@ partial def coefficients (α : Expr) (e : Expr) (seen : ExprStructMap Unit) (out
   return (seen, out)
 
 /-- Ways to write the target equation as a combination of one or two hypotheses, each times a small coefficient:
-`a - b = c * (x - y) + c' * (x' - y')` holds for the values too, so arithmetic on them finds the coefficients. -/
+`a - b = c * (x - y) + c' * (x' - y')` holds for the values too, so arithmetic on them finds the coefficients: those
+that fit at one point are looked up, and then have to fit at all. -/
 def combinations (target : Expr) : M (Array String) := do
   let some (α, d) ← ringEq? target | return #[]
-  if d == 0 then return #[]
-  let mut eqs : Array (Expr × Nat × Nat) := #[]
+  if d.isZero then return #[]
+  let mut eqs : Array (Expr × Vals) := #[]
   let mut terms : ExprStructMap Unit × Array Expr := ← coefficients α target {} #[]
   for h in (← getLCtx).decls.toArray.reverse.filterMap id do
     if h.isImplementationDetail || h.userName.hasMacroScopes || eqs.size ≥ 12 then continue
     let type ← instantiateMVars h.type
     if let some (β, v) ← ringEq? type then
-      if β == α && v != 0 then
-        eqs := eqs.push (h.toExpr, v, powMod prime v (prime - 2))
+      if β == α && !v.isZero then
+        eqs := eqs.push (h.toExpr, v)
         terms ← coefficients α type terms.1 terms.2
   if eqs.isEmpty then return #[]
   let field := (← kindOf α).field
-  -- By value: how to write the coefficient, none for 1.
-  let mut coefs : Array (Nat × String) := #[(1, ""), (prime - 1, "-"), (2, "2 * "), (prime - 2, "-2 * ")]
-  if field then
-    coefs := coefs ++ #[(powMod prime 2 (prime - 2), "1 / 2 * "), (prime - powMod prime 2 (prime - 2), "-1 / 2 * ")]
+  -- How to write the coefficient, nothing for 1.
+  let half := Vals.inv (.const 2)
+  let mut coefs : Array (Vals × String) :=
+    #[(.const 1, ""), (.const (prime - 1), "-"), (.const 2, "2 * "), (.const (prime - 2), "-2 * ")]
+  if field then coefs := coefs ++ #[(half, "1 / 2 * "), (.neg prime half, "-1 / 2 * ")]
   for t in terms.2 do
     let v ← value false #[] t
-    if v == 0 then continue
+    if v.isZero then continue
     let s := toString (← ppExpr t)
     if s.contains '✝' || s.contains '\n' || s.contains '⋯' || s.length > 60 then continue
-    coefs := coefs ++ #[(v, s!"({s}) * "), (prime - v, s!"-({s}) * ")]
+    coefs := coefs ++ #[(v, s!"({s}) * "), (.neg prime v, s!"-({s}) * ")]
     if field then
-      let i := powMod prime v (prime - 2)
-      coefs := coefs ++ #[(i, s!"({s})⁻¹ * "), (prime - i, s!"-({s})⁻¹ * ")]
-  let mut table : Std.HashMap Nat String := {}
+      let i := Vals.inv v
+      coefs := coefs ++ #[(i, s!"({s})⁻¹ * "), (.neg prime i, s!"-({s})⁻¹ * ")]
+  -- A point where nothing to divide by is 0, if there is one.
+  let at_ := ((List.range points).find? fun j => d[j]! != 0 && eqs.all (·.2[j]! != 0)).getD 0
+  let invs := eqs.map fun (_, v) => powMod prime v[at_]! (prime - 2)
+  let mut table : Std.HashMap Nat (Array (Vals × String)) := {}
   for (v, s) in coefs do
-    if !table.contains v then table := table.insert v s
+    let same := table.getD v[at_]! #[]
+    if !same.any (·.1 == v) then table := table.insert v[at_]! (same.push (v, s))
+  /- The coefficient `c` with `c * v = d`. -/
+  let solve (d v : Vals) (inv : Nat) : Option String :=
+    (table.getD (d[at_]! * inv % prime) #[]).findSome? fun (c, s) => if .mul prime c v == d then some s else none
   let mut out : Array String := #[]
-  for (h, _, inv) in eqs do
-    if let some c := table[d * inv % prime]? then out := out.push s!"{c}{← ppExpr h}"
+  for (h, v) in eqs, inv in invs do
+    if let some c := solve d v inv then out := out.push s!"{c}{← ppExpr h}"
   if out.isEmpty then
     for i in [0:eqs.size] do
-      let (h, v, _) := eqs[i]!
+      let (h, v) := eqs[i]!
       for (c, s) in coefs do
-        let rest := (d + (prime - c * v % prime)) % prime
+        let rest := (d[at_]! + (prime - c[at_]! * v[at_]! % prime)) % prime
         for j in [i+1:eqs.size] do
-          let (h', _, inv) := eqs[j]!
-          if let some c' := table[rest * inv % prime]? then
+          if !table.contains (rest * invs[j]! % prime) then continue
+          let (h', v') := eqs[j]!
+          let rest := Vals.sub prime d (.mul prime c v)
+          if rest.isZero then continue
+          if let some c' := solve rest v' invs[j]! then
             out := out.push s!"{s}{← ppExpr h} + {c'}{← ppExpr h'}"
   return (out.qsort (·.length < ·.length)).extract 0 3
 
@@ -270,16 +329,19 @@ def goalKey (g : MVarId) : M GoalKey := g.withContext do
     if k == t && prop then hyp? := some d.userName
     let val ← match d.value? with
       | some x => value false #[] (← instantiateMVars x)
-      | none => pure 0
+      | none => pure #[]
     -- A hypothesis that `rw ... at h` replaces is a new variable with the same name.
     let id := if ← isProp type then ofName d.userName else ofName d.fvarId.name
-    hyps := (hyps + mix 50 #[id, k, val]) % prime
+    hyps := (hyps + digest 50 (#[id] ++ k ++ val)) % 340282366920938463463374607431768211456
   let identity ← match target.consumeMData.getAppFnArgs with
     | (``Eq, #[α, a, b]) => do
       let kind ← kindOf α
       if kind.semiring then pure ((← value false #[] a) == (← value false #[] b)) else pure false
     | _ => pure false
-  let combos ← if identity || hyp?.isSome then pure #[] else combinations target
-  return { target := t, prop, hyps, identity, hyp?, combos }
+  let mut combos ← if identity then pure #[] else combinations target
+  -- Not when it is a hypothesis as it stands; for a multiple of one, `linarith` may not do, as in `ZMod 3`.
+  if let some h := hyp? then
+    if combos.any fun c => c == toString h || c == s!"-{h}" then combos := #[]
+  return { target := digest 51 t, prop, hyps, identity, hyp?, combos }
 
 end AlgebraKey
