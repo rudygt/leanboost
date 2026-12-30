@@ -897,7 +897,7 @@ class FileSessionPool:
 
     def refute(
         self, file_path: Path, line: int | str, *, col: int | None = None, sorry: int | None = None,
-        budget: float = 1.5, timeout: float = 30.0, text: str | None = None,
+        budget: float = 1.5, automatic: bool = False, timeout: float = 30.0, text: str | None = None,
     ) -> dict[str, Any]:
         """Look for values that make the goal at `line` false, for `budget` seconds. `status` in the result is
 
@@ -907,18 +907,26 @@ class FileSessionPool:
         * `none_found`; `no_values`, when nothing tried even satisfies the hypotheses; or `unreadable`.
 
         `hidden` lists hypotheses that `omega` and `linarith` may not see, with what they say (`reads`), and
-        `proved_by` is a tactic that closes the goal once they are spelled out."""
+        `proved_by` is a tactic that closes the goal once they are spelled out.
+
+        It runs functions of the file, and one that does not end or needs too much memory stops the search. In no-fork
+        mode that costs the warm worker, so there an `automatic` one, which nobody asked for, does not run them."""
         p = file_path.resolve()
         try:
             payload = {"op": "refute", "file_path": str(p), "budget_ms": max(1, int(budget * 1000)),
+                       "automatic": automatic,
                        **self._place(p, line, col, sorry, text)}
         except places.PlaceError as exc:
             return self._no_place(exc)
         if text is not None:
             payload["text"] = text
         res = self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
-        if str(res.get("error", "")).startswith("Worker child exited without response"):
-            res["error"] = "the search ended early: a function of the file ran out of memory or stack on the values tried"
+        if res.get("status") == "crash":
+            res["detail"] = str(res.get("error", ""))[-2000:]
+            res["error"] = ("the search ended early: most likely a function of the file ran out of memory or stack on the "
+                            "values tried")
+        elif res.get("status") == "timeout":
+            res["error"] = f"no answer after {timeout:g} s: a function of the file may not end on the values tried"
         return res
 
     def try_many(
@@ -1462,6 +1470,7 @@ def serve_daemon(
                         col=int(req["col"]) if req.get("col") is not None else None,
                         sorry=int(req["sorry"]) if req.get("sorry") is not None else None,
                         budget=float(req.get("budget", 1.5)),
+                        automatic=bool(req.get("automatic")),
                         timeout=float(req.get("timeout", 30.0)),
                         text=text,
                     )
@@ -1926,7 +1935,7 @@ def cli_try_many(args: argparse.Namespace) -> int:
     if args.refute and res.get("results") and not res.get("ok") and not res.get("error"):
         why = {k: v for k, v in req.items() if k in ("file_path", "line", "col", "sorry", "text")}
         with contextlib.suppress(ConnectionError, OSError, ValueError):
-            res["refute"] = _rpc(sock, {"op": "refute", "budget": 0.7, "timeout": 10.0, **why}, timeout=40.0)
+            res["refute"] = _rpc(sock, {"op": "refute", "budget": 0.7, "automatic": True, "timeout": 10.0, **why}, timeout=40.0)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1

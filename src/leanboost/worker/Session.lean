@@ -1678,7 +1678,8 @@ def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
 
 /-- Look for values that make the goal at `place` false (`Refute.run`). When there are none and a hypothesis says
 something in a form that arithmetic tactics do not see, try them with it spelled out. -/
-def runRefuteChild (target : TargetElab) (place : Place) (budgetMs : Nat) (respPath : System.FilePath) : IO Unit := do
+def runRefuteChild (target : TargetElab) (place : Place) (budgetMs : Nat) (runCode : Bool) (respPath : System.FilePath) :
+    IO Unit := do
   let t0 ← IO.monoNanosNow
   let out ← match place.locate target with
     | .error msg =>
@@ -1693,7 +1694,7 @@ def runRefuteChild (target : TargetElab) (place : Place) (budgetMs : Nat) (respP
         | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
         | none => snap
       let some goal := cand.info.goalsBefore.head? | throw (IO.userError "no goal here")
-      let (res, _) ← snap.runMetaM (Refute.run goal budgetMs)
+      let (res, _) ← snap.runMetaM (Refute.run goal budgetMs runCode)
       let str (j : Json) (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
       let mut fix? : Option String := none
       if ["none_found", "no_values"].contains (str res "status") then
@@ -2611,7 +2612,9 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       else if op == "try" then
         runTryChild target place (str "tactic") respPath
       else if op == "refute" then
-        runRefuteChild target place ((reqJson.getObjValAs? Nat "budget_ms").toOption.getD 1500) respPath
+        -- Nobody asked for an automatic one, so in no-fork mode it must not cost the warm worker.
+        let runCode := !((reqJson.getObjValAs? Bool "automatic").toOption.getD false && (← noForkMode))
+        runRefuteChild target place ((reqJson.getObjValAs? Nat "budget_ms").toOption.getD 1500) runCode respPath
       else
         let tacs := match reqJson.getObjVal? "tactics" with
           | .ok (.arr xs) => xs.filterMap fun x => (x.getStr?).toOption

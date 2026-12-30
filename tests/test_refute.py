@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -158,6 +159,64 @@ class TestRefute(unittest.TestCase):
         self.file.write_text("theorem t : True := trivial\n")
         self.assertFalse(self.pool.refute(self.file, "t")["ok"])
         self.assertFalse(self.pool.refute(self.file, "missing")["ok"])
+
+
+@unittest.skipUnless(find_lean_sysroot(), "needs Lean")
+class TestRefuteBadFunctions(unittest.TestCase):
+    """Functions of the file that take the process running them with them."""
+
+    no_fork = "0"
+    text = """\
+def deep : Nat → Nat
+  | 0 => 0
+  | n+1 => 1 + deep n
+
+partial def spin (n : Nat) : Nat := if n < 3 then n else spin (n + 1)
+
+theorem fine (n : Nat) : n + deep n ≤ 5 := by sorry
+theorem plain (n : Nat) : n ≤ 5 := by sorry
+theorem far (n : Nat) (h : n = 1000000000) : deep n = 0 := by sorry
+theorem crash (n : Nat) (h : n = 100000) : deep (n * n) = 0 := by sorry
+theorem loop (n : Nat) (h : 5 ≤ n) : spin n = 0 := by sorry
+"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "B.lean"
+        self.file.write_text(self.text)
+        env = mock.patch.dict(os.environ, {"LEANBOOST_NO_FORK": self.no_fork})
+        env.start()
+        self.addCleanup(env.stop)
+        self.pool = FileSessionPool(root=Path(tmp.name), max_open=1, lean_options={})
+        self.addCleanup(self.pool.close)
+
+    def test_an_automatic_search_leaves_the_worker_alone(self) -> None:
+        for name in ("fine", "far", "crash", "loop"):
+            with self.subTest(name):
+                res = self.pool.refute(self.file, name, automatic=True, timeout=3)
+                self.assertTrue(res["ok"] or self.no_fork == "0", res)
+        res = self.pool.refute(self.file, "plain", automatic=True)
+        self.assertEqual((res["status"], res["confirmed"], res["added_cmds"]), ("false", True, 0), res)
+
+    def test_a_search_that_ends_early_says_so(self) -> None:
+        self.assertEqual(self.pool.refute(self.file, "fine")["status"], "false")
+        # Not run on a billion.
+        res = self.pool.refute(self.file, "far")
+        self.assertEqual((res["ok"], res["status"], res["complete_to"]), (True, "no_values", None), res)
+        res = self.pool.refute(self.file, "crash")
+        self.assertFalse(res["ok"])
+        self.assertRegex(res["error"], "ended early.*out of memory or stack")
+        self.assertLess(len(res["error"]), 200)
+        res = self.pool.refute(self.file, "loop", timeout=3)
+        self.assertFalse(res["ok"])
+        self.assertRegex(res["error"], "no answer after 3 s.*may not end")
+        # The next request gets an answer.
+        self.assertEqual(self.pool.refute(self.file, "plain", timeout=60)["status"], "false")
+
+
+class TestRefuteBadFunctionsNoFork(TestRefuteBadFunctions):
+    no_fork = "1"
 
 
 class TestRefuteLines(unittest.TestCase):

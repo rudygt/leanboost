@@ -118,7 +118,12 @@ functions for a function variable. Functions of the file are compiled and run on
 write down, such as `2 ^ (48 * (2 ^ m) ^ 4)`, are compared by their exponents. It tries small numbers, those around the
 numbers of the statement and the solutions of its equations, and then walks downhill towards a counterexample, which
 finds gaps about 1/1000 wide between them. `Real.exp`, `Real.log`, `Real.sin` and `Real.cos` can be any number to it. It
-does not look for lists, sets or other structures. `--budget` sets the seconds to search (1.5). The exit code is 1 when the goal is false.
+does not look for lists, sets or other structures. `--budget` sets the seconds to search (1.5). The exit code is
+1 when the goal is false.
+
+A function of the file that does not end, or needs too much memory, stops the search, though it only gets values up to
+100,000. On macOS, where requests run in the warm worker itself, the worker then has to start again, so there the search
+after a failed `try-many` does not run functions of the file. `leanboost refute` does.
 
 ## Dry-run overlays (`--content` and `--edits`)
 

@@ -542,6 +542,9 @@ structure ReadState where
   /-- Whether the last formula needed a definition unfolded, or is an order relation not written as one. -/
   unfolded : Bool := false
   fuel     : Nat := 400
+  /-- Whether functions of the file may be run. One that does not end or needs too much memory takes the process with
+  it. -/
+  runCode  : Bool := true
 
 abbrev ReadM := StateRefT ReadState MetaM
 
@@ -599,6 +602,7 @@ private def decode (ty : Ty) (e : Expr) : MetaM Expr := do
 /-- Compile `e`, of type `ty`, as a function of the variables, when it only depends on ones that can be computed
 with. -/
 def compile? (e : Expr) (ty : Ty) : ReadM (Option (Nat × Array Nat)) := do
+  unless (← get).runCode do return none
   if let some r := (← get).cache[e]? then return r
   let result ← go
   modify fun s => { s with cache := s.cache.insert e result }
@@ -860,10 +864,15 @@ structure Step where
   solve  : Array Eqn := #[]
   /-- The sides of inequalities that bound it then: the values around the bound are the first to try. -/
   bounds : Array Eqn := #[]
+  /-- A function of the file reads it: larger values than `maxInput` may take forever, or all memory. -/
+  input  : Bool := false
   /-- Hypotheses to check from here on, and whether the goal can be. -/
   checks : Array Fm := #[]
   goal   : Bool := false
   deriving Inhabited
+
+/-- The largest value that functions of the file are run on. -/
+def maxInput : Rat := 100000
 
 structure Problem where
   defs     : Defs
@@ -940,7 +949,8 @@ def plan (p : Problem) (free : Array Nat) : Array Step := Id.run do
     todo := rest
     let goal := !goalDone && known left p.goal == 0
     goalDone := goalDone || goal
-    steps := steps.push { var := best, solve, bounds := near, checks := ready, goal }
+    let input := p.hasCode && (p.goal.runs best || p.hyps.any (·.runs best))
+    steps := steps.push { var := best, solve, bounds := near, input, checks := ready, goal }
   return steps
 
 /-- Whether `v` belongs to `ty`. -/
@@ -1008,6 +1018,9 @@ partial def dfs (p : Problem) (steps : Array Step) (pools : Array (Array Rat)) (
     unless near.isEmpty do values := values.extract 0 6 ++ near ++ values.extract 6 values.size
   for v in values do
     unless ty.has v do continue
+    if s.input && (v > maxInput || v < -maxInput) then
+      b.undecided.set true
+      continue
     let n ← b.tried.modifyGet fun n => (n + 1, n + 1)
     if n > b.limit then return false
     if n % 64 == 0 || p.hasCode then
@@ -1379,14 +1392,14 @@ def projectConstants (es : Array Expr) : MetaM (Array Name) := do
           unless c.isInternal || (← isInstance c) do out := out.push c
   return out
 
-def run (goal : MVarId) (budgetMs : Nat) : MetaM Json := do
+def run (goal : MVarId) (budgetMs : Nat) (runCode : Bool := true) : MetaM Json := do
   let t0 ← IO.monoMsNow
   -- With the names of the binders, for the answer.
   let count ← forallTelescope (← instantiateMVars (← goal.getType)) fun xs _ => return xs.size
   let (_, goal) ← goal.introNP count
   goal.withContext do
     let target ← instantiateMVars (← goal.getType)
-    let mut st : ReadState := {}
+    let mut st : ReadState := { runCode }
     let mut props : Array LocalDecl := #[]
     for d in ← getLCtx do
       if d.isImplementationDetail || d.isLet then continue
@@ -1413,7 +1426,7 @@ def run (goal : MVarId) (budgetMs : Nat) : MetaM Json := do
     let free := (Array.range vars.size).filter fun i => !vars[i]!.bound && used i
     let defs : Defs := { codes := st.codes, fns := vars.map (·.fn?) }
     -- Those of the terms that were read, and then those that only the text has, as in `f 977`.
-    let most : Rat := if st.codes.isEmpty then 1000000000000 else 100000
+    let most : Rat := if st.codes.isEmpty then 1000000000000 else maxInput
     let literals := goalForm.numbers defs ++ parts.foldl (init := #[]) (fun out f => out ++ f.numbers defs) ++
       ((hyps.map (·.type)).push target).foldl (init := #[]) fun out e => out ++ literalsOf e
     let literals := literals.foldl (init := #[]) fun out c =>
