@@ -112,6 +112,32 @@ structure ExampleInfo where
 def ExampleInfo.encodeJson (e : ExampleInfo) : Json :=
   Json.mkObj [("statement", Json.str e.statement), ("sorry", Json.bool e.hasSorry)]
 
+/-- The files a command's `include_str` and `bv_check` read, each with a hash of what it held (none: no such file).
+`none` if a path is not a string literal. -/
+abbrev IncludedFiles := Option (Array (System.FilePath × Option UInt64))
+
+def fileHash? (path : System.FilePath) : IO (Option UInt64) := do
+  try return some (hash (← IO.FS.readBinFile path)) catch _ => return none
+
+/-- The `IncludedFiles` of a command in `fileName`: Lean looks for them next to it. -/
+partial def includedFiles (fileName : String) (stx : Syntax) : IO IncludedFiles := do
+  let dir := (System.FilePath.mk fileName).parent.getD "."
+  let mut out := #[]
+  for s in nodes stx #[] do
+    let some path := s.getArgs.findSome? (·.isStrLit?) | return none
+    out := out.push (dir / path, ← fileHash? (dir / path))
+  return some out
+where
+  nodes (s : Syntax) (acc : Array Syntax) : Array Syntax :=
+    -- By keyword: the names of these syntax kinds differ between Lean versions.
+    if s[0].isAtom && ["include_str", "bv_check"].contains s[0].getAtomVal.trimAscii.toString then acc.push s
+    else s.getArgs.foldl (fun a c => nodes c a) acc
+
+/-- Whether the files are as the command read them. Never if a path is not known. -/
+def IncludedFiles.current (files : IncludedFiles) : IO Bool := do
+  let some files := files | return false
+  files.allM fun (path, h) => return (← fileHash? path) == h
+
 structure CmdCheckpoint where
   /-- Unique per elaborated state; a spliced (shifted) checkpoint keeps the id of the state it carries. -/
   id          : Nat
@@ -138,6 +164,7 @@ structure CmdCheckpoint where
   example?     : Option ExampleInfo
   /-- The command cannot observe the proof of an earlier theorem (`blindToProofs`). -/
   blindToProofs : Bool
+  includes : IncludedFiles
   /-- `stateAfter.env` may hold an outdated proof of an earlier theorem: the checkpoint was spliced after
   a proof edit, or elaborated on such a state. Only commands with `blindToProofs` may run on it. -/
   staleProofs : Bool
@@ -153,6 +180,14 @@ structure FileCache where
   cps  : Array CmdCheckpoint
   /-- The most recent saved version seen by this worker. Overlay requests keep its slot. -/
   saved : Bool := false
+
+/-- `v` up to the first command that read a file which has changed since. -/
+def FileCache.dropOutdated (v : FileCache) : IO FileCache := do
+  for i in [0:v.cps.size] do
+    if let some cp := v.cps[i]? then
+      unless ← cp.includes.current do
+        return { v with cps := v.cps.extract 0 i }
+  return v
 
 structure HeaderSpec where
   isModule : Bool
@@ -506,6 +541,7 @@ def spliceAfterProofEdit (old : FileCache) (k : Nat) (fullText : String) (before
 /-- The command holding a `goals`/`try` target, elaborated in the parent with info trees. Requests
 at any line of the same unchanged command, from the same checkpoint, reuse it. -/
 structure TargetElab where
+  fileName  : String
   cacheKey  : String
   prevId    : Nat
   startByte : Nat
@@ -514,6 +550,7 @@ structure TargetElab where
   envAfter  : Environment
   trees     : List InfoTree
   diags     : Array DiagEntry
+  includes  : IncludedFiles
   startLine : Nat
   endLine   : Nat
 
@@ -606,12 +643,14 @@ def elabCheckpoint (ictx : Parser.InputContext) (fullText : String) (pstate : Pa
     proofHeader? := proofHeaderOf fullText step.stx
     example? := exampleInfo? fullText step.stx step.diags
     blindToProofs := blindToProofs step.stx
+    includes := ← includedFiles ictx.fileName step.stx
     staleProofs }
   return (cp, step.trees)
 
 def TargetElab.ofCheckpoint (ictx : Parser.InputContext) (cacheKey : String) (prevId : Nat)
     (envBefore : Environment) (cp : CmdCheckpoint) (trees : List InfoTree) : TargetElab :=
-  { cacheKey, prevId, startByte := cp.startByte, cmdSlice := cp.cmdSlice, envBefore, trees, diags := cp.diags
+  { fileName := ictx.fileName, cacheKey, prevId, startByte := cp.startByte, cmdSlice := cp.cmdSlice, envBefore, trees
+    diags := cp.diags, includes := cp.includes
     envAfter := cp.stateAfter.env
     startLine := (ictx.fileMap.toPosition ⟨cp.startByte⟩).line, endLine := cp.endLine }
 
@@ -1586,7 +1625,7 @@ def runTryTactic (snap : ProofSnapshot) (tacticSrc : String) (startCol : Nat) :
     | .ok stx => chosen := some (src, pre, stx); break
     | .error e => if firstErr.isNone then firstErr := some e
   let some (src, prefixed, stx) := chosen | throw (IO.userError (firstErr.getD "empty tactic"))
-  let snap := { snap with coreContext := { snap.coreContext with fileName := "<try>", fileMap := FileMap.ofString src } }
+  let snap := { snap with coreContext := { snap.coreContext with fileMap := FileMap.ofString src } }
   -- `withOptions`, not a new context: it keeps the context's option-derived fields in step on every Lean version
   -- leanboost supports (4.36 added fields that `{ ctx with options }` leaves stale).
   let tryOpts (o : Options) := o.setBool `warningAsError false |>.setBool `linter.all false
@@ -1655,6 +1694,11 @@ def evalSingleTactic (snap : ProofSnapshot) (cand : TacticCandidate) (gBefore : 
       ("elab_ms", toJson (← elapsed))
     ]
 
+/-- The goals of a tactic of `target`, with the name of its file, which the info tree does not keep. -/
+def TargetElab.snapshot (target : TargetElab) (cand : TacticCandidate) : IO ProofSnapshot := do
+  let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
+  return { snap with coreContext := { snap.coreContext with fileName := target.fileName } }
+
 def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
     (respPath : System.FilePath) : IO Unit := do
   let out ← match place.locate target with
@@ -1667,7 +1711,7 @@ def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
       ]
     | .ok (cand, where_) => do
       let gBefore ← formatGoalsBefore cand
-      let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
+      let snap ← target.snapshot cand
       let snap := match ← requestCancelRef.get with
         | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
         | none => snap
@@ -1777,7 +1821,7 @@ def runTryManyChild (target : TargetElab) (place : Place)
     appendJsonLine streamPath <| Json.mkObj [
       ("event", Json.str "start"), ("line", toJson cand.startLine), ("col", toJson cand.startCol),
       ("goals_before", Json.arr (gBefore.map Json.str))]
-  let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
+  let snap ← target.snapshot cand
 
   let par := max 1 (min 8 maxParallel)
   let timeoutNs := (max 100 perTacticTimeoutMs) * 1000000
@@ -2391,7 +2435,8 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       catch ex =>
         return Json.mkObj [("forked", Json.bool false), ("error", Json.str ex.toString)]
 
-  let ictx := Parser.mkInputContext sourceText relPath
+  -- The full path: `include_str` and `bv_check` look for their files next to it.
+  let ictx := Parser.mkInputContext sourceText (if filePath.isEmpty then relPath else filePath)
   -- Parser offsets refer to its input, which can differ from the source at CRLF line endings.
   let fullText := ictx.inputString
   let (hdrCur, hdrParser, hdrParseMsgs) ← Parser.parseHeader ictx
@@ -2440,7 +2485,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     | some n => { stMut0 with maxFiles := max 1 n }
     | none => stMut0
   let maxFiles := stMut0.maxFiles
-  let versions := cachedVersions stMut0.fileCaches cacheKey
+  let versions ← (cachedVersions stMut0.fileCaches cacheKey).mapM (·.dropOutdated)
   -- `interface` runs on `staleProofs` states too: it reads each constant from the state of the command that
   -- declared it (`fileConstant?`), which is current. Not on `staleAxioms` ones, where a later proof elaborated
   -- afresh could use an auxiliary lemma the edit added, and it splices only when an edit kept those.
@@ -2545,6 +2590,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     let slice := sliceBytes fullText startB pNext.pos.byteIdx
     let cached? := stMut.target?.filter fun t =>
       t.cacheKey == cacheKey && t.prevId == prevId && t.startByte == startB && t.cmdSlice == slice
+    let cached? ← cached?.filterM (·.includes.current)
     let targetHit := cached?.isSome
     let found? ← match cached? with
       | some t => pure (some t)

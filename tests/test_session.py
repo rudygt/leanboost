@@ -244,6 +244,43 @@ class TestFileSession(unittest.TestCase):
             self.assertEqual((res["status"], res["proof_status"]), ("proved", "Completed"), (line, tactic, res))
         self.assertEqual(self.pool.try_tactic(f, 3, "exact Nat.mul_comm _ _")["status"], "error")
 
+    def test_include_str_reads_files_next_to_the_source(self) -> None:
+        (self.tmp / "data.txt").write_text("top", encoding="utf-8")
+        (self.tmp / "Sub").mkdir()
+        (self.tmp / "Sub" / "data.txt").write_text("sub", encoding="utf-8")
+        src = 'def d : String := include_str "data.txt"\n#eval d\nexample : String := by\n  exact ""\n'
+        for f, text in ((self.tmp / "Top.lean", "top"), (self.tmp / "Sub" / "In.lean", "sub")):
+            f.write_text(src, encoding="utf-8")
+            res = self.pool.check(f)
+            self.assertEqual(self._diags(res), [(2, "information", f'"{text}"')], res)
+            self.assertEqual(self._diags(res), self._lean(f))
+            res = self.pool.try_tactic(f, 4, 'exact include_str "data.txt"')
+            self.assertEqual((res["status"], res["proof_status"]), ("proved", "Completed"), res)
+            many = self.pool.try_many(f, 4, ['exact include_str "none.txt"', 'exact include_str "data.txt"'])
+            self.assertEqual([r["status"] for r in many["results"]], ["error", "proved"], many)
+
+    def test_a_changed_include_str_file_is_read_again(self) -> None:
+        data, f = self.tmp / "data.txt", self.tmp / "Inc.lean"
+        src = ('theorem a : 1 = 1 := by\n  rfl\ndef d : String := include_str "data.txt"\ndef n := d.length\n'
+               "#eval d\ntheorem b : 2 = 2 := by\n  rfl\n")
+        f.write_text(src, encoding="utf-8")
+        for text in ("one", "two"):
+            data.write_text(text, encoding="utf-8")
+            res = self.pool.check(f)
+            self.assertEqual(self._diags(res), [(5, "information", f'"{text}"')], res)
+        self.assertGreater(self.pool.check(f)["cached_cmds"], 3)  # unchanged: nothing is elaborated again
+        # Changed together with a proof above it.
+        data.write_text("three", encoding="utf-8")
+        f.write_text(src.replace("1 = 1 := by\n  rfl", "1 = 1 := by\n  simp"), encoding="utf-8")
+        self.assertEqual(self._diags(self.pool.check(f)), [(5, "information", '"three"')])
+        # A file that was missing, and a command that `goals` has kept.
+        data.unlink()
+        self.assertEqual([d[:2] for d in self._diags(self.pool.check(f))][0], (3, "error"))
+        f.write_text('example : (include_str "data.txt") = "x" := by\n  rfl\n', encoding="utf-8")
+        for text in ("x", "y"):
+            data.write_text(text, encoding="utf-8")
+            self.assertEqual(self.pool.goals(f, 2)["goals_before"], [f'⊢ "{text}" = "x"'])
+
     def test_try_accepts_semicolon_and_multiline_tactic_sequences(self) -> None:
         f = self.tmp / "TrySeq.lean"
         f.write_text(
