@@ -424,9 +424,18 @@ partial def Tm.runs (i : Nat) : Tm → Bool
   | .lit _ | .unknown | .var _ => false
   | .un _ _ a => a.runs i
   | .bin _ _ a b => a.runs i || b.runs i
-  | .ite c a b => c.mentions i || a.runs i || b.runs i
+  | .ite c a b => c.runs i || a.runs i || b.runs i
   | .app f args => f == i || args.any (·.mentions i)
   | .code _ vars => vars.contains i
+
+partial def Fm.runs (i : Nat) : Fm → Bool
+  | .lit _ | .unknown => false
+  | .cmp _ _ a b => a.runs i || b.runs i
+  | .and a b | .or a b | .imp a b | .iff a b => a.runs i || b.runs i
+  | .not a => a.runs i
+  -- Not a function of the file, but too slow to look for a root in.
+  | .all _ _ b | .ex _ _ b => b.mentions i
+  | .tm a => a.runs i
 
 partial def Tm.hasUnknown : Tm → Bool
   | .unknown => true
@@ -447,6 +456,67 @@ partial def Fm.hasUnknown : Fm → Bool
 /-- Not worth looking under a second quantifier. -/
 partial def Fm.closedGuard : Fm → Bool
   | _ => false
+end
+
+/-- Whether the term is `c * x + d` in variable `x`, whatever the value of `x`: an equation between two of these has one
+solution, or does not depend on `x`. Not so for `x - 10` over `Nat`, `max x 5` or `|x|`. -/
+partial def Tm.affine (i : Nat) (t : Tm) : Bool :=
+  !t.mentions i || match t with
+    | .var _ => true
+    | .un .neg _ a => a.affine i
+    | .bin .add _ a b => a.affine i && b.affine i
+    | .bin .sub ty a b => ty != .nat && a.affine i && b.affine i
+    | .bin .mul _ a b => (a.affine i && !b.mentions i) || (!a.mentions i && b.affine i)
+    | .bin .div ty a b => (ty == .rat || ty == .real) && a.affine i && !b.mentions i
+    | _ => false
+
+mutual
+/-- The numbers of a term, with those that a part of it without variables comes to, as `-50`, `0.15` and `3 / 20`; and
+whether it has no variables itself. -/
+partial def Tm.numbers (d : Defs) (t : Tm) : Array Rat × Bool :=
+  let (parts, closed) : Array Rat × Bool := match t with
+    | .lit _ => (#[], true)
+    | .un _ _ a => a.numbers d
+    | .bin _ _ a b => let (x, c) := a.numbers d; let (y, c') := b.numbers d; (x ++ y, c && c')
+    | .ite c a b => (c.numbers d ++ (a.numbers d).1 ++ (b.numbers d).1, false)
+    | .app _ args => (args.foldl (init := #[]) fun out a => out ++ (a.numbers d).1, false)
+    | _ => (#[], false)
+  match (if closed then t.eval d #[] else none) with
+  | some (.num v) => (#[v] ++ parts, closed)
+  | _ => (parts, closed)
+
+partial def Fm.numbers (d : Defs) : Fm → Array Rat
+  | .lit _ | .unknown => #[]
+  | .cmp _ _ a b => (a.numbers d).1 ++ (b.numbers d).1
+  | .and a b | .or a b | .imp a b | .iff a b => a.numbers d ++ b.numbers d
+  | .not a | .all _ _ a | .ex _ _ a => a.numbers d
+  | .tm a => (a.numbers d).1
+end
+
+mutual
+/-- How far the formula is from being `want` at these values: 0 when it is. For the local search. -/
+partial def Fm.miss (d : Defs) (env : Array Rat) (want : Bool) (f : Fm) : Option Rat :=
+  match f with
+  | .cmp c ty a b => do
+    let x ← (← a.eval d env).num?
+    let y ← (← b.eval d env).num?
+    if (← evalCmp c ty x y) == want then return 0
+    match c, want with
+    | .le, _ | .lt, _ => return (if x < y then y - x else x - y) + mkRat 1 1048576
+    | .eq, true => return if x < y then y - x else x - y
+    | _, _ => return 1
+  | .and a b => if want then both a true b true else either a false b false
+  | .or a b => if want then either a true b true else both a false b false
+  | .imp a b => if want then either a false b true else both a true b false
+  | .not a => a.miss d env !want
+  | f => do return if (← f.eval d env) == want then 0 else 1
+where
+  both (a : Fm) (x : Bool) (b : Fm) (y : Bool) : Option Rat := do
+    return (← a.miss d env x) + (← b.miss d env y)
+  either (a : Fm) (x : Bool) (b : Fm) (y : Bool) : Option Rat :=
+    match a.miss d env x, b.miss d env y with
+    | some u, some v => some (if u ≤ v then u else v)
+    | u, v => u <|> v
 end
 
 /-! ## Reading Lean expressions -/
@@ -775,12 +845,21 @@ partial def conjuncts : Fm → Array Fm
   | .and a b => conjuncts a ++ conjuncts b
   | f => #[f]
 
+/-- An equation, or the two sides of an inequality, to solve for one variable. -/
+structure Eqn where
+  lhs    : Tm
+  rhs    : Tm
+  /-- Both sides are affine in the variable, so that a solution is the only one. -/
+  affine : Bool
+
+def Eqn.of (i : Nat) (a b : Tm) : Eqn := { lhs := a, rhs := b, affine := a.affine i && b.affine i }
+
 structure Step where
   var    : Nat
   /-- Equations that give the variable its value once the ones before it have theirs. -/
-  solve  : Array (Tm × Tm) := #[]
+  solve  : Array Eqn := #[]
   /-- The sides of inequalities that bound it then: the values around the bound are the first to try. -/
-  bounds : Array (Tm × Tm) := #[]
+  bounds : Array Eqn := #[]
   /-- Hypotheses to check from here on, and whether the goal can be. -/
   checks : Array Fm := #[]
   goal   : Bool := false
@@ -796,19 +875,28 @@ structure Problem where
   literals : Array Rat
   hasCode  : Bool
 
-/-- The one value of variable `i` for which `a = b` when both sides are linear in it. -/
-def linearRoot (p : Problem) (env : Array Rat) (i : Nat) (a b : Tm) : Option Rat × Bool := Id.run do
-  -- A function of the file may take forever at the values below.
-  if a.runs i || b.runs i then return (none, false)
+/-- Solutions for variable `i`, exact ones only. For an equation that is not affine they are the ones that a straight
+line through nearby points gives, such as 5 and -5 for `|x| = 5`, and there may be others. -/
+def Eqn.roots (p : Problem) (env : Array Rat) (i : Nat) (q : Eqn) : Array Rat := Id.run do
   let diff (v : Rat) : Option Rat := do
     let env := env.set! i v
-    return (← (← a.eval p.defs env).num?) - (← (← b.eval p.defs env).num?)
-  -- Far from 0, where `Nat` subtraction is not cut off.
-  let some d0 := diff 1000 | return (none, false)
-  let some d1 := diff 1001 | return (none, false)
-  let some d2 := diff 1002 | return (none, false)
-  if d1 == d0 then return (none, false)
-  return (some (1000 - d0 / (d1 - d0)), d2 - d1 == d1 - d0)
+    return (← (← q.lhs.eval p.defs env).num?) - (← (← q.rhs.eval p.defs env).num?)
+  let line (v : Rat) : Option Rat := do
+    let d0 ← diff v
+    let d1 ← diff (v + 1)
+    if d1 == d0 then none else some (v - d0 / (d1 - d0))
+  if q.affine then return (line 0).toArray
+  -- A function of the file may take forever at the values below.
+  if q.lhs.runs i || q.rhs.runs i then return #[]
+  let ty := p.tys[i]!
+  let mut out := #[]
+  -- Near 0, far from it, and at the numbers of the statement: `900 - x` over `Nat` is flat from 900 on.
+  let signed : Array Rat := if ty == .nat then #[] else #[-1000, -2]
+  for v in #[0, 1000] ++ signed ++ p.literals do
+    if ty == .nat && v < 0 then continue
+    if let some r := line v then
+      if !out.contains r && diff r == some 0 then out := out.push r
+  return out
 
 /-- The order to choose values in: a variable that an equation fixes at once, else the one that completes most, but
 not one that an equation could give later (`η` in `s ^ 3 = η`) while there is another. -/
@@ -816,7 +904,8 @@ def plan (p : Problem) (free : Array Nat) : Array Step := Id.run do
   let ones := Array.replicate p.size (2 : Rat)
   let given := free.filter fun i => p.hyps.any fun f =>
     match f with
-    | .cmp .eq _ a b => f.mentions i && free.any (fun j => j != i && f.mentions j) && (linearRoot p ones i a b).2
+    | .cmp .eq _ a b => f.mentions i && free.any (fun j => j != i && f.mentions j) && a.affine i && b.affine i &&
+      !((Eqn.of i a b).roots p ones i).isEmpty
     | _ => false
   let mut left := free
   let mut steps : Array Step := #[]
@@ -824,13 +913,14 @@ def plan (p : Problem) (free : Array Nat) : Array Step := Id.run do
   let mut todo := p.hyps
   let mut goalDone := false
   while !left.isEmpty do
-    let solvable (i : Nat) : Array (Tm × Tm) := todo.filterMap fun f =>
+    let solvable (i : Nat) : Array Eqn := todo.filterMap fun f =>
       match f with
-      | .cmp .eq _ a b => if f.mentions i && known left f == 1 then some (a, b) else none
+      | .cmp .eq _ a b => if f.mentions i && known left f == 1 then some (.of i a b) else none
       | _ => none
-    let bounds (i : Nat) : Array (Tm × Tm) := todo.filterMap fun f =>
+    let bounds (i : Nat) : Array Eqn := (todo.push p.goal).filterMap fun f =>
       match f with
-      | .cmp .le _ a b | .cmp .lt _ a b => if f.mentions i && known left f == 1 then some (a, b) else none
+      | .cmp .le _ a b | .cmp .lt _ a b | .not (.cmp _ _ a b) =>
+        if f.mentions i && known left f == 1 then some (.of i a b) else none
       | _ => none
     let mut best := left[0]!
     let mut bestScore : Nat × Nat := (0, 0)
@@ -866,6 +956,9 @@ def natRange (n : Nat) : Array Rat := (Array.range (n + 1)).map fun (k : Nat) =>
 /-- The values to try for a variable in `round`; small numbers first, and those around the numbers in the goal. -/
 def pool (ty : Ty) (round : Nat) (few : Bool) (literals : Array Rat) : Array Rat := Id.run do
   let near := literals.foldl (init := #[]) fun out c => out ++ #[c, c + 1, c - 1]
+  -- For `x ^ 2 = 0.0225`, and the other sign of everything.
+  let roots := literals.filterMap fun c => if c ≤ 0 then none else ratSqrt c
+  let near := if ty == .nat then near ++ roots else (near ++ roots) ++ (near ++ roots).map (- ·)
   let upTo : Nat := if few then #[12, 60, 400].getD round 2000 else #[3, 7, 16].getD round 40
   let base : Array Rat := match ty with
     | .nat => natRange upTo ++ (if round == 0 then literals else near)
@@ -889,6 +982,8 @@ structure Budget where
   /-- Values chosen so far, in all, and the limit for the current run. -/
   tried    : IO.Ref Nat
   limit    : Nat
+  /-- Whether there were values at which the goal could not be computed. -/
+  undecided : IO.Ref Bool
 
 /-- Depth-first search: `true` as soon as all steps have a value; `env` then holds them. -/
 partial def dfs (p : Problem) (steps : Array Step) (pools : Array (Array Rat)) (needGoal : Bool) (b : Budget)
@@ -897,17 +992,16 @@ partial def dfs (p : Problem) (steps : Array Step) (pools : Array (Array Rat)) (
   let ty := p.tys[s.var]!
   let mut values := pools[s.var]!
   let mut fixed := false
-  for (l, r) in s.solve do
+  for q in s.solve do
     unless fixed do
-      match linearRoot p (← env.get) s.var l r with
-      | (some v, true) => values := #[v]; fixed := true
-      | (some v, false) => values := #[v] ++ values
-      | (none, _) => pure ()
+      let roots := q.roots p (← env.get) s.var
+      fixed := q.affine && !roots.isEmpty
+      values := if fixed then roots else roots ++ values
   unless fixed do
     let e ← env.get
     let mut near : Array Rat := #[]
-    for (l, r) in s.bounds do
-      if let (some v, _) := linearRoot p e s.var l r then
+    for q in s.bounds do
+      for v in q.roots p e s.var do
         let v := if ty matches .rat | .real then v else v.floor
         near := near ++ #[v, v + 1, v - 1]
     -- After the small numbers, which make for answers that are easier to read.
@@ -921,7 +1015,11 @@ partial def dfs (p : Problem) (steps : Array Step) (pools : Array (Array Rat)) (
     env.modify (·.set! s.var v)
     let e ← env.get
     unless s.checks.all (fun f => f.eval p.defs e != some false) do continue
-    if s.goal && needGoal && p.goal.eval p.defs e != some false then continue
+    if s.goal && needGoal then
+      match p.goal.eval p.defs e with
+      | some false => pure ()
+      | some true => continue
+      | none => b.undecided.set true; continue
     if ← dfs p steps pools needGoal b env (k + 1) then return true
   return false
 
@@ -934,6 +1032,85 @@ def shuffle (xs : Array Rat) (gen : StdGen) : Array Rat × StdGen := Id.run do
     xs := xs.swapIfInBounds i j
   return (xs, gen)
 
+/-- Give the variables that an affine equation determines their value; `none` when it is not of their type. -/
+def settle (p : Problem) (steps : Array Step) (env : Array Rat) : Option (Array Rat) := Id.run do
+  let mut env := env
+  for s in steps do
+    if let some q := s.solve.find? (·.affine) then
+      if let some v := (q.roots p env s.var)[0]? then
+        unless p.tys[s.var]!.has v do return none
+        env := env.set! s.var v
+  return some env
+
+/-- Walk downhill from several places towards values at which the hypotheses hold and the goal fails, for the narrow
+gaps that fixed values step over, as `(x - 5/8)^2 < 1/1000`. The steps are halved down to 1/4096. -/
+def descend (p : Problem) (steps : Array Step) (starts : Array (Array Rat)) (needGoal : Bool) (tried : IO.Ref Nat)
+    (deadline : Nat) : IO (Option (Array Rat)) := do
+  let moving := (steps.filter fun s => !s.solve.any (·.affine) && (p.defs.fns.getD s.var none).isNone).map (·.var)
+  if moving.isEmpty || p.hasCode then return none
+  let holds (e : Array Rat) : Bool :=
+    p.hyps.all (fun f => f.eval p.defs e != some false) && (!needGoal || p.goal.eval p.defs e == some false)
+  let score (e : Array Rat) : Option Rat := do
+    let mut sum := 0
+    for f in p.hyps do sum := sum + (f.miss p.defs e true).getD 0
+    if needGoal then sum := sum + (← p.goal.miss p.defs e false)
+    return sum
+  /- The best of some moves, each a change to a few variables. -/
+  let best (e : Array Rat) (now : Rat) (moves : Array (Array (Nat × Rat))) : IO (Option (Array Rat × Rat)) := do
+    let mut out := none
+    let mut least := now
+    for m in moves do
+      let e' := m.foldl (init := e) fun e (i, v) => e.set! i (e[i]! + v)
+      unless m.all fun (i, _) => p.tys[i]!.has e'[i]! do continue
+      tried.modify (· + 1)
+      if let some e' := settle p steps e' then
+        if let some v := score e' then
+          if v < least then
+            least := v
+            out := some (e', v)
+    return out
+  for start in starts do
+    let some e0 := settle p steps start | continue
+    let some v0 := score e0 | continue
+    let mut e := e0
+    let mut now := v0
+    let mut size : Rat := 1
+    for _ in [0:200] do
+      if now == 0 || (← IO.monoMsNow) > deadline then break
+      let step (i : Nat) : Rat := match p.tys[i]! with
+        | .rat | .real => size
+        | .nat | .int => if size < 1 then 1 else size
+        | .bool | .prop => if e[i]! == 0 then 1 else -1
+      let single := moving.foldl (init := #[]) fun out i => out ++ #[#[(i, step i)], #[(i, -step i)]]
+      let mut next ← best e now single
+      if next.isNone && moving.size ≤ 5 then
+        let mut double := #[]
+        for i in moving do
+          for j in moving do
+            if i < j then
+              for (a, b) in ([(1, 1), (1, -1), (-1, 1), (-1, -1)] : List (Rat × Rat)) do
+                double := double.push #[(i, a * step i), (j, b * step j)]
+        next ← best e now double
+      match next with
+      | some (e', v) => e := e'; now := v; size := size * 2
+      | none =>
+        size := size / 2
+        if size < mkRat 1 4096 then break
+    if holds e then
+      -- The same with simpler numbers, when they do as well.
+      for i in moving do
+        if p.tys[i]! matches .rat | .real then
+          for d in ([1, 2, 3, 4, 5, 6, 8, 10, 16, 20, 50, 100, 1000] : List Rat) do
+            if e[i]!.den == 1 then break
+            let low : Rat := ((e[i]! * d).floor : Int) / d
+            let simple := #[low, low + 1 / d].filterMap fun v => settle p steps (e.set! i v)
+            if let some e' := simple.find? holds then
+              e := e'
+              break
+      return some e
+    if (← IO.monoMsNow) > deadline then return none
+  return none
+
 structure Found where
   env?      : Option (Array Rat) := none
   tried     : Nat := 0
@@ -945,8 +1122,10 @@ def search (p : Problem) (free : Array Nat) (needGoal : Bool) (deadline : Nat) :
   let steps := plan p free
   let tried ← IO.mkRef 0
   let env ← IO.mkRef (Array.replicate p.size (0 : Rat))
+  let undecided ← IO.mkRef false
   let done (complete? : Option Nat) (hit : Bool) : IO Found := do
     let e ← env.get
+    let complete? := if ← undecided.get then none else complete?
     return { env? := if hit then some e else none, tried := ← tried.get, complete? }
   -- Without a variable to choose, the statement is true or false as it stands.
   if steps.isEmpty then
@@ -961,12 +1140,27 @@ def search (p : Problem) (free : Array Nat) (needGoal : Bool) (deadline : Nat) :
     | none => pool (p.tys.getD i .prop) round few p.literals
   let mut complete? : Option Nat := none
   let mut gen := mkStdGen 20261230
-  for round in [0:4] do
+  -- Before the larger ranges when there are fractions, whose gaps those do not close.
+  let localAt := if free.any fun i => (p.tys[i]! matches .rat | .real) && (p.defs.fns.getD i none).isNone then 2 else 4
+  for round in [0:5] do
     let t0 ← IO.monoMsNow
+    if round == localAt then
+      let mut starts := #[Array.replicate p.size (0 : Rat), Array.replicate p.size (1 : Rat)]
+      let mut near := poolsFor 1
+      for _ in [0:14] do
+        for i in [0:near.size] do
+          let (xs, g) := shuffle near[i]! gen
+          gen := g
+          near := near.set! i xs
+        starts := starts.push (near.map (·.getD 0 0))
+      if let some e ← descend p steps starts needGoal tried (t0 + (deadline - t0) / 2) then
+        env.set e
+        return ← done complete? true
+    if round == 4 then break
     let n0 ← tried.get
     let pools := poolsFor round
     let limit := n0 + 60000
-    let b : Budget := { deadline, tried, limit }
+    let b : Budget := { deadline, tried, limit, undecided }
     if ← dfs p steps pools needGoal b env 0 then return ← done complete? true
     let n ← tried.get
     let t ← IO.monoMsNow
@@ -1160,9 +1354,8 @@ def ppRat (v : Rat) (ty : Ty) : String :=
   | .prop => if v == 1 then "True" else "False"
   | _ => if v.den == 1 then toString v.num else s!"{v.num}/{v.den}"
 
-/-- The numbers written in an expression. -/
+/-- The natural numbers written in an expression. -/
 partial def literalsOf (e : Expr) : Array Rat :=
-  let found := e.foldlM (m := StateM (Array Rat)) (fun _ _ => pure ()) () |>.run #[] |>.2
   let rec go (e : Expr) (out : Array Rat) : Array Rat :=
     match e with
     | .lit (.natVal n) => if n ≤ 100000 && !out.contains (n : Int) then out.push (n : Int) else out
@@ -1171,7 +1364,7 @@ partial def literalsOf (e : Expr) : Array Rat :=
     | .letE _ t v b _ => go b (go v (go t out))
     | .mdata _ e | .proj _ _ e => go e out
     | _ => out
-  go e found
+  go e #[]
 
 /-- Constants of the project that a check may have to unfold. -/
 def projectConstants (es : Array Expr) : MetaM (Array Name) := do
@@ -1218,12 +1411,17 @@ def run (goal : MVarId) (budgetMs : Nat) : MetaM Json := do
     let vars := st.vars
     let used (i : Nat) : Bool := goalForm.mentions i || parts.any (·.mentions i)
     let free := (Array.range vars.size).filter fun i => !vars[i]!.bound && used i
-    let literals := (hyps.map (·.type)).push target |>.foldl (init := #[]) fun out e =>
-      (literalsOf e).foldl (init := out) fun out c => if out.contains c then out else out.push c
+    let defs : Defs := { codes := st.codes, fns := vars.map (·.fn?) }
+    -- Those of the terms that were read, and then those that only the text has, as in `f 977`.
+    let most : Rat := if st.codes.isEmpty then 1000000000000 else 100000
+    let literals := goalForm.numbers defs ++ parts.foldl (init := #[]) (fun out f => out ++ f.numbers defs) ++
+      ((hyps.map (·.type)).push target).foldl (init := #[]) fun out e => out ++ literalsOf e
+    let literals := literals.foldl (init := #[]) fun out c =>
+      if out.contains c || c > most || c < -most || ratBits c > 64 then out else out.push c
     let p : Problem := {
-      defs := { codes := st.codes, fns := vars.map (·.fn?) }
+      defs
       tys := vars.map (·.ty), size := vars.size, hyps := parts, goal := goalForm
-      literals := literals.extract 0 8, hasCode := !st.codes.isEmpty }
+      literals := literals.extract 0 12, hasCode := !st.codes.isEmpty }
     let show_ (e : Expr) : MetaM Json := return .str (toString (← ppExpr e))
     -- Hypotheses that arithmetic tactics do not see as such, and what they say.
     let mut hidden : Array Json := #[]

@@ -68,6 +68,37 @@ class TestRefute(unittest.TestCase):
         self.assert_false("(n : Nat) : ∃ k, k < n ∧ n = 2 * k", n="0")
         self.assert_false(": 2 + 2 = 5")
 
+    def test_an_equation_with_more_than_one_solution(self) -> None:
+        """A straight line through two points gives one solution of `x - 10 = 0`, but there are eleven."""
+        self.assert_false("(x : Nat) (h : x - 10 = 0) : x = 10", x="0")
+        self.assert_false("(x : Nat) (h : max x 5 = 5) : x = 5", x="0")
+        self.assert_false("(x : Int) (h : max x 5 = 5) : 0 ≤ x")
+        self.assert_false("(x : Int) (h : (x.natAbs : Int) = 5) : x = 5", x="-5")
+        self.assert_false("(a b : Nat) (h : a - b = 0) (h' : b = 7) : a = 7", a="0", b="7")
+
+    def test_an_equation_that_is_flat_far_from_zero(self) -> None:
+        self.assert_false("(x a b c : Nat) (h : 900 - x = 123) : x + a * b * c < 700", x="777")
+        self.assert_false("(x : Rat) (h : min x 900 = 77/13) : x < 0", x="77/13")
+        self.assert_false("(x : Rat) (h : (if x < 900 then x else 900) = 77/13) : x < 0", x="77/13")
+
+    def test_negative_numbers_and_fractions_of_the_statement(self) -> None:
+        self.assert_false("(x y z : Int) (h : x * y * z = 5000) : x ≠ -50", x="-50")
+        self.assert_false("(x : Int) : x * x * x ≠ -5000 * 5000 * 5000", x="-5000")
+        self.assert_false("(x : Rat) : x ≠ 0.15", x="3/20")
+        self.assert_false("(x : Rat) : x ≠ 3/20", x="3/20")
+        self.assert_false("(x : Rat) (h : x * x = 0.0225) : x ≤ 0", x="3/20")
+
+    def test_a_narrow_gap(self) -> None:
+        self.assert_false("(x : Rat) : 0 ≤ (x - 5/8) * (x - 5/8) - 1/1000")
+        self.assert_false("(x : Rat) : 0 < x * x - 27/10 * x + 1822/1000")
+        self.assert_false("(x y : Rat) : 1/1000 < (x*x - 2*y) * (x*x - 2*y) + (y - 1.37) * (y - 1.37)")
+
+    def test_every_value_is_only_said_when_the_goal_was_computed(self) -> None:
+        self.assertEqual(self.refute("(x : Nat) (h : x - 10 = 3) : x = 13")["complete_to"], 2000)
+        # Whether this holds is not known at any `n`: the quantifier has no bound.
+        res = self.refute("(n : Nat) : 0 ≤ n ∧ ∀ k, n * k = k * n")
+        self.assertEqual((res["status"], res["complete_to"]), ("none_found", None), res)
+
     def test_functions_of_the_file_are_run(self) -> None:
         self.assert_false("(s a b : Nat) (hs : 0 < s) : step s (a + b) = step s a + step s b")
         self.assert_false("(n : Nat) : noDivisor (n^2 + n + 41) = true")
@@ -107,7 +138,7 @@ class TestRefute(unittest.TestCase):
 
     def test_numbers_too_large_to_write_down(self) -> None:
         """`huge 6` has 805 million binary digits: only its exponent is computed."""
-        self.assert_false("(x m : Nat) (hm : 6 ≤ m) (hx : 2 ≤ x) (h : x < huge m) : x < 2 * m", x="12", m="6")
+        self.assert_false("(x m : Nat) (hm : 6 ≤ m) (hx : 2 ≤ x) (h : x < huge m) : x < 2 * m", m="6")
         self.assert_false("(m : Nat) (h : 6 ≤ m) : huge m ≤ m ^ 10", m="6")
         self.assertEqual(self.refute("(m : Nat) (h : 6 ≤ m) : m < huge m", budget=0.3)["status"], "none_found")
 

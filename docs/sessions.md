@@ -108,15 +108,17 @@ FALSE at s = 2, a = 1, b = 1 (checked by Lean)
   hypothesis that could not be read is left out. The goal may still be true, but `omega` and `linarith` will not prove
   it without another fact. The answer names those terms and hypotheses.
 - **`NO COUNTEREXAMPLE`**: nothing found, which does not prove the goal. For natural numbers it says up to which number
-  every value was tried.
+  every value was tried, when it could compute the goal at all of them.
 - **`NO VALUES`**: nothing that was tried satisfies the hypotheses. They may contradict each other.
 - A hypothesis that `omega` and `linarith` may not see, such as `h : j.le i` or `h : Big n`, is shown as the relation it
   stands for. If one of them closes the goal once that is spelled out, the answer has the tactic.
 
 It reads arithmetic over `Nat`, `Int`, `Rat`, `Real`, `Bool` and `Prop`, with bounded quantifiers, and tries simple
 functions for a function variable. Functions of the file are compiled and run on small values. Numbers too large to
-write down, such as `2 ^ (48 * (2 ^ m) ^ 4)`, are compared by their exponents. It does not look for lists, sets or other
-structures. `--budget` sets the seconds to search (1.5). The exit code is 1 when the goal is false.
+write down, such as `2 ^ (48 * (2 ^ m) ^ 4)`, are compared by their exponents. It tries small numbers, those around the
+numbers of the statement and the solutions of its equations, and then walks downhill towards a counterexample, which
+finds gaps about 1/1000 wide between them. `Real.exp`, `Real.log`, `Real.sin` and `Real.cos` can be any number to it. It
+does not look for lists, sets or other structures. `--budget` sets the seconds to search (1.5). The exit code is 1 when the goal is false.
 
 ## Dry-run overlays (`--content` and `--edits`)
 
