@@ -1,0 +1,452 @@
+{
+  "Zeta23.PsiC.psiC_eq_psiA": {
+    "control": [
+      4,
+      54027
+    ],
+    "raw": [
+      1,
+      49186
+    ],
+    "less-auto": [
+      1,
+      49186
+    ],
+    "direct": [
+      1,
+      49186
+    ]
+  },
+  "Zeta23.PsiC.psi_nonneg": {
+    "control": [
+      45,
+      991009
+    ],
+    "raw": [
+      39,
+      1162683
+    ],
+    "less-auto": [
+      39,
+      1162683
+    ],
+    "direct": [
+      39,
+      1162683
+    ]
+  },
+  "Zeta23.PsiC.psi_even": {
+    "control": [
+      4,
+      2593826
+    ],
+    "raw": [
+      4,
+      2593336
+    ],
+    "less-auto": [
+      4,
+      2593336
+    ],
+    "direct": [
+      4,
+      2593336
+    ]
+  },
+  "Zeta23.PsiC.psi_le_L": {
+    "control": [
+      13,
+      156702
+    ],
+    "raw": [
+      5,
+      1145098
+    ],
+    "less-auto": [
+      13,
+      156825
+    ],
+    "direct": [
+      13,
+      156825
+    ]
+  },
+  "Zeta23.PsiC.psi_mul_abs_le": {
+    "control": [
+      40,
+      622342
+    ],
+    "raw": [
+      39,
+      620245
+    ],
+    "less-auto": [
+      39,
+      619869
+    ],
+    "direct": [
+      39,
+      619869
+    ]
+  },
+  "Zeta23.PsiC.psi_mul_sq_le": {
+    "control": [
+      68,
+      1055085
+    ],
+    "raw": [
+      45,
+      835523
+    ],
+    "less-auto": [
+      45,
+      835382
+    ],
+    "direct": [
+      45,
+      835382
+    ]
+  },
+  "Zeta23.PsiC.psi_abs": {
+    "control": [
+      11,
+      476887
+    ],
+    "raw": [
+      4,
+      3236639
+    ],
+    "less-auto": [
+      11,
+      476824
+    ],
+    "direct": [
+      11,
+      476824
+    ]
+  },
+  "Zeta23.PsiC.psi_measurable": {
+    "control": [
+      162,
+      986434
+    ],
+    "raw": [
+      13,
+      431218
+    ],
+    "less-auto": [
+      13,
+      431329
+    ],
+    "direct": [
+      13,
+      431329
+    ]
+  },
+  "Zeta23.PsiC.psi_le_rpow_neg_two": {
+    "control": [
+      45,
+      376539
+    ],
+    "raw": [
+      22,
+      329860
+    ],
+    "less-auto": [
+      22,
+      330011
+    ],
+    "direct": [
+      22,
+      330011
+    ]
+  },
+  "Zeta23.PsiC.psiMaj_integrable": {
+    "control": [
+      126,
+      1723165
+    ],
+    "raw": [
+      62,
+      1557442
+    ],
+    "less-auto": [
+      62,
+      1558249
+    ],
+    "direct": [
+      62,
+      1558249
+    ]
+  },
+  "Zeta23.PsiC.psi_le_psiMaj": {
+    "control": [
+      271,
+      4010356
+    ],
+    "raw": [
+      237,
+      4097884
+    ],
+    "less-auto": [
+      237,
+      4098541
+    ],
+    "direct": [
+      237,
+      4098541
+    ]
+  },
+  "Zeta23.PsiC.psiints_consts": {
+    "control": [
+      52,
+      2281086
+    ],
+    "raw": [
+      46,
+      3033157
+    ],
+    "less-auto": [
+      48,
+      2171892
+    ],
+    "direct": [
+      48,
+      2171892
+    ]
+  },
+  "Zeta23.PsiC.indicator_psi_le": {
+    "control": [
+      459,
+      2322747
+    ],
+    "raw": [
+      442,
+      2424969
+    ],
+    "less-auto": [
+      442,
+      2424637
+    ],
+    "direct": [
+      442,
+      2424637
+    ]
+  },
+  "Zeta23.PsiC.integral_psi_Ioi_le": {
+    "control": [
+      759,
+      8062692
+    ],
+    "raw": [
+      646,
+      8846244
+    ],
+    "less-auto": [
+      649,
+      7289522
+    ],
+    "direct": [
+      649,
+      7289524
+    ]
+  },
+  "Zeta23.PsiC.integral_psi_sq_mul_abs_le": {
+    "control": [
+      1469,
+      12008822
+    ],
+    "raw": [
+      1210,
+      22451745
+    ],
+    "less-auto": [
+      1211,
+      16011274
+    ],
+    "direct": [
+      1252,
+      11354447
+    ]
+  },
+  "Zeta23.PsiC.integral_psi_sq_le": {
+    "control": [
+      846,
+      6552057
+    ],
+    "raw": [
+      722,
+      13927373
+    ],
+    "less-auto": [
+      726,
+      8212548
+    ],
+    "direct": [
+      731,
+      6696134
+    ]
+  },
+  "Zeta23.PsiC.psi_integrable": {
+    "control": [
+      57,
+      508375
+    ],
+    "raw": [
+      57,
+      508232
+    ],
+    "less-auto": [
+      57,
+      508320
+    ],
+    "direct": [
+      57,
+      508348
+    ]
+  },
+  "Zeta23.PsiC.psi_sq_integrable": {
+    "control": [
+      61,
+      1722965
+    ],
+    "raw": [
+      60,
+      1726431
+    ],
+    "less-auto": [
+      60,
+      1726942
+    ],
+    "direct": [
+      60,
+      1727155
+    ]
+  },
+  "Zeta23.PsiC.psi_sq_mul_abs_integrable": {
+    "control": [
+      65,
+      2138442
+    ],
+    "raw": [
+      64,
+      2112255
+    ],
+    "less-auto": [
+      64,
+      2113384
+    ],
+    "direct": [
+      64,
+      2112331
+    ]
+  },
+  "Zeta23.PsiC.integral_sq_mul_abs_le_of_le_psi": {
+    "control": [
+      77,
+      1305102
+    ],
+    "raw": [
+      63,
+      1228758
+    ],
+    "less-auto": [
+      63,
+      1229125
+    ],
+    "direct": [
+      63,
+      1228658
+    ]
+  },
+  "Zeta23.PsiC.momMaj_integrable": {
+    "control": [
+      130,
+      1696992
+    ],
+    "raw": [
+      66,
+      1531850
+    ],
+    "less-auto": [
+      66,
+      1531156
+    ],
+    "direct": [
+      66,
+      1531218
+    ]
+  },
+  "Zeta23.PsiC.integral_momMaj": {
+    "control": [
+      656,
+      3682838
+    ],
+    "raw": [
+      439,
+      3072259
+    ],
+    "less-auto": [
+      439,
+      3070853
+    ],
+    "direct": [
+      439,
+      3071632
+    ]
+  },
+  "Zeta23.PsiC.sq_mul_sq_le_momMaj": {
+    "control": [
+      493,
+      7531209
+    ],
+    "raw": [
+      402,
+      9173554
+    ],
+    "less-auto": [
+      402,
+      9169615
+    ],
+    "direct": [
+      436,
+      8050820
+    ]
+  },
+  "Zeta23.PsiC.integrable_sq_mul_sq_of_bounds": {
+    "control": [
+      32,
+      681842
+    ],
+    "raw": [
+      32,
+      674216
+    ],
+    "less-auto": [
+      32,
+      674768
+    ],
+    "direct": [
+      32,
+      674911
+    ]
+  },
+  "Zeta23.PsiC.integral_sq_mul_sq_le_of_bounds": {
+    "control": [
+      31,
+      829347
+    ],
+    "raw": [
+      29,
+      828013
+    ],
+    "less-auto": [
+      29,
+      828196
+    ],
+    "direct": [
+      29,
+      828654
+    ]
+  }
+}

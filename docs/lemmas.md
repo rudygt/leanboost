@@ -54,3 +54,5 @@ modules, 568,343 theorems), on one Linux machine (16 cores):
 
 On Tau Ceti's 37,000 built modules, indexing again when nothing was rebuilt takes 1.1 s, so an
 agent can run `index` at the start of each task.
+
+See the [experimental proof directory](proof-directory.md) for cross-project searches inside proofs.

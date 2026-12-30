@@ -15,6 +15,7 @@ Issues = "https://github.com/rudygt/leanboost/issues"
 leanboost = "leanboost.__main__:main"
 leanboost-session = "leanboost.session:main"
 leanboost-lemmas = "leanboost.lemmas:main"
+leanboost-discover = "leanboost.discover:main"
 
 [build-system]
 requires = ["hatchling"]

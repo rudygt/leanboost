@@ -1,5 +1,7 @@
 # leanboost
 
+> **Research branch** · [Proof directory and superoptimizer](SUPEROPTIMIZER.md) · [Checker benchmark](experiments/zip-replay/README.md)
+
 Fast Lean 4 checking for AI agents that write proofs.
 
 An agent proving theorems in Lean works in a loop: edit a file, check it, read the errors, try
@@ -18,6 +20,15 @@ mechanical mistake costs another round trip. leanboost makes each pass of that l
 - **Proof review.** Compare a rewrite with Git or the file on disk. Check for changes to
   public statements, definitions, attributes and axiom dependencies, and see how many
   tactics, tokens and heartbeats the edit saved.
+
+## Experiments on this branch
+
+From this checkout, `PYTHONPATH=src python3 -m leanboost.discover --help` shows
+the [discovery loop](docs/profile-and-fidelity.md). The [FLT experiments](experiments/flt-discover/README.md)
+summarize the worker trials. The [proof directory](docs/proof-directory.md) retrieves
+related proof fragments across projects. The [knowledge guide](experiments/discovery-results/README.md) shows how
+to feed one hint into discovery, record a result and replay proof selection.
+Install from this branch to use these experiments.
 
 ## Measured
 

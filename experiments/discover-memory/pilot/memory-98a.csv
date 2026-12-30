@@ -1,0 +1,11 @@
+lane,pair,target,arm,status,seconds,drafts,saved,wait_ms,check_ms,estimated_usd,accepted,screen,lean_error,other,input_tokens,output_tokens,cache_creation_input_tokens,cache_read_input_tokens
+haiku-01,1,SpectralBooks.Fermion.wickSum_cons,guided,ok,41.447,3,0,0,781,0.015954009999999998,0,1,2,0,20,7679,43022,350811
+haiku-02,1,SpectralBooks.Fermion.wickSum_cons,control,ok,68.992,3,0,0,427,0.019864800000000002,0,1,2,0,18,13435,49029,333970
+haiku-03,2,SpectralBooks.Fermion.wickSum_reverse,control,ok,28.156,1,8,0,6039,0.010645519999999999,1,0,0,0,8,4434,36779,107192
+haiku-04,2,SpectralBooks.Fermion.wickSum_reverse,guided,ok,58.445,1,8,0,6096,0.01585166,1,0,0,0,10,11579,42723,151656
+haiku-05,3,SpectralBooks.Fermion.listWeight_sort,control,ok,100.125,2,2,0,696,0.024548490000000003,1,1,0,0,14,22035,54819,256579
+haiku-06,3,SpectralBooks.Fermion.listWeight_sort,guided,ok,106.625,3,0,0,441,0.02810103,0,1,2,0,20,24083,58515,435453
+haiku-07,4,Fin.annihilation_mul_creation,control,ok,88.416,3,0,0,933,0.02434844,0,1,2,0,18,19657,54556,360694
+haiku-08,4,Fin.annihilation_mul_creation,guided,ok,57.235,3,0,0,1127,0.020473850000000002,0,1,2,0,20,12262,51465,404785
+haiku-09,5,SpectralBooks.Fermion.normal_mul_normal,guided,ok,203.916,2,0,0,282,0.044821280000000005,0,1,1,0,18,46532,82712,501108
+haiku-10,5,SpectralBooks.Fermion.normal_mul_normal,control,ok,80.141,2,0,0,406,0.02244714,0,1,1,0,16,17583,53228,300844

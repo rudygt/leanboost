@@ -1,0 +1,11 @@
+signal,eligible,hits,at_least_20_pct,control_pct
+calc,769,404,52.5,40.1
+have,1393,433,31.1,33.5
+single-use have,1327,430,32.4,38.2
+direct binding,275,95,34.5,40.8
+let,450,205,45.6,47.7
+change,418,181,43.3,37.7
+simpa … using,1414,463,32.7,34.2
+rw then exact,650,230,35.4,37.4
+apply,601,183,30.4,34.5
+exact,1889,561,29.7,29.6

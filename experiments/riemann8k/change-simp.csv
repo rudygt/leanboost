@@ -1,0 +1,51 @@
+change_line_tokens,module,line,theorem,change_line,simp_line
+24,OAI/M41.lean,218,Patch.Node.eval,change (f a)[p.val]?.getD _ = V (f a)[p.val]?.getD _ swap,simp [(by
+20,OAI/NumberTheory/Beal/PowerPrice/Zoom.lean,106,RingHom.System.Zoom.powerPricePf,"change _ = _ * (Real.log _ + ∑ _s : «S», Real.log w Nat.card Fin _)",simp []
+20,OAI/NumberTheory/Beal/Profile/ProductBinary.lean,386,Cone.Sector.Law.le,change _ ≤ (S) a₁ (d₁.hRe G a₁.gLine b s ⊓ d₁.hRe G a₁.gLine h _),simp only [Nat.Primes.LocalModel.H.re_line]
+19,OAI/M41.lean,835,CrossingRule.straighten,change (if _ then _ else _) = if this i.val then x i else y i,"simp [l,Patch.mem_interval, this]"
+19,OAI/NumberTheory/Transcendence/Tensor/Diagonal/DiskRouting.lean,87,Map.Preconn.exists_routing,change (σ ^ (u i).val) a = σ F J G σ i.val a,"simp [← Equiv.Perm.mul_apply, ← pow_succ',"
+18,OAI/NumberTheory/Transcendence/Shared/SpectralBooks/Fermion.lean,324,SpectralBooks.Fermion.wickSum_cons,"change ∑ «p» : List.Matching .. ⊕ Σ j : r.length.Fin, List.Matching .., _ = _","simp [Fintype.sum_sum_type, Fintype.sum_sigma, List.Matching.residual, List.Matching.weight,"
+15,OAI/M264.lean,365,FinPlace.Shape.width,change (p X w log Fintype.card (S.d.Fin → FinPlace.widthRes v₁) _),"simp [S.len, FinPlace.widthStart]"
+15,OAI/M41.lean,1177,CrossingImpliesPatch.assemblyStep,change (S y if W.Ok _ then g _ else 0) = _,simp [matched]
+14,OAI/NumberTheory/Beal/Cyclic/Bridge.lean,277,Cyclic.LocalBridge.global_of_spectral,change names M ↑(2:) eK Real.log - H.log ≤ _,"simp [Nat.cast_ofNat, ← this.ne'.log_div hp.ne']"
+14,OAI/NumberTheory/Transcendence/Tensor/WireGeometry/Crossing.lean,125,Function.Price.price_laws,change X Multiset.map _ (i.sort _ : Multiset ℕ) sum = _,simp
+13,OAI/NumberTheory/Transcendence/Schanuel/TensorHeight/Signs.lean,556,Function.IntegralEntries.of_fits,change P.price i (Layout.rawOf .. |>.power n).obj ≤ _,simp
+13,OAI/NumberTheory/Transcendence/Shared/SpectralBooks/Fermion.lean,243,SpectralBooks.Fermion.listWeight_sort,change X Multiset.map _ («S».sort : Multiset ℕ) sum = _,simp
+13,OAI/NumberTheory/Transcendence/Shared/SpectralBooks/Fermion.lean,372,SpectralBooks.Fermion.wickSum_reverse,"change ∑ _ : Unit, 1 • J K r = _",simp [Function.fermionNormal]
+13,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SeparatorConstruction.lean,489,Map.certificate,change Map.separatorLoad «G» (f <| this ·) «Q» i ≤ _,simp  [Map.separatorLoad]
+13,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,1852,Grammar.Params.catalog,change _ = S _i T 2 ℝ ^ 0 * d.value y,simp
+13,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,2176,LT.lt.stepNear,change K (p.gate ..).coeff j F Grammar.bill z.nextTuple * _,"simp [CostGate.coeff, Grammar.Step.Choices.bill_next «P» h, p.accept_sum, Grammar.Step.sum_mass,"
+12,FLT.lean,123,fermatLastTheorem,change T F (U.factorization ⊓ V.factorization) l.val ℝ = 0,"simp [← Nat.factorization_gcd hu.ne' hv.ne', show U.gcd «V» = 1 from cop.pow ..]"
+12,OAI/M31.lean,1043,OAI.NumberTheory.Transcendence.Tensor.Diagonal.Scale.verifier_fast,change _ ↔ V f a rank ≤ V g a rank,"simp [Prod.Lex.le_iff,OAI.NumberTheory.Transcendence.Tensor.Diagonal.Scale.Letter.rank]"
+12,OAI/NumberTheory/ExtendedRiemannHypothesis/Price/Envelope/Close.lean,1623,Schanuel.Cube.Challenge.wins,change S c S _ q.width G Schanuel.Cube.Batch.Cell.cubeSpan b c = _,simp [← mul_sum]
+12,OAI/NumberTheory/Transcendence/Tensor/Diagonal/DiskBasic.lean,796,TensorPrice.Price.segments,change _ * d _ + t*d _ ≤ «M»,simp [d]
+11,OAI/M178.lean,977,Cone.PriceModel.Scene.Good.gain,change «L».av C B z M ϖ x z < 1,simp
+11,OAI/M38.lean,285,OAI.NumberTheory.Transcendence.Tensor.Diagonal.Scale.Starter.Stage.roots_eq,change (Function.multisetTab g |>.map _).sum = _,"simp [Multiset.sum_tab, he]"
+11,OAI/NumberTheory/Beal/SpectralBound/Inequality.lean,817,Spectral.inequality,change X H j hj choose _ = Nat.Primes.modp w.resPrime _,"simp [Function.segreCoeff, apply_ite]"
+10,OAI/M151.lean,95,Spectral.Input.State.newMarks_eq_sum,change (p S i L τ _ _),"simp [Finset.sum_filter, Finset.sum_comm]"
+10,OAI/M38.lean,191,OAI.NumberTheory.Transcendence.Tensor.Diagonal.Scale.Starter.Stage.anchor_sum,change V V v.rows.map _ map _ sum = _,simp
+10,OAI/NumberTheory/Transcendence/Shared/SpectralBooks/Fermion.lean,361,SpectralBooks.Fermion.normal_mul_normal,change 1 * _ = 1 • _ + 0,simp [List.Matching.residual]
+9,OAI/NumberTheory/Beal/JetBounds/Aligned.lean,473,Ultrafilter.Series.World.supplies_full,change W.Has G P.raw.focus «Q» 0 x ↔ _,simp
+9,OAI/NumberTheory/Beal/JetBounds/Aligned.lean,1000,Nat.Primes.Fontaine.norm_ev_le,change ‖_ * σ₁ b‖ ≤ 1,simp
+9,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SeparatorConstruction.lean,283,Map.certificate,change (Q i Separator.Round.Check ..) ↔ _,"simp only [Separator.Round.Check,  auxLemma, Fin.counts, ite_and, sum_ite_eq',"
+9,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,570,Nat.Knit.Proj.equiv_fiber,change (Function.multisetTab _).map _ = _,"simp [g.2.1, hf]"
+8,OAI/M208.lean,323,Filter.Eventually.interp_ask,change this.valid_query.rawOfBody.seed.price = _ + t • hs'.valid_query.rawOfBody.seed.price,simp [Ultrafilter.Series.Raw.seed_price_ofBody]
+8,OAI/M278.lean,956,Calibration.taper,change _ = τ⁻¹ • Spectral.Input.Taper.signal ..,"simp [Spectral.Input.Taper.signal, Matrix.mulVec, dotProduct, Finset.smul_sum]"
+8,OAI/M96.lean,856,Ultrafilter.Series.Read.Interp.sup,change this.P.seed.price = _ + t • q.P.seed.price,"simp [this, q, Ultrafilter.Series.Raw.seed_price_prod, bh.fee, bk.fee]"
+8,OAI/NumberTheory/ExtendedRiemannHypothesis/Price/Envelope/Close.lean,1794,Schanuel.Cube.Challenge.wins,change A Res Schanuel.Cube.Batch.cubeAnchor = A Res Schanuel.Cube.Batch.cubeAnchor,simp only [← x.property]
+7,OAI/M237.lean,222,MonoidHom.fg_cut,change  _ = Multiplicative.ofAdd T a ℤ,"simp [this, ← ha]"
+7,OAI/M278.lean,1346,Spectral.Input.Run.Chosen.sharp,change _ / r.denom K₁ = _,simp [Spectral.Input.Run.denom]
+7,OAI/NumberTheory/Beal/JetBounds/Aligned.lean,917,Jets.Over.pair_l,change _ * g 1 = _,simp
+7,OAI/NumberTheory/Beal/JetBounds/Aligned.lean,920,Jets.Over.pair_r,change _ * g x = _,simp
+7,OAI/NumberTheory/Beal/LocalModel/Construction.lean,103,Nat.Primes.cast_pow,change  _ ≤ P.av p.val ^ n,simp
+7,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,1914,Grammar.Params.Correct.well,change V A.after _ card ≤ _,"simp [Nat.CutDeck.Catalog.after, Multiset.sum_tab, Grammar.Zipper.rows]"
+7,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,1921,Grammar.Params.Correct.well,change |A.output.charge ..| ≤ _,simp  [Nat.CutDeck.Catalog.output]
+6,OAI/M149.lean,372,PrimeEstimate.Result.neutralSubstitutionRule,change σ Res s.L = _,"simp [s.slot_eq, τ]"
+6,OAI/M40.lean,324,Codec.Fast.slab,change Nat.card Res Nat.loomGridV ≤ _,simp
+5,OAI/M149.lean,458,PrimeEstimate.Result.neutralSubstitutionRule,change σ z = _,simp
+5,OAI/M31.lean,288,Nat.Net.trace_check,change Nat.partner .. = _,simp [OAI.NumberTheory.Transcendence.Tensor.Diagonal.Scale.Host.slot_val]
+5,OAI/M41.lean,1163,CrossingImpliesPatch.assemblyStep,change W.Ok this ↔ _,"simp [ok this,ok₁ this,ok₀ this,-Prod.forall,-Set.mem_range]"
+5,OAI/NumberTheory/Transcendence/Shared/SpectralBooks/Fermion.lean,457,Fin.annihilation_mul_creation,change Fin.creation .. = _,"simp [SpectralBooks.Fermion.creation_apply,"
+5,OAI/NumberTheory/Transcendence/Tensor/Diagonal/DiskBasic.lean,434,Codec.len_bool,change Nat.card Unit = 1,simp
+5,OAI/NumberTheory/Transcendence/Tensor/Diagonal/SoupFast.lean,2576,Finset.prod_sign,change Int.natAbsHom _ ≤ 1,simp
+4,OAI/NumberTheory/Beal/Jets/WittScale.lean,890,Ultrafilter.Series.World.hasResidue_zero,change W.Has «P»  0,simp

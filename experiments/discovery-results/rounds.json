@@ -1,0 +1,133 @@
+[
+  {
+    "wave": "g001",
+    "base": "dual56",
+    "checkpoint": "g001",
+    "tokens": 543292,
+    "saved": 143,
+    "gap": 193,
+    "modules": {
+      "M151": {
+        "accepted": 20,
+        "checked": 110,
+        "saved": 69,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      },
+      "M40": {
+        "accepted": 23,
+        "checked": 124,
+        "saved": 74,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      }
+    }
+  },
+  {
+    "wave": "g002",
+    "base": "g001",
+    "checkpoint": "g002",
+    "tokens": 543193,
+    "saved": 99,
+    "gap": 94,
+    "modules": {
+      "M31": {
+        "accepted": 26,
+        "checked": 112,
+        "saved": 63,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      },
+      "Sweep": {
+        "accepted": 13,
+        "checked": 85,
+        "saved": 36,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      }
+    }
+  },
+  {
+    "wave": "g003",
+    "base": "g002",
+    "checkpoint": "g003",
+    "tokens": 543137,
+    "saved": 56,
+    "gap": 38,
+    "modules": {
+      "M205": {
+        "accepted": 4,
+        "checked": 15,
+        "saved": 48,
+        "models": [
+          "gemini-4-neon-xhigh (requested)"
+        ]
+      },
+      "Tile": {
+        "accepted": 5,
+        "checked": 67,
+        "saved": 8,
+        "models": [
+          "claude-sonnet-5-6",
+          "claude-sonnet-5-5"
+        ]
+      }
+    }
+  },
+  {
+    "wave": "g004",
+    "base": "g003",
+    "checkpoint": "g004",
+    "tokens": 543117,
+    "saved": 20,
+    "gap": 18,
+    "modules": {
+      "M41": {
+        "accepted": 0,
+        "checked": 10,
+        "saved": 0,
+        "models": [
+          "gemini-4-neon-xhigh (requested)"
+        ]
+      },
+      "WittScale": {
+        "accepted": 6,
+        "checked": 42,
+        "saved": 20,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      }
+    }
+  },
+  {
+    "wave": "g005",
+    "base": "g004",
+    "checkpoint": "g005",
+    "tokens": 543070,
+    "saved": 47,
+    "gap": -29,
+    "modules": {
+      "Construction": {
+        "accepted": 8,
+        "checked": 65,
+        "saved": 20,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      },
+      "M38": {
+        "accepted": 9,
+        "checked": 90,
+        "saved": 27,
+        "models": [
+          "claude-sonnet-5-6"
+        ]
+      }
+    }
+  }
+]

@@ -44,10 +44,10 @@ def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str
             LIBRARY_PATH_VAR: lib}
 
 
-def scan_binary(sysroot: Path) -> Path:
-    """`scan/Scan.lean` linked with `scan/NormScan.lean`, built once per toolchain and source."""
+def scan_binary(sysroot: Path, *, source: str = "Scan.lean") -> Path:
+    """A scanner linked with `scan/NormScan.lean`, built once per toolchain and source."""
     norm_scan = SCAN_DIR / "NormScan.lean"
-    main_src = (SCAN_DIR / "Scan.lean").read_text(encoding="utf-8")
+    main_src = (SCAN_DIR / source).read_text(encoding="utf-8")
     h = hashlib.sha256(str(sysroot).encode())
     for mod, src in [("NormScan", norm_scan.read_text(encoding="utf-8")), ("Main", main_src)]:
         h.update(f"\0{mod}\0{src}".encode())
@@ -117,15 +117,19 @@ def built_modules(checkout: Path, *, dependencies: bool = True) -> list[ModuleFi
     return mods
 
 
-def scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
-    """Stream-scan the modules' `.olean` parts (public, server, private)."""
-    if not modules:
-        return []
+def scan_manifest(modules: list[ModuleFile]) -> list[str]:
     def parts(m: ModuleFile) -> list[str]:
         server, private = Path(f"{m.olean}.server"), Path(f"{m.olean}.private")
         return [str(server), str(private)] if server.is_file() else ["", ""]
 
-    manifest = ["\t".join([m.module, m.package, str(m.olean), *parts(m)]) for m in modules]
+    return ["\t".join([m.module, m.package, str(m.olean), *parts(m)]) for m in modules]
+
+
+def scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
+    """Stream-scan the modules' `.olean` parts (public, server, private)."""
+    if not modules:
+        return []
+    manifest = scan_manifest(modules)
     with tempfile.TemporaryDirectory(prefix="leanboost-scan-") as tmp:
         mpath, tpath, spath = (Path(tmp) / n for n in ("manifest.tsv", "thms.tsv", "stats.tsv"))
         mpath.write_text("\n".join(manifest) + "\n")

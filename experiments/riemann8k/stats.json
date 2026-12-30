@@ -1,0 +1,34 @@
+{
+  "revision": "847019cf6c9fa077fb42225fb71547b48bc4b92c",
+  "rows": {
+    "resume": 630,
+    "plan": 1186,
+    "repair": 22,
+    "whole": 6176,
+    "discover": 44
+  },
+  "groups": {
+    "resume": 263,
+    "plan": 514,
+    "repair": 8,
+    "whole": 3976,
+    "discover": 21
+  },
+  "multi": {
+    "resume": 205,
+    "plan": 388,
+    "whole": 1945,
+    "repair": 7,
+    "discover": 16
+  },
+  "lex_errors": 0,
+  "unequal": 1779,
+  "median_abs_cut": 34,
+  "median_pct_cut": 26.32,
+  "ge20": 1120,
+  "ge50": 689,
+  "shared_hint_contexts": 374,
+  "hint_shorter": 190,
+  "hint_longer": 154,
+  "hint_gap": 0.75
+}
