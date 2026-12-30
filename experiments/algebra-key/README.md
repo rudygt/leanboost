@@ -75,3 +75,11 @@ Mathlib and a project (327,065 usable theorems with a key), 1,531 groups of theo
 to this key. Lean proved one from the other for 376 of 400 random pairs of them. Of the other 24, most say the same in
 another universe or in a form that the tactics tried do not reach; a few do not, such as `P ≈ Q` in Jacobian and in
 projective coordinates, where only the instance differs.
+
+## General lemmas from one case (30 December 2026)
+
+Most of Mathlib is about every ring, ordered field and so on. Such a lemma gets a second key, with a placeholder for the
+type and its instances left out, and a statement about `ℝ` gets it with `ℝ` as the placeholder. In the same index 106,965
+usable Mathlib lemmas have one. To measure it, 1,881 random ones were specialized to `ℝ`: 1,630 (87%) keep the key, and
+of 419 of these, Lean proved 393 (94%) from the general lemma. Most of the others mention `ℝ` themselves, as a distance
+does, so that the two types become one in the case for `ℝ`.

@@ -44,7 +44,10 @@ mathlib	Real.sin_sq	Mathlib.Analysis.Complex.Trigonometric	proves it: linear_com
 - **What it sees through.** `a - b = c` and `a = c + b`, an equation and its multiples, `¬ y < x` and `x ≤ y`, `n < m`
   and `n + 1 ≤ m` for whole numbers, `f (x + y)` and `f (y + x)`.
 - **Where it knows the arithmetic.** In `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ`, and in a type that the statement itself makes a
-  commutative (semi)ring or field, as `[CommRing R]` does. A lemma for every `R` is not found from its case for `ℝ`.
+  commutative (semi)ring or field, as `[CommRing R]` does.
+- **`[general]`** marks a lemma about every type with some structure, found from its case for `ℕ`, `ℤ`, `ℚ`, `ℝ` or `ℂ`:
+  `4 * a * b ≤ (b + a) ^ 2` for real numbers finds `four_mul_le_pow_two_add`. Lean checks that the type has the
+  structure. The lemma can be about one such type only, not about a ring and a module over it.
 - **`[not proved]`** marks a theorem that only the key suggests. Often it does say the same and the tactics tried are too
   weak; sometimes it does not, as when two statements differ in an instance only, which the key leaves out.
 - **`[not imported]`** marks one that Lean could not check, since the statement's imports do not include it.
@@ -71,9 +74,10 @@ again.
 ## Measured
 
 The algebra keys, on Mathlib and what a project of papers adds to it (11,556 modules, 556,097 theorems; 16 cores, 8 of
-them for the scan): the scan takes 36 s, and 33 s without the keys and in one process, as before. A lookup with
-`--algebraic` takes 0.1 to 0.9 s once the session is warm. Of 400 random pairs of theorems that only the algebra key
-finds equal, Lean proved one from the other in 376; `linarith` or `omega` proves 45 of these without the other theorem.
+them for the scan): the scan takes 44 s, and 33 s without the keys and in one process, as before. A lookup with
+`--algebraic` takes 0.3 to 1.2 s once the session is warm, and up to 6 s if Lean cannot confirm some of the theorems. Of 400 random pairs of theorems that only the algebra key
+finds equal, Lean proved one from the other in 376; `linarith` or `omega` proves 45 of these without the other theorem. Of 1,881 random general lemmas, 1,630 are found
+from their case for `ℝ`, and Lean confirmed 393 of the 419 of these that it was asked about.
 
 On the [PFR project](https://github.com/teorth/pfr) (Mathlib, PFR and the toolchain: 11,710
 modules, 568,343 theorems), on one Linux machine (16 cores):

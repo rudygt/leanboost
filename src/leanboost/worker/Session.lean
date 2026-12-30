@@ -2083,9 +2083,11 @@ private def elabLookupOnce (env : Environment) (src : String) (candidates? : Opt
               | some cs => do
                 let s? ← AlgebraKey.ofTheorem tv.type (← IO.mkRef {})
                 let ctx : ContextInfo := { env, fileMap := default, options := opts, ngen := {} }
+                let generals ← ctx.runMetaM {} (AlgebraKey.generalStatements tv.type)
                 let checked ← if cs.isEmpty && !(s?.any (·.identity)) then pure Json.null else
                   ctx.runMetaM {} (AlgebraKey.checkCandidates tv.levelParams tv.type cs).run'
                 pure [("algebra_key", (s?.map fun s => toJson s.stored).getD .null),
+                  ("general_keys", toJson (generals.filter (!·.identity) |>.map (·.stored))),
                   ("identity", Json.bool (s?.any (·.identity))), ("algebra", checked)]
             thms := thms.push <| Json.mkObj <| algebra ++ [
               ("decl_name", Json.str userName.toString),

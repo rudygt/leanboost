@@ -50,14 +50,17 @@ def applications (thm : Name) (type : Expr) (t s : Statement) (names : Array Nam
   let mut hyps := false
   for i in [0:t.types.size] do
     if t.infos[i]! == .instImplicit then continue
-    let j? := (List.range s.types.size).find? fun j => !used.contains j && s.isVar[j]! == t.isVar[i]! &&
-      s.infos[j]! != .instImplicit && (if t.isVar[i]! then s.name j == t.name i else s.parts[j]! == t.parts[i]!)
+    -- The type of a general lemma is found by Lean.
+    let isVar := t.isVar[i]! || t.hidden[i]!
+    let j? := (List.range s.types.size).find? fun j => !t.hidden[i]! && !used.contains j &&
+      s.isVar[j]! == t.isVar[i]! && s.infos[j]! != .instImplicit &&
+      (if t.isVar[i]! then s.name j == t.name i else s.parts[j]! == t.parts[i]!)
     if let some j := j? then used := used.push j
     let arg := (j?.map fun j => toString names[j]!).getD "_"
     if t.infos[i]! == .default then
-      if !t.isVar[i]! then hyps := true
+      if !isVar then hyps := true
       let add := fun ((tactic, app) : String × String) => (tactic,
-        if t.isVar[i]! || tactic == "" then s!"{app} {arg}"
+        if isVar || tactic == "" then s!"{app} {arg}"
         else if tactic.endsWith " " then s!"{app} (by {tactic}{arg})"
         else s!"{app} (by {tactic})")
       ways := ways.map add
@@ -93,6 +96,8 @@ def proves (levels : List Name) (type root : Expr) (g : MVarId) (tactic : String
 def proof? (levels : List Name) (type root : Expr) (g : MVarId) (apps : Array String) : TermElabM (Option String) := do
   let proves := proves levels type root g
   for app in apps do
+    -- Before the rest: here the goal says what the implicit arguments are.
+    if ← proves s!"exact {app}" then return s!"exact {app}"
     let saved ← saveState
     -- Terms for `linear_combination`, if Lean accepts `app` at all.
     let combos? ← tryCatchRuntimeEx (do
@@ -105,7 +110,7 @@ def proof? (levels : List Name) (type root : Expr) (g : MVarId) (apps : Array St
     saved.restore
     let some combos := combos? | continue
     let combos := combos.map fun c => if c == "this" then app else s!"{c.dropEnd 4}({app})"
-    for s in #[s!"exact {app}"] ++ combos.map (s!"linear_combination {·}") ++ #[s!"linarith [{app}]",
+    for s in combos.map (s!"linear_combination {·}") ++ #[s!"linarith [{app}]",
         s!"exact_mod_cast {app}", s!"have := {app}; omega", s!"convert {app} using 2 <;> ring",
         s!"{reorder (← getEnv)}{app}", s!"convert {app} using 5 <;> ring",
         s!"have := {app}; ring_nf at this ⊢; exact this"] ++
@@ -115,10 +120,30 @@ def proof? (levels : List Name) (type root : Expr) (g : MVarId) (apps : Array St
     return none
   return none
 
+/-- `type` as the case of a more general lemma, once for each type of numbers in it, and as such a lemma itself. -/
+def generalStatements (type : Expr) : MetaM (Array Statement) := do
+  let mut out := #[]
+  for t in numbers do
+    if (type.find? (·.isConstOf t)).isSome then
+      -- Those of `R` show by their names, but not all of `ℝ` do.
+      let cache ← IO.mkRef ({ fuel := 400, steps := 50000 } : State)
+      let instances ← instanceNames type
+      let oracle := { byName with
+        type := t
+        isInst := fun e x => return (← byName.isInst e x) || x.getAppFn.constName?.any instances.contains }
+      if let .ok s := ← (statement {} type oracle cache).toBaseIO then out := out.push s
+  if let some s := ← ofGeneral type (← IO.mkRef {}) then out := out.push s
+  return out
+where
+  numbers := [``Nat, ``Int, `Rat, `Real, `Complex]
+  instanceNames (type : Expr) : MetaM NameSet := type.getUsedConstants.foldlM (init := {}) fun s n => do
+    return if (← isInstance n) && numbers.contains n.getPrefix then s.insert n else s
+
 /-- What the statement `type` gets from each of the theorems `candidates`, which have its key. -/
 def checkCandidates (levels : List Name) (type : Expr) (candidates : Array String) : TermElabM Json := do
   let cache ← IO.mkRef ({} : State)
   let some s ← ofTheorem type cache | return .null
+  let generals ← generalStatements type
   let root ← mkFreshExprSyntheticOpaqueMVar type
   let (names, g) ← introAll root.mvarId! s
   let start ← IO.monoMsNow
@@ -127,7 +152,8 @@ def checkCandidates (levels : List Name) (type : Expr) (candidates : Array Strin
       (proof.map fun p => ("proof", Json.str p)).toList
   let mut out := #[]
   -- No theorem is needed for what arithmetic alone proves.
-  let alone := if s.identity then ["ring", "push_cast; ring", "omega", "rfl", "field_simp"] else ["linarith", "omega"]
+  let alone := if s.trivial then ["ring", "push_cast; ring", "omega", "rfl", "field_simp", "field_simp; ring"]
+    else ["linarith", "omega"]
   for tactic in alone do
     if ← proves levels type root g tactic then
       out := out.push (answer "proves" tactic)
@@ -139,6 +165,10 @@ def checkCandidates (levels : List Name) (type : Expr) (candidates : Array Strin
       if (← IO.monoMsNow) - start > 15000 then pure (answer "not checked" none c)
       else
         let some t ← ofTheorem info.type cache | pure (answer "not checked" none c)
+        -- As a general lemma, if it says the same only so.
+        let (t, s) ← if t.key == s.key then pure (t, s) else do
+          let some t' ← ofGeneral info.type cache | pure (t, s)
+          pure <| (generals.find? (·.key == t'.key)).elim (t, s) (t', ·)
         let p ← proof? levels type root g (applications name info.type t s names (reorder (← getEnv)))
         pure (answer (if p.isSome then "proves" else "not proved") p c)
     out := out.push status

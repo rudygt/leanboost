@@ -83,6 +83,9 @@ structure Kind where
   isNat    : Bool := false
   deriving Inhabited
 
+/-- That of `ℝ`. -/
+def Kind.all : Kind := { semiring := true, ring := true, field := true, linear := true }
+
 /-- What the bound variables of a term stand for. -/
 structure Env where
   /-- Innermost last, as in the other arrays. -/
@@ -114,6 +117,9 @@ structure Oracle where
   /-- The arithmetic of a type without bound variables. -/
   kind   : Expr → EIO Exception Kind
   isInst : Env → Expr → EIO Exception Bool
+  /-- For the key of a statement as the case of a lemma about every ring: the type in the place of the ring. It has all
+  the arithmetic there is. -/
+  type   : Name := .anonymous
 
 abbrev KeyM := ReaderT Oracle (StateRefT' IO.RealWorld State (EIO Exception))
 
@@ -121,6 +127,7 @@ def Env.get? (as : Array α) (i : Nat) : Option α := if i < as.size then as[as.
 
 def kindOf (env : Env) (α : Expr) : KeyM Kind := do
   if let .bvar i := α then return (Env.get? env.kinds i).getD {}
+  if α.isConstOf (← read).type then return .all
   if α.hasLooseBVars then return {}
   if let some k := (← get).kinds[ExprStructEq.mk α]? then return k
   let k ← (← read).kind α
@@ -138,6 +145,9 @@ def ofClass (c : Name) : Kind :=
   { semiring := semiring || ring, ring, field
     linear := [`LinearOrder, `LinearOrderedField, `LinearOrderedCommRing, `LinearOrderedSemifield,
       `LinearOrderedCommSemiring, `ConditionallyCompleteLinearOrderedField, `NormedLinearOrderedField].contains c }
+
+/-- What stands for the type that a general key is about. -/
+def theType : Vals := mix 14 #[]
 
 def Kind.or (a b : Kind) : Kind :=
   { semiring := a.semiring || b.semiring, ring := a.ring || b.ring, field := a.field || b.field
@@ -177,6 +187,8 @@ structure Statement where
   body  : Expr
   infos : Array BinderInfo
   isVar : Array Bool
+  /-- The type that a general key is about, and its instances. -/
+  hidden : Array Bool
   /-- The part of the key that comes from each binder, then from the conclusion. -/
   parts : Array Vals
   key   : Vals
@@ -231,7 +243,7 @@ partial def value' (exp : Bool) (m : Nat) (env : Env) (e : Expr) : KeyM Vals := 
     | .forallE .. => return (← statement env e).key
     | .letE _ t x b _ => return mix 5 ((← k t) ++ (← k x) ++ (← under b))
     | .proj s i b => return mix 6 (#[ofName s, i] ++ (← k b))
-    | .const n _ => return mix 4 #[ofName n]
+    | .const n _ => return if (← read).type == n then theType else mix 4 #[ofName n]
     | .fvar id => return mix 9 #[ofName id.name]
     | .mvar id => return mix 10 #[ofName id.name]
     | .lit (.natVal n) => return .const n
@@ -373,7 +385,8 @@ partial def statement (env : Env) (e : Expr) : KeyM Statement := do
       others := same.filter fun i => i != least && current[base + i]! == current[base + least]!
       vals := vals.set! (base + least) (mix 97 current[base + least]!)
   let parts ← parts vals
-  return { types, body, infos, isVar, parts, key := whole parts, env := ← upTo vals n }
+  return {
+    types, body, infos, isVar, hidden := Array.replicate n false, parts, key := whole parts, env := ← upTo vals n }
 
 /-- `a ≤ b` is `0 ≤ b - a`; `¬ a ≤ b` is `b < a` in a linear order; and `a < b` is `a + 1 ≤ b` on whole numbers. Not up
 to a factor, as for equations: the values do not show its sign. -/
@@ -387,6 +400,15 @@ partial def order (env : Env) (neg strict : Bool) (α a b : Expr) (other : KeyM 
 
 end
 
+/-- What stands for `R` in the general key of a lemma `∀ R [CommRing R], …`, and, followed by its class, for an
+instance. -/
+def ringType : Name := `AlgebraKey.ringType
+def ringInst : Name := `AlgebraKey.ringInst
+
+/-- How the names of instances end that do not start with `inst`. -/
+def classEnds : List String := ["ring", "field", "group", "monoid", "semigroup", "space", "order", "lattice", "module",
+  "algebra", "category", "norm", "dvd", "setlike", "funlike", "fintype"]
+
 /-- What can be told from the names alone, the same for the scanner, which has no environment, and for the worker. -/
 def byName : Oracle where
   kind α := pure <| match α with
@@ -396,6 +418,7 @@ def byName : Oracle where
     | .const `Complex _ => { semiring := true, ring := true, field := true }
     | _ => {}
   isInst env e := pure (go env e).isSome
+  type := ringType
 where
   /-- The last part of the name of the class that `e` is an instance of, empty if it does not show. -/
   go (env : Env) (e : Expr) : Option String := match e.getAppFn with
@@ -403,15 +426,23 @@ where
       | some (.str _ s) => some s
       | _ => none
     | .const (.str p s) _ =>
-      let upper (i : Nat) := ((s.toList[i]?).map Char.isUpper).getD false
-      if s.startsWith "inst" && (s.length == 4 || upper 4) then some ""
+      let first (i : Nat) (p : Char → Bool) := ((s.toList[i]?).map p).getD false
+      -- The class of the last argument, if that is an instance.
+      let last := match e with
+        | .app _ a => go env a
+        | _ => none
+      if p == ringInst then some s
+      else if s.startsWith "inst" && (s.length == 4 || first 4 Char.isUpper) then some ""
       -- `CommRing.toRing inst`, but neither `Equiv.toEmbedding e` nor `Measure.toFinite μ inst`.
-      else if s.startsWith "to" && upper 2 then do
-        let .app _ a := e | none
-        let c ← go env a
+      else if s.startsWith "to" && first 2 Char.isUpper then do
+        let c ← last
         let .str _ q := p | none
         guard (c == "" || c == q)
         some (String.ofList (s.toList.drop 2))
+      -- `Real.commRing` and `semigroupDvd inst`, but not `PowerSeries.order f`.
+      else if first 0 Char.isLower && (!e.isApp || last.isSome) &&
+          (s == "id" || classEnds.any (s.toLower.endsWith ·)) then
+        some ""
       else none
     | _ => none
 
@@ -421,10 +452,61 @@ def ofTheorem (type : Expr) (cache : IO.Ref State) : BaseIO (Option Statement) :
   let r ← (statement {} type byName cache).toBaseIO
   return r.toOption
 
-/-- Whether the conclusion is an equation that arithmetic alone proves, and there are no hypotheses. -/
-def Statement.identity (s : Statement) : Bool :=
-  (List.range s.types.size).all (fun i => s.isVar[i]! || s.infos[i]! == .instImplicit) &&
-    s.parts.back? == some (mix 22 (Vals.const 0))
+/-- The type that a lemma `∀ R [CommRing R], …` is about: the only variable that is a type with instances. -/
+def ringVar? (type : Expr) : Option Nat := do
+  let mut type := type.consumeMData
+  let mut sorts : Array Bool := #[]
+  let mut found : Option Nat := none
+  while true do
+    let .forallE _ t b bi := type | break
+    if bi == .instImplicit then
+      if let some (Expr.bvar j) := (t.getAppArgs[0]? : Option Expr) then
+        let i := sorts.size - 1 - j
+        if j < sorts.size && sorts[i]! then
+          if found.any (· != i) then failure
+          found := some i
+    sorts := sorts.push t.isSort
+    type := b.consumeMData
+  found
+
+/-- The lemma `type` for `ringType` in the place of its variable `r`, and which variables that leaves out. -/
+partial def forRingType (r : Nat) (type : Expr) (hidden : Array Bool := #[]) : Expr × Array Bool :=
+  match type with
+  | .mdata _ e => forRingType r e hidden
+  | .forallE n t b bi =>
+    let rest (x : Expr) := forRingType r (b.instantiate1 x) (hidden.push true)
+    if hidden.size == r then rest (.const ringType [])
+    else if bi == .instImplicit && (t.getAppArgs[0]?.any (·.isConstOf ringType)) then
+      rest (.const (.str ringInst (match classOf t with | .str _ s => s | _ => "")) [])
+    else
+      let (b, hidden) := forRingType r b (hidden.push false)
+      (.forallE n t b bi, hidden)
+  | _ => (type, hidden)
+
+/-- The same for a lemma about every ring or the like, with the key that its case for any one type has. -/
+def ofGeneral (type : Expr) (cache : IO.Ref State) : BaseIO (Option Statement) := do
+  let some r := ringVar? type | return none
+  let (type, hidden) := forRingType r type
+  let some s ← ofTheorem type cache | return none
+  -- With the variables where they are in `type`.
+  let spread {α : Type} (as : Array α) (other : α) : Array α := Id.run do
+    let mut out := #[]
+    let mut next := 0
+    for h in hidden do
+      out := out.push (if h then other else as[next]?.getD other)
+      unless h do next := next + 1
+    return out ++ as.extract next as.size
+  return some { s with
+    types := spread s.types (.const ringType []), infos := spread s.infos .instImplicit, isVar := spread s.isVar false
+    hidden, parts := spread s.parts (.const 0)
+    env := { s.env with vals := spread s.env.vals (.const 0) } }
+
+/-- Whether the conclusion is an equation that arithmetic alone proves, but for divisions by 0. -/
+def Statement.trivial (s : Statement) : Bool := s.parts.back? == some (mix 22 (Vals.const 0))
+
+/-- And there are no hypotheses. -/
+def Statement.identity (s : Statement) : Bool := s.trivial &&
+  (List.range s.types.size).all (fun i => s.isVar[i]! || s.infos[i]! == .instImplicit)
 
 /-- The key that the index stores: below 2 ^ 63, for SQLite. -/
 def Statement.stored (s : Statement) : Nat := digest 60 s.key / 2 ^ 65

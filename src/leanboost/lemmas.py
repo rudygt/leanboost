@@ -321,6 +321,10 @@ def _algebraic(args: argparse.Namespace, key: dict[str, Any], catalogs: list[Cat
                 "algebraic_matches": [], "algebraic_total": 0}
     rows = [r for r in _merged([c.by_algebra_key(key["algebra_key"]) for c in catalogs if c.has_algebra_keys()])
             if r["decl_name"] not in exact]
+    if general := key.get("general_keys"):
+        same = exact | {r["decl_name"] for r in rows}
+        rows += [{**r, "general": True} for r in _merged([c.by_general_keys(general) for c in catalogs
+                                                         if c.has_algebra_keys()]) if r["decl_name"] not in same]
     first = rows[: min(args.limit, 20)]
     proof = None
     if first:
@@ -355,7 +359,7 @@ def _print_algebraic(found: dict[str, Any], identity: bool) -> None:
               f"{found['algebraic_total']} more")
         for r in rows:
             says = f"proves it: {r['proof']}" if r["status"] == "proves" else f"[{r['status']}]"
-            print(f"{describe(r)}\t{says}")
+            print(f"{describe(r)}\t{'[general] ' if r.get('general') else ''}{says}")
         if more := found["algebraic_total"] - len(rows):
             print(f"({more} more not checked; --limit raises the cap, up to 20)")
 

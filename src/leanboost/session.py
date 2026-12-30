@@ -1090,7 +1090,7 @@ class FileSessionPool:
                         "level_params": thms[0].get("level_params", []),
                         "source": src,
                         "used_file_env": bool(res.get("used_file_env")),
-                        **{k: thms[0].get(k) for k in ("algebra_key", "identity", "algebra") if extra},
+                        **{k: thms[0].get(k) for k in ("algebra_key", "general_keys", "identity", "algebra") if extra},
                     }
                 diags = res.get("diagnostics") or []
                 errors.append(diags[0]["message"] if diags else str(res.get("error") or res))

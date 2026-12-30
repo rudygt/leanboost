@@ -30,15 +30,16 @@ class CatalogRow(NamedTuple):
     kind: str  # 'user', 'priv' (private name) or 'aux' (an internal detail), as `NormScan.classifyDecl` says
     exported: bool  # False for theorems only in the module's `.olean.private`
     algebra_key: int | None = None  # none for an internal detail, an identity, or a statement too large
+    general_key: int | None = None  # of a lemma about every ring or the like: what its case for ℝ has too
 
     @classmethod
     def from_scan_line(cls, line: str) -> CatalogRow:
-        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, norm, algebra"""
+        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, norm, algebra, general"""
         f = line.rstrip("\n").split("\t")
-        if len(f) != 7:
-            raise ValueError(f"expected 7 stream-scan columns, got {len(f)}: {line[:200]!r}")
+        if len(f) != 8:
+            raise ValueError(f"expected 8 stream-scan columns, got {len(f)}: {line[:200]!r}")
         kind = "aux" if _REALIZED_CONGR.search(f[0]) else f[3]
-        return cls(f[1], f[0], f[5], f[2], kind, f[4] == "1", int(f[6]) if f[6] else None)
+        return cls(f[1], f[0], f[5], f[2], kind, f[4] == "1", *(int(k) if k else None for k in f[6:8]))
 
 
 class ModuleFile(NamedTuple):
@@ -93,16 +94,19 @@ class Catalog:
                     kind TEXT NOT NULL CHECK (kind IN ('user', 'priv', 'aux')),
                     exported INTEGER NOT NULL,
                     algebra_key INTEGER,
+                    general_key INTEGER,
                     PRIMARY KEY (module, decl_name)
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS idx_catalog_norm_key ON catalog(norm_key);
                 CREATE INDEX IF NOT EXISTS idx_catalog_decl_name ON catalog(decl_name);
                 """
             )
-            if "algebra_key" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(catalog)")}:
-                self._conn.execute("ALTER TABLE catalog ADD COLUMN algebra_key INTEGER")  # from before 0.12
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_catalog_algebra_key ON catalog(algebra_key) "
-                               "WHERE algebra_key IS NOT NULL")
+            columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(catalog)")}
+            for key in ("algebra_key", "general_key"):
+                if key not in columns:
+                    self._conn.execute(f"ALTER TABLE catalog ADD COLUMN {key} INTEGER")  # from before 0.12
+                self._conn.execute(f"CREATE INDEX IF NOT EXISTS idx_catalog_{key} ON catalog({key}) "
+                                   f"WHERE {key} IS NOT NULL")
             self._conn.commit()
 
     def close(self) -> None:
@@ -143,14 +147,15 @@ class Catalog:
                 if r.module not in mods:
                     raise ValueError(f"row {r.decl_name} belongs to {r.module}, outside the replaced modules")
                 inserted += 1
-                yield (*r[:5], int(r.exported), r.algebra_key)
+                yield (*r[:5], int(r.exported), r.algebra_key, r.general_key)
 
         now = time.time()
         with self._lock:
             try:
                 if self._conn.execute("PRAGMA user_version").fetchone()[0] != ALGEBRA_KEYS:
                     # Modules not scanned now stay without algebra keys, and stale, until they are.
-                    self._conn.execute("UPDATE catalog SET algebra_key = NULL WHERE algebra_key IS NOT NULL")
+                    self._conn.execute("UPDATE catalog SET algebra_key = NULL, general_key = NULL "
+                                       "WHERE algebra_key IS NOT NULL")
                     self._conn.execute("UPDATE modules SET mtime_ns = 0")
                     self._conn.execute(f"PRAGMA user_version = {ALGEBRA_KEYS}")
                 self._conn.executemany("DELETE FROM catalog WHERE module = ?", ((m,) for m in sorted(mods)))
@@ -158,7 +163,7 @@ class Catalog:
                     "INSERT OR REPLACE INTO modules VALUES (?, ?, ?, ?, ?, ?)",
                     ((m.module, m.package, str(m.olean), *m.stamp(), now) for m in mods.values()),
                 )
-                self._conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?, ?, ?, ?)", checked())
+                self._conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?, ?, ?, ?, ?)", checked())
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
@@ -192,6 +197,10 @@ class Catalog:
     def by_algebra_key(self, key: int) -> list[dict[str, Any]]:
         """Every theorem that says the same up to ring arithmetic and the order of its variables and hypotheses."""
         return self._query("algebra_key = ?", (key,))
+
+    def by_general_keys(self, keys: list[int]) -> list[dict[str, Any]]:
+        """Every lemma about all rings, ordered fields or the like whose case for one type has one of these keys."""
+        return self._query(f"general_key IN ({','.join('?' * len(keys))})", tuple(keys))
 
     def in_module(self, module: str) -> list[dict[str, Any]]:
         return self._query("module = ?", (module,))

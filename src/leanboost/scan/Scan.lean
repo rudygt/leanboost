@@ -55,7 +55,10 @@ unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData �
     let algebra ← if kind == "aux" then pure "" else do match ← AlgebraKey.ofTheorem ty cache with
       | some s => pure (if s.identity then "" else toString s.stored)
       | none => pure ""
-    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{normH}\t{algebra}\n"
+    let general ← if algebra.isEmpty then pure "" else do match ← AlgebraKey.ofGeneral ty cache with
+      | some s => pure (if s.identity then "" else toString s.stored)
+      | none => pure ""
+    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{normH}\t{algebra}\t{general}\n"
     return (kind, row, hsNext)
 
   -- 1. Exported constants from pub.olean

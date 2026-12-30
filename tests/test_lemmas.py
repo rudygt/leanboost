@@ -68,15 +68,17 @@ class TestCatalog(unittest.TestCase):
 
     def test_a_catalog_without_algebra_keys_is_scanned_again(self) -> None:
         a, b = self.built("A"), self.built("B")
-        self.catalog.replace_modules([a, b], [CatalogRow("A", "t", "k", "Dep", "user", True, 7)])
+        self.catalog.replace_modules([a, b], [CatalogRow("A", "t", "k", "Dep", "user", True, 7, 9)])
         self.assertEqual([r["decl_name"] for r in self.catalog.by_algebra_key(7)], ["t"])
+        self.assertEqual([r["decl_name"] for r in self.catalog.by_general_keys([5, 9])], ["t"])
         self.assertEqual(self.catalog.stale([a, b]), [])
         # As a leanboost with other algebra keys, or with none, left it.
         self.catalog._conn.execute("PRAGMA user_version = 0")
         self.assertFalse(self.catalog.has_algebra_keys())
         self.assertEqual(self.catalog.stale([a, b]), [a, b])
         self.catalog.replace_modules([b], [CatalogRow("B", "u", "k", "Dep", "user", True, 8)])  # `index --own`
-        self.assertEqual(self.catalog.by_algebra_key(7), [])  # an old key means nothing now
+        # An old key means nothing now.
+        self.assertEqual(self.catalog.by_algebra_key(7) + self.catalog.by_general_keys([9]), [])
         self.assertEqual([r["decl_name"] for r in self.catalog.by_keys(["k"])], ["t", "u"])
         self.assertEqual(self.catalog.stale([a, b]), [a])  # still to be scanned
 
@@ -185,6 +187,12 @@ class TestWithLean(unittest.TestCase):
             "theorem Demo.swap_add (a b : Nat) : a + b = b + a := Nat.add_comm a b\n"
             "theorem Demo.fresh (n : Nat) : n + 0 + 0 = n := rfl\n"
             "theorem Demo.bound (a b : Int) (h : a ≤ b) (_ : 0 < a) : 2 * a ≤ b + a := by omega\n"
+            "theorem Demo.general {R : Type} [LE R] [Add R] (f : R → R) (h : ∀ x, f x ≤ x + x) (a : R) :\n"
+            "    f a ≤ a + a := h a\n"
+            "theorem Demo.nested {R : Type} [LE R] (p : R → Prop) (h : (∀ x : R, x ≤ x) → ∀ x, p x)\n"
+            "    (k : ∀ x : R, x ≤ x) (a : R) : p a := h k a\n"
+            "def Demo.order (n : Nat) : Nat := n\n"
+            "theorem Demo.order_le (a b : Nat) (h : a ≤ b) : Demo.order a ≤ Demo.order b := h\n"
             "theorem Demo.step (f : Nat → Nat) (h : ∀ n, f (n + 1) = f n + 2) (m : Nat) : f (m + 1) = f m + 2 := h m\n"
         )
         env = dict(os.environ, PATH=f"{sysroot / 'bin'}:{os.environ['PATH']}",
@@ -251,6 +259,11 @@ class TestWithLean(unittest.TestCase):
             ("(y x : Int) (k : 0 < x) : x ≤ y → x + x ≤ x + y", "Demo.bound"),
             ("(x y : Int) : x > 0 → ¬ y < x → 0 ≤ y - x", "Demo.bound"),
             ("(m : Nat) (g : Nat → Nat) (h : ∀ k, g (1 + k) = 2 + g k) : g (1 + m) = 2 + g m", "Demo.step"),
+            # A lemma about every type with these operations, for one of them.
+            ("(b : Int) (g : Int → Int) (k : ∀ y, y + y ≥ g y) : g b ≤ 2 * b", "Demo.general"),
+            # Here `∀ x : R, x ≤ x` depends on `R` in the lemma, and on nothing in its case.
+            ("(q : Int → Prop) (k : ∀ y : Int, y ≤ y) (h : (∀ x : Int, x ≤ x) → ∀ y, q y) (b : Int) : q b",
+             "Demo.nested"),
         ]:
             with self.subTest(statement=statement):
                 rc, found = self.algebraic(statement, *demo)
@@ -270,6 +283,9 @@ class TestWithLean(unittest.TestCase):
     def test_lookup_up_to_algebra_when_nothing_proves_the_statement(self) -> None:
         self.lemmas("index")
         rc, found = self.algebraic("(x y : Int) (h : x ≤ y) (k : 0 < x) : 2 * x ≤ y + 1", "--import", "Demo.Basic")
+        self.assertEqual((rc, found["algebraic_total"]), (1, 0))
+        # `Demo.order` has the name of an instance, as `Real.partialOrder`, but its argument shows that it is none.
+        rc, found = self.algebraic("(a b : Nat) (h : a ≤ b) : Demo.order b ≤ Demo.order a", "--import", "Demo.Basic")
         self.assertEqual((rc, found["algebraic_total"]), (1, 0))
         # The theorem has the statement's key, but it is not among the imports: only a suggestion.
         rc, found = self.algebraic("(m : Nat) (g : Nat → Nat) (h : ∀ k, g (1 + k) = 2 + g k) : g (1 + m) = 2 + g m",
