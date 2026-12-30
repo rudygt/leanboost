@@ -45,6 +45,7 @@ WORKER_DIR = Path(__file__).resolve().parent / "worker"
 WORKER_MODULES = (
     WORKER_DIR.parent / "scan" / "NormScan.lean",
     WORKER_DIR / "ProofSnapshot.lean",
+    WORKER_DIR / "Refute.lean",
     WORKER_DIR / "Session.lean",
 )
 RUNTIME_C = WORKER_DIR / "runtime.c"

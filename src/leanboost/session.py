@@ -895,6 +895,32 @@ class FileSessionPool:
             payload["text"] = text
         return self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
 
+    def refute(
+        self, file_path: Path, line: int | str, *, col: int | None = None, sorry: int | None = None,
+        budget: float = 1.5, timeout: float = 30.0, text: str | None = None,
+    ) -> dict[str, Any]:
+        """Look for values that make the goal at `line` false, for `budget` seconds. `status` in the result is
+
+        * `false`: the `values` satisfy the hypotheses and break the goal; `confirmed` when Lean's kernel checked it;
+        * `not_enough`: the same, but they give a number to a term that could not be read (`atom`) or ignore a
+          hypothesis (`unread`), so the goal only does not follow by arithmetic from the rest;
+        * `none_found`; `no_values`, when nothing tried even satisfies the hypotheses; or `unreadable`.
+
+        `hidden` lists hypotheses that `omega` and `linarith` may not see, with what they say (`reads`), and
+        `proved_by` is a tactic that closes the goal once they are spelled out."""
+        p = file_path.resolve()
+        try:
+            payload = {"op": "refute", "file_path": str(p), "budget_ms": max(1, int(budget * 1000)),
+                       **self._place(p, line, col, sorry, text)}
+        except places.PlaceError as exc:
+            return self._no_place(exc)
+        if text is not None:
+            payload["text"] = text
+        res = self._restoring_imports(p, lambda force: self._execute(p, payload, timeout, force), timeout, text=text)
+        if str(res.get("error", "")).startswith("Worker child exited without response"):
+            res["error"] = "the search ended early: a function of the file ran out of memory or stack on the values tried"
+        return res
+
     def try_many(
         self,
         file_path: Path,
@@ -1429,6 +1455,16 @@ def serve_daemon(
                         timeout=float(req.get("timeout", 10.0)),
                         text=text,
                     )
+                elif op == "refute":
+                    res = pool.refute(
+                        Path(req["file_path"]),
+                        req["line"] if isinstance(req["line"], str) else int(req["line"]),
+                        col=int(req["col"]) if req.get("col") is not None else None,
+                        sorry=int(req["sorry"]) if req.get("sorry") is not None else None,
+                        budget=float(req.get("budget", 1.5)),
+                        timeout=float(req.get("timeout", 30.0)),
+                        text=text,
+                    )
                 elif op == "try_many":
                     res = pool.try_many(
                         Path(req["file_path"]),
@@ -1771,6 +1807,79 @@ def cli_try(args: argparse.Namespace) -> int:
     return 1
 
 
+def _refute_lines(res: dict[str, Any]) -> list[str]:
+    """What a `refute` result says, as the CLI prints it."""
+    values = res.get("values") or []
+    at = ", ".join(f"{v['name']} = {v['value']}" for v in values)
+    status = res.get("status")
+    out: list[str] = []
+    if status == "false":
+        if res.get("confirmed"):
+            out.append(f"FALSE{' at ' + at if at else ''} (checked by Lean)")
+        else:
+            out.append(f"FALSE, it seems{', at ' + at if at else ''}: {res.get('unconfirmed', 'not checked by Lean')}")
+        if others := res.get("unrelated"):
+            out.append("  assuming that these can hold: " + "; ".join(f"{h['name']} : {h['type']}" for h in others))
+    elif status == "not_enough":
+        out.append(f"NOT ENOUGH: the facts that arithmetic can use allow {at}, where the goal fails")
+        if atoms := [v["name"] for v in values if v.get("atom")]:
+            out.append("  taken for any number: " + "; ".join(atoms))
+        out += [f"  not used: {h['name']} : {h['type']}" for h in res.get("unread") or []]
+    elif res.get("proved_by"):
+        pass  # Then it does not matter what the search found.
+    elif status == "no_values":
+        out.append(f"NO VALUES tried satisfy the hypotheses ({res.get('tried')} choices): do they contradict each other?")
+    elif status == "unreadable":
+        out.append("NOT READ: the goal is not about numbers, or not in a form that can be tested")
+    else:
+        upto = f", every value up to {n}" if (n := res.get("complete_to")) else ""
+        out.append(f"NO COUNTEREXAMPLE found: {res.get('tried')} choices{upto}")
+        out += [f"  not read: {h['name']} : {h['type']}" for h in res.get("unread") or []]
+    if status != "false":
+        out += [f"  `{h['name']} : {h['type']}` says `{h['reads']}`, which omega and linarith may not see"
+                for h in res.get("hidden") or []]
+    if tactic := res.get("proved_by"):
+        out.append(f"PROVED by `{tactic}`")
+    return out
+
+
+def cli_refute(args: argparse.Namespace) -> int:
+    f = Path(args.file).resolve()
+    root = _resolve_root(args.root, f)
+    ok, text = _cli_overlay(args, f, root, "leanboost-refute")
+    if not ok:
+        return 2
+    sdir = Path(args.session_dir) if args.session_dir else default_session_dir(root)
+    try:
+        sock = ensure_daemon(sdir, root, require_overlay=text is not None)
+    except ConnectionError as exc:
+        print(f"leanboost-refute: {exc}", file=sys.stderr)
+        return 3
+    timeout = args.budget + 30.0
+    req: dict[str, Any] = {"op": "refute", "file_path": str(f), "line": args.line, "col": args.col, "sorry": args.sorry,
+                           "budget": args.budget, "timeout": timeout}
+    if text is not None:
+        req["text"] = text
+    # The first request on a Lean version also builds the worker.
+    res = _rpc(sock, req, timeout=timeout + 120.0)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    elif not res.get("ok"):
+        print(f"leanboost-refute: {res.get('error', 'no goal found')}", file=sys.stderr)
+        for d in res.get("diagnostics") or []:
+            print(f"{res.get('rel_path', f)}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}", file=sys.stderr)
+    else:
+        at = places.describe(res)
+        more = f", the first of {n} goals" if (n := res.get("goals") or 1) > 1 else ""
+        print(f"# {res.get('rel_path')}:{res.get('line')}:{res.get('col')}{' in ' + at if at else ''} "
+              f"({res.get('elab_ms', 0):.0f} ms{more})")
+        print(f"⊢ {res.get('goal')}")
+        print("\n".join(_refute_lines(res)))
+    if not res.get("ok"):
+        return 2
+    return 1 if res.get("status") == "false" else 0
+
+
 def cli_try_many(args: argparse.Namespace) -> int:
     f = Path(args.file).resolve()
     root = _resolve_root(args.root, f)
@@ -1813,6 +1922,11 @@ def cli_try_many(args: argparse.Namespace) -> int:
         res = _rpc_stream(sock, req, rpc_timeout, show)
     else:
         res = _rpc(sock, req, timeout=rpc_timeout)
+    # Nothing worked: is the goal true at all?
+    if args.refute and res.get("results") and not res.get("ok") and not res.get("error"):
+        why = {k: v for k, v in req.items() if k in ("file_path", "line", "col", "sorry", "text")}
+        with contextlib.suppress(ConnectionError, OSError, ValueError):
+            res["refute"] = _rpc(sock, {"op": "refute", "budget": 0.7, "timeout": 10.0, **why}, timeout=40.0)
     if args.json:
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
@@ -1832,6 +1946,9 @@ def cli_try_many(args: argparse.Namespace) -> int:
     if not args.stream:
         for item in results:
             print(_try_item_line(item))
+    refuted = res.get("refute") or {}
+    if refuted.get("status") in ("false", "not_enough", "no_values") or refuted.get("proved_by") or refuted.get("hidden"):
+        print("the goal: " + "\n".join(_refute_lines(refuted)))
     return 0 if res.get("ok") else 1
 
 
@@ -1944,6 +2061,19 @@ def build_parser(*, unified: bool = False) -> argparse.ArgumentParser:
     p_try.add_argument("--json", action="store_true")
     _add_overlay_args(p_try)
 
+    p_refute = sub.add_parser(
+        "refute", help="Look for values that make the goal at a line, or in a declaration, false",
+        description="Look for values that satisfy the hypotheses and make the goal false, and have Lean check them. "
+                    "Reads arithmetic over Nat, Int, Rat, Real, Bool and Prop, and runs the file's own functions. "
+                    "Exits 1 when the goal is false.")
+    p_refute.add_argument("file")
+    _add_place_args(p_refute)
+    p_refute.add_argument("--budget", type=float, default=1.5, help="seconds to search (default 1.5)")
+    p_refute.add_argument("--root", default=None)
+    p_refute.add_argument("--session-dir", default=None)
+    p_refute.add_argument("--json", action="store_true")
+    _add_overlay_args(p_refute)
+
     p_try_many = sub.add_parser(
         "try-many",
         help="Try multiple candidate tactics in parallel at a line, or in a declaration, without editing the file",
@@ -1954,6 +2084,8 @@ def build_parser(*, unified: bool = False) -> argparse.ArgumentParser:
     p_try_many.add_argument("--timeout", type=float, default=10.0, help="Per-tactic timeout in seconds (default 10)")
     p_try_many.add_argument("--all", action="store_true", help="Evaluate all tactics even after one closes all goals")
     p_try_many.add_argument("--parallel", type=int, default=4, help="Max concurrent forked tactic children (1-8)")
+    p_try_many.add_argument("--no-refute", dest="refute", action="store_false",
+                            help="when every tactic fails, do not look for values that make the goal false")
     p_try_many.add_argument("--root", default=None)
     p_try_many.add_argument("--session-dir", default=None)
     p_try_many.add_argument("--json", action="store_true")
@@ -2082,6 +2214,8 @@ def _main(args: argparse.Namespace) -> int:
         return cli_goals(args)
     if args.cmd == "try":
         return cli_try(args)
+    if args.cmd == "refute":
+        return cli_refute(args)
     if args.cmd == "try-many":
         return cli_try_many(args)
     if args.cmd == "review":

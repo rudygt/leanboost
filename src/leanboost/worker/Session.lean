@@ -2,6 +2,7 @@ import Lean
 import Lean.Elab.Frontend
 import ProofSnapshot
 import NormScan
+import Refute
 
 open Lean Elab
 
@@ -1675,6 +1676,47 @@ def runTryChild (target : TargetElab) (place : Place) (tacticSrc : String)
       pure <| where_.foldl (fun r (k, v) => r.setObjVal! k v) res
   writeResponse respPath out
 
+/-- Look for values that make the goal at `place` false (`Refute.run`). When there are none and a hypothesis says
+something in a form that arithmetic tactics do not see, try them with it spelled out. -/
+def runRefuteChild (target : TargetElab) (place : Place) (budgetMs : Nat) (respPath : System.FilePath) : IO Unit := do
+  let t0 ← IO.monoNanosNow
+  let out ← match place.locate target with
+    | .error msg =>
+      pure <| Json.mkObj [
+        ("ok", Json.bool false),
+        ("error", Json.str msg),
+        ("diagnostics", Json.arr (target.diags.map DiagEntry.encodeJson))
+      ]
+    | .ok (cand, where_) => do
+      let snap ← ProofSnapshot.create cand.ctx target.envBefore target.envAfter cand.info
+      let snap := match ← requestCancelRef.get with
+        | some tk => { snap with coreContext := { snap.coreContext with cancelTk? := some tk } }
+        | none => snap
+      let some goal := cand.info.goalsBefore.head? | throw (IO.userError "no goal here")
+      let (res, _) ← snap.runMetaM (Refute.run goal budgetMs)
+      let str (j : Json) (k : String) : String := (j.getObjValAs? String k).toOption.getD ""
+      let mut fix? : Option String := none
+      if ["none_found", "no_values"].contains (str res "status") then
+        let hidden := (res.getObjValAs? (Array Json) "hidden").toOption.getD #[]
+        let plain := hidden.toList.filterMap fun h =>
+          let name := str h "name"
+          if name.contains '✝' || name.contains '.' then none else some s!"have {name}' : {str h "reads"} := {name}"
+        unless plain.isEmpty do
+          for closer in ["omega", "linarith", "grind"] do
+            if fix?.isNone then
+              let tactic := "; ".intercalate (plain ++ [closer])
+              if str (← evalSingleTactic snap cand #[] tactic) "status" == "proved" then fix? := some tactic
+      let fix := match fix? with | some t => [("proved_by", Json.str t)] | none => []
+      let t1 ← IO.monoNanosNow
+      pure <| (where_ ++ fix ++ [
+        ("ok", Json.bool true),
+        ("line", toJson cand.startLine),
+        ("col", toJson cand.startCol),
+        ("goals", toJson cand.info.goalsBefore.length),
+        ("elab_ms", toJson ((t1 - t0).toFloat / 1000000.0))
+      ]).foldl (fun r (k, v) => r.setObjVal! k v) res
+  writeResponse respPath out
+
 /-- A tactic of a `try_many` that is still running: in a forked sub-child (`pid`), or, in no-fork mode, as a task
 of this process that `cancel` stops at its next check for interruption. -/
 structure ActiveSubTry where
@@ -2451,7 +2493,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
       versions
   let opAllowSplice := sess.allowSplice
   let targetLine? : Option Nat :=
-    if op == "goals" || op == "try" || op == "try_many" then (reqJson.getObjValAs? Nat "line").toOption else none
+    if ["goals", "try", "try_many", "refute"].contains op then (reqJson.getObjValAs? Nat "line").toOption else none
   let tSync ← IO.monoNanosNow
   let res ← syncCheckpoints ictx fullText cacheKey hdrParser fileBase opVersions targetLine? opAllowSplice nextId
     (sameInternals := op == "interface")
@@ -2533,7 +2575,7 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid counts
-  | "goals", some lineNo | "try", some lineNo | "try_many", some lineNo =>
+  | "goals", some lineNo | "try", some lineNo | "try_many", some lineNo | "refute", some lineNo =>
     -- The target is the first command that ends after `lineNo` (its successor starts later).
     let j := (cps.findIdx? (·.endLine > lineNo)).getD cps.size
     let prev? := if j == 0 then none else cps[j - 1]?
@@ -2568,6 +2610,8 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
         runGoalsChild target place respPath
       else if op == "try" then
         runTryChild target place (str "tactic") respPath
+      else if op == "refute" then
+        runRefuteChild target place ((reqJson.getObjValAs? Nat "budget_ms").toOption.getD 1500) respPath
       else
         let tacs := match reqJson.getObjVal? "tactics" with
           | .ok (.arr xs) => xs.filterMap fun x => (x.getStr?).toOption

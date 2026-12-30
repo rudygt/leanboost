@@ -26,7 +26,7 @@ class TestFirstBuild(unittest.TestCase):
     def test_one_client_builds_the_worker(self) -> None:
         def link(sysroot: Path, objects: list[Path], out: Path, *, env: dict[str, str]) -> None:
             self.assertEqual(sysroot, self.sysroot)
-            self.assertEqual([p.name for p in objects], ["NormScan.o", "ProofSnapshot.o", "Session.o", "runtime.o"])
+            self.assertEqual([p.name for p in objects], ["NormScan.o", "ProofSnapshot.o", "Refute.o", "Session.o", "runtime.o"])
             time.sleep(0.1)  # let the other clients reach the build lock
             out.write_text("worker")
 
@@ -40,7 +40,8 @@ class TestFirstBuild(unittest.TestCase):
         self.assertEqual(paths[0].read_text(), "worker")
         # No git, Lake or external checkout. Each module compiles with the chosen Lean and leanc.
         tools = [Path(c.args[0][0]) for c in run.call_args_list]
-        self.assertEqual(tools[:-1], [self.sysroot / "bin" / t for t in ("lean", "leanc")] * 3)
+        each = [self.sysroot / "bin" / t for t in ("lean", "leanc")]
+        self.assertEqual(tools[:-1], each * len(local_engine.WORKER_MODULES))
         self.assertIn("-c", run.call_args_list[-1].args[0])
 
     def test_changing_a_helper_invalidates_the_worker(self) -> None:

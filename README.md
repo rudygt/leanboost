@@ -116,6 +116,8 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
 - Try a tactic without editing the file: `leanboost try FILE.lean LINE "TACTIC"`, or
   race several candidates in parallel: `leanboost try-many FILE.lean LINE "t1" "t2" "t3"`.
   It prints PROVED, or the goals that remain.
+- Before proving a new claim, look for a counterexample: `leanboost refute FILE.lean LINE`. `try-many` does it by
+  itself when no candidate works.
 - Before you prove a lemma, look for it: `leanboost lookup --file FILE.lean "STATEMENT"`
   (write every variable as a binder), or by name: `leanboost lookup --name SUBSTRING`.
 - Before you finish, build the module, run `leanboost index`, then
