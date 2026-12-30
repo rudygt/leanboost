@@ -118,6 +118,8 @@ instructions (`AGENTS.md`, `CLAUDE.md`, or your harness's system prompt), for ex
   It prints PROVED, or the goals that remain.
 - Before you prove a lemma, look for it: `leanboost lookup --file FILE.lean "STATEMENT"`
   (write every variable as a binder), or by name: `leanboost lookup --name SUBSTRING`.
+  With `--algebraic` it also finds lemmas that say the same up to ring arithmetic and the order of
+  variables and hypotheses, and says how each proves your statement.
 - Before you finish, build the module, run `leanboost index`, then
   `leanboost dups My.Module`. It lists the module's theorems that are already proved
   elsewhere.

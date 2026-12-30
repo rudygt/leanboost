@@ -10,6 +10,7 @@ import re
 import sqlite3
 import threading
 import time
+import zlib
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -28,15 +29,16 @@ class CatalogRow(NamedTuple):
     source_pkg: str
     kind: str  # 'user', 'priv' (private name) or 'aux' (an internal detail), as `NormScan.classifyDecl` says
     exported: bool  # False for theorems only in the module's `.olean.private`
+    algebra_key: int | None = None  # none for an internal detail, an identity, or a statement too large
 
     @classmethod
     def from_scan_line(cls, line: str) -> CatalogRow:
-        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, norm"""
+        """Parse a `Scan.lean stream-scan` row: decl, module, pkg, kind, exported, norm, algebra"""
         f = line.rstrip("\n").split("\t")
-        if len(f) != 6:
-            raise ValueError(f"expected 6 stream-scan columns, got {len(f)}: {line[:200]!r}")
+        if len(f) != 7:
+            raise ValueError(f"expected 7 stream-scan columns, got {len(f)}: {line[:200]!r}")
         kind = "aux" if _REALIZED_CONGR.search(f[0]) else f[3]
-        return cls(f[1], f[0], f[5], f[2], kind, f[4] == "1")
+        return cls(f[1], f[0], f[5], f[2], kind, f[4] == "1", int(f[6]) if f[6] else None)
 
 
 class ModuleFile(NamedTuple):
@@ -49,6 +51,11 @@ class ModuleFile(NamedTuple):
     def stamp(self) -> tuple[int, int]:
         st = self.olean.stat()
         return st.st_mtime_ns, st.st_size
+
+
+# Which algebra keys a catalog holds: its `user_version`. Changes with the code that computes them.
+_KEY_SOURCE = Path(__file__).resolve().parent / "scan" / "AlgebraValue.lean"
+ALGEBRA_KEYS = zlib.crc32(_KEY_SOURCE.read_bytes()) & 0x7FFFFFFF or 1
 
 
 class Catalog:
@@ -85,20 +92,33 @@ class Catalog:
                     source_pkg TEXT NOT NULL,
                     kind TEXT NOT NULL CHECK (kind IN ('user', 'priv', 'aux')),
                     exported INTEGER NOT NULL,
+                    algebra_key INTEGER,
                     PRIMARY KEY (module, decl_name)
                 ) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS idx_catalog_norm_key ON catalog(norm_key);
                 CREATE INDEX IF NOT EXISTS idx_catalog_decl_name ON catalog(decl_name);
                 """
             )
+            if "algebra_key" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(catalog)")}:
+                self._conn.execute("ALTER TABLE catalog ADD COLUMN algebra_key INTEGER")  # from before 0.12
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_catalog_algebra_key ON catalog(algebra_key) "
+                               "WHERE algebra_key IS NOT NULL")
             self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
+    def has_algebra_keys(self) -> bool:
+        """Whether the catalog's algebra keys are those that a session computes now."""
+        with self._lock:
+            return self._conn.execute("PRAGMA user_version").fetchone()[0] == ALGEBRA_KEYS
+
     def stale(self, built: Iterable[ModuleFile]) -> list[ModuleFile]:
-        """The built modules whose rows are missing or come from another `.olean` than the one there now."""
+        """The built modules whose rows are missing or come from another `.olean` than the one there now;
+        all of them if their algebra keys are missing or out of date."""
+        if not self.has_algebra_keys():
+            return list(built)
         with self._lock:
             known = {r["module"]: (r["olean"], r["mtime_ns"], r["size"])
                      for r in self._conn.execute("SELECT module, olean, mtime_ns, size FROM modules")}
@@ -123,17 +143,22 @@ class Catalog:
                 if r.module not in mods:
                     raise ValueError(f"row {r.decl_name} belongs to {r.module}, outside the replaced modules")
                 inserted += 1
-                yield (*r[:5], int(r.exported))
+                yield (*r[:5], int(r.exported), r.algebra_key)
 
         now = time.time()
         with self._lock:
             try:
+                if self._conn.execute("PRAGMA user_version").fetchone()[0] != ALGEBRA_KEYS:
+                    # Modules not scanned now stay without algebra keys, and stale, until they are.
+                    self._conn.execute("UPDATE catalog SET algebra_key = NULL WHERE algebra_key IS NOT NULL")
+                    self._conn.execute("UPDATE modules SET mtime_ns = 0")
+                    self._conn.execute(f"PRAGMA user_version = {ALGEBRA_KEYS}")
                 self._conn.executemany("DELETE FROM catalog WHERE module = ?", ((m,) for m in sorted(mods)))
                 self._conn.executemany(
                     "INSERT OR REPLACE INTO modules VALUES (?, ?, ?, ?, ?, ?)",
                     ((m.module, m.package, str(m.olean), *m.stamp(), now) for m in mods.values()),
                 )
-                self._conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?, ?, ?)", checked())
+                self._conn.executemany("INSERT INTO catalog VALUES (?, ?, ?, ?, ?, ?, ?)", checked())
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
@@ -163,6 +188,10 @@ class Catalog:
     def by_keys(self, norm_keys: list[str]) -> list[dict[str, Any]]:
         """Every theorem whose statement has one of `norm_keys` (one statement's keys under each universe order)."""
         return self._query(f"norm_key IN ({','.join('?' * len(norm_keys))})", tuple(norm_keys))
+
+    def by_algebra_key(self, key: int) -> list[dict[str, Any]]:
+        """Every theorem that says the same up to ring arithmetic and the order of its variables and hypotheses."""
+        return self._query("algebra_key = ?", (key,))
 
     def in_module(self, module: str) -> list[dict[str, Any]]:
         return self._query("module = ?", (module,))

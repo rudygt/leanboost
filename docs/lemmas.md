@@ -3,6 +3,7 @@
 ```sh
 leanboost-lemmas index                 # scan everything built; later runs rescan only what changed
 leanboost-lemmas lookup "[DecidableEq α] (s t : Finset α) : #(s ∪ t) + #(s ∩ t) = #s + #t" --open Finset
+leanboost-lemmas lookup --algebraic "(x : ℝ) : 1 - Real.sin x ^ 2 = Real.cos x ^ 2"
 leanboost-lemmas lookup --name card_union
 leanboost-lemmas dups MyProject.Foo    # theorems in a module that are already proved elsewhere
 ```
@@ -23,9 +24,35 @@ The key does not depend on:
 - which binders are implicit;
 - `>`, `≥` and `≠`, which match `<`, `≤` and `¬ =`.
 
-The key does depend on the order of the binders. `lookup` finds restatements, not more general
+The key does depend on the order of the binders, unless you add `--algebraic`. `lookup` finds restatements, not more general
 lemmas: `0 ≤ x * y` stated for `ℝ` does not find `mul_nonneg`, which is stated for any ordered
 semiring.
+
+## The same up to algebra: `--algebraic`
+
+`lookup --algebraic` also finds theorems that say the same after ring arithmetic, and with the variables and
+hypotheses in another order. Lean then applies each one to your statement, and you get the tactic that worked:
+
+```
+$ leanboost-lemmas lookup --algebraic "(x : ℝ) : 1 - Real.sin x ^ 2 = Real.cos x ^ 2"
+key 6278809ff46975f7ad30fb20446a1b0a, elaborated in 0.07 s: 0 match(es)
+the same up to ring arithmetic and the order of variables and hypotheses: 4 more
+mathlib	Real.sin_sq	Mathlib.Analysis.Complex.Trigonometric	proves it: linear_combination -(Real.sin_sq x)
+...
+```
+
+- **What it sees through.** `a - b = c` and `a = c + b`, an equation and its multiples, `¬ y < x` and `x ≤ y`, `n < m`
+  and `n + 1 ≤ m` for whole numbers, `f (x + y)` and `f (y + x)`.
+- **Where it knows the arithmetic.** In `ℕ`, `ℤ`, `ℚ`, `ℝ`, `ℂ`, and in a type that the statement itself makes a
+  commutative (semi)ring or field, as `[CommRing R]` does. A lemma for every `R` is not found from its case for `ℝ`.
+- **`[not proved]`** marks a theorem that only the key suggests. Often it does say the same and the tactics tried are too
+  weak; sometimes it does not, as when two statements differ in an instance only, which the key leaves out.
+- **`[not imported]`** marks one that Lean could not check, since the statement's imports do not include it.
+- **`arithmetic alone proves it`** means that no lemma is needed: `ring`, `linarith` or `omega` does it.
+- With `--json`, `proof` is the tactic and `intro` the names that it uses for the variables and hypotheses, in order.
+
+An index made by an older leanboost has no such keys. Run `leanboost-lemmas index` once more; it then scans every module
+again.
 
 ## Options
 
@@ -42,6 +69,11 @@ semiring.
   that restates one already in Mathlib or in your project.
 
 ## Measured
+
+The algebra keys, on Mathlib and what a project of papers adds to it (11,556 modules, 556,097 theorems; 16 cores, 8 of
+them for the scan): the scan takes 36 s, and 33 s without the keys and in one process, as before. A lookup with
+`--algebraic` takes 0.1 to 0.9 s once the session is warm. Of 400 random pairs of theorems that only the algebra key
+finds equal, Lean proved one from the other in 376; `linarith` or `omega` proves 45 of these without the other theorem.
 
 On the [PFR project](https://github.com/teorth/pfr) (Mathlib, PFR and the toolchain: 11,710
 modules, 568,343 theorems), on one Linux machine (16 cores):

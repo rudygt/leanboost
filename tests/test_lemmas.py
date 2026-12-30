@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -64,6 +65,40 @@ class TestCatalog(unittest.TestCase):
         ])
         names = [r["decl_name"] for r in self.catalog.by_keys(["k"])]
         self.assertEqual(names, ["Dep.a_longer_name", "Dep.internal", "Home.a"])
+
+    def test_a_catalog_without_algebra_keys_is_scanned_again(self) -> None:
+        a, b = self.built("A"), self.built("B")
+        self.catalog.replace_modules([a, b], [CatalogRow("A", "t", "k", "Dep", "user", True, 7)])
+        self.assertEqual([r["decl_name"] for r in self.catalog.by_algebra_key(7)], ["t"])
+        self.assertEqual(self.catalog.stale([a, b]), [])
+        # As a leanboost with other algebra keys, or with none, left it.
+        self.catalog._conn.execute("PRAGMA user_version = 0")
+        self.assertFalse(self.catalog.has_algebra_keys())
+        self.assertEqual(self.catalog.stale([a, b]), [a, b])
+        self.catalog.replace_modules([b], [CatalogRow("B", "u", "k", "Dep", "user", True, 8)])  # `index --own`
+        self.assertEqual(self.catalog.by_algebra_key(7), [])  # an old key means nothing now
+        self.assertEqual([r["decl_name"] for r in self.catalog.by_keys(["k"])], ["t", "u"])
+        self.assertEqual(self.catalog.stale([a, b]), [a])  # still to be scanned
+
+    def test_a_catalog_from_before_algebra_keys_opens(self) -> None:
+        path = self.tmp / "old.sqlite"
+        old = sqlite3.connect(path)
+        old.executescript("""
+            CREATE TABLE modules (module TEXT PRIMARY KEY, package TEXT NOT NULL, olean TEXT NOT NULL,
+                mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, scanned_at REAL NOT NULL) WITHOUT ROWID;
+            CREATE TABLE catalog (module TEXT NOT NULL, decl_name TEXT NOT NULL, norm_key TEXT NOT NULL,
+                source_pkg TEXT NOT NULL, kind TEXT NOT NULL, exported INTEGER NOT NULL,
+                PRIMARY KEY (module, decl_name)) WITHOUT ROWID;
+            INSERT INTO catalog VALUES ('A', 't', 'k', 'Dep', 'user', 1);""")
+        old.commit()
+        old.close()
+        shared = Catalog(path, read_only=True)  # another checkout's: searched as it is
+        self.assertEqual(([r["decl_name"] for r in shared.by_keys(["k"])], shared.has_algebra_keys()), (["t"], False))
+        shared.close()
+        opened = Catalog(path)
+        self.addCleanup(opened.close)
+        self.assertEqual([r["decl_name"] for r in opened.by_keys(["k"])], ["t"])
+        self.assertEqual(opened.by_algebra_key(7), [])
 
     def test_name_search_takes_the_text_literally(self) -> None:
         self.catalog.replace_modules([self.built("A")], [row("A", "add_comm", "k1"), row("A", "addXcomm", "k2")])
@@ -149,6 +184,8 @@ class TestWithLean(unittest.TestCase):
         (root / "Demo" / "Basic.lean").write_text(
             "theorem Demo.swap_add (a b : Nat) : a + b = b + a := Nat.add_comm a b\n"
             "theorem Demo.fresh (n : Nat) : n + 0 + 0 = n := rfl\n"
+            "theorem Demo.bound (a b : Int) (h : a ≤ b) (_ : 0 < a) : 2 * a ≤ b + a := by omega\n"
+            "theorem Demo.step (f : Nat → Nat) (h : ∀ n, f (n + 1) = f n + 2) (m : Nat) : f (m + 1) = f m + 2 := h m\n"
         )
         env = dict(os.environ, PATH=f"{sysroot / 'bin'}:{os.environ['PATH']}",
                    LEANBOOST_SESSION_DIR=str(cls.tmp / "session"))
@@ -202,6 +239,50 @@ class TestWithLean(unittest.TestCase):
         rc, out = self.lemmas("dups", "Demo.Unbuilt")
         self.assertEqual(rc, 2)  # not "0 theorems restate one": nothing of it was looked at
         self.assertIn("Demo.Unbuilt not in the index", out)
+
+    def algebraic(self, statement: str, *args: str) -> tuple[int, dict[str, Any]]:
+        rc, out = self.lemmas("lookup", "--algebraic", statement, "--json", *args)
+        return rc, json.loads(out)
+
+    def test_lookup_up_to_algebra_says_how_the_theorem_proves_the_statement(self) -> None:
+        self.lemmas("index")
+        demo = ("--import", "Demo.Basic")
+        for statement, theorem in [
+            ("(y x : Int) (k : 0 < x) : x ≤ y → x + x ≤ x + y", "Demo.bound"),
+            ("(x y : Int) : x > 0 → ¬ y < x → 0 ≤ y - x", "Demo.bound"),
+            ("(m : Nat) (g : Nat → Nat) (h : ∀ k, g (1 + k) = 2 + g k) : g (1 + m) = 2 + g m", "Demo.step"),
+        ]:
+            with self.subTest(statement=statement):
+                rc, found = self.algebraic(statement, *demo)
+                self.assertEqual(found["matches"], [])
+                match = next(m for m in found["algebraic_matches"] if m["decl_name"] == theorem)
+                self.assertEqual((rc, match["status"]), (0, "proves"), match)
+                # What it says is a proof.
+                f = self.root / "Check.lean"
+                f.write_text(f"import Demo.Basic\nexample : ∀ {statement.rsplit(' : ', 1)[0]}, "
+                             f"{statement.rsplit(' : ', 1)[1]} := by\n"
+                             f"  intro {' '.join(match['intro'])}\n  {match['proof'].replace('; ', chr(10) + '  ')}\n")
+                run = subprocess.run(["lake", "env", "lean", str(f)], cwd=self.root, env=self.env, capture_output=True,
+                                     text=True, check=False)
+                f.unlink()
+                self.assertEqual(run.returncode, 0, run.stdout)
+
+    def test_lookup_up_to_algebra_when_nothing_proves_the_statement(self) -> None:
+        self.lemmas("index")
+        rc, found = self.algebraic("(x y : Int) (h : x ≤ y) (k : 0 < x) : 2 * x ≤ y + 1", "--import", "Demo.Basic")
+        self.assertEqual((rc, found["algebraic_total"]), (1, 0))
+        # The theorem has the statement's key, but it is not among the imports: only a suggestion.
+        rc, found = self.algebraic("(m : Nat) (g : Nat → Nat) (h : ∀ k, g (1 + k) = 2 + g k) : g (1 + m) = 2 + g m",
+                                   "--import", "Init")
+        self.assertEqual((rc, [m["status"] for m in found["algebraic_matches"]]), (1, ["not imported"]))
+        # An identity needs no theorem.
+        rc, found = self.algebraic("(x y : Int) : x * (y + 1) = y * x + x", "--import", "Init")
+        self.assertEqual((rc, found["identity"], found["algebraic_matches"]), (1, True, []))
+        rc, found = self.algebraic("(x y : Int) : x + (y + 1) = y + 1 + x", "--import", "Init")
+        self.assertEqual((rc, found["arithmetic_proof"]), (0, "omega"))
+        # Without the option, nothing of this is there.
+        rc, out = self.lemmas("lookup", "(x y : Int) : x + (y + 1) = y + 1 + x", "--import", "Init", "--json")
+        self.assertFalse({"algebra_key", "algebraic_matches"} & set(json.loads(out)))
 
     def test_an_olean_left_from_another_lean_version_is_not_read(self) -> None:
         """After a toolchain bump Lake leaves the old files in place until it rebuilds each module."""

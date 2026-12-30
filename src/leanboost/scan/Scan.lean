@@ -1,5 +1,6 @@
 import Lean
 import NormScan
+import AlgebraValue
 
 /-! Stream-scan built `.olean` files without importing them: one row per theorem with its
 `NormStmtExpr` key (`NormScan.lean`), the same key a session computes for a statement. -/
@@ -42,20 +43,26 @@ unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData �
   let mut nOpaque : Nat := 0
   let mut nQuot : Nat := 0
 
-  let processThm := fun (exported : Bool) (cName : Name) (lvls : List Name) (ty : Expr) (hs : NormScan.HashState) => Id.run do
+  let cache ← IO.mkRef ({} : AlgebraKey.State)
+  let processThm (exported : Bool) (cName : Name) (lvls : List Name) (ty : Expr) (hs : NormScan.HashState) :
+      BaseIO (String × String × NormScan.HashState) := do
     let kind := NormScan.classifyDecl cName
     let (lvlMap, canonLvls) := NormScan.mkLevelMap lvls
     let (normE, _) := (NormScan.normExprGo lvlMap ty).run ({}, {})
     let (normH, hsNext) := (NormScan.hashDeclType canonLvls normE).run hs
     let expFlag := if exported then "1" else "0"
-    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{normH}\n"
-    (kind, row, hsNext)
+    -- Nothing for an identity: `ring` proves it, and all those with the same variables would have one key.
+    let algebra ← if kind == "aux" then pure "" else do match ← AlgebraKey.ofTheorem ty cache with
+      | some s => pure (if s.identity then "" else toString s.stored)
+      | none => pure ""
+    let row := s!"{cName}\t{modName}\t{pkgName}\t{kind}\t{expFlag}\t{normH}\t{algebra}\n"
+    return (kind, row, hsNext)
 
   -- 1. Exported constants from pub.olean
   for cinfo in mpub.constants do
     match cinfo with
     | .thmInfo tv =>
-      let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
+      let (kind, row, hsNext) ← processThm true cinfo.name tv.levelParams tv.type hState
       hState := hsNext
       thmCount := thmCount + 1
       match kind with
@@ -66,7 +73,7 @@ unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData �
     | .axiomInfo _ =>
       match privMap[cinfo.name]? with
       | some (.thmInfo tv) =>
-        let (kind, row, hsNext) := processThm true cinfo.name tv.levelParams tv.type hState
+        let (kind, row, hsNext) ← processThm true cinfo.name tv.levelParams tv.type hState
         hState := hsNext
         thmCount := thmCount + 1
         match kind with
@@ -89,7 +96,7 @@ unsafe def scanModule (modName pkgName : String) (partsArr : Array (ModuleData �
     for cinfo in mpriv.constants do
       if !pubMap.contains cinfo.name then
         if let .thmInfo tv := cinfo then
-          let (kind, row, hsNext) := processThm false cinfo.name tv.levelParams tv.type hState
+          let (kind, row, hsNext) ← processThm false cinfo.name tv.levelParams tv.type hState
           hState := hsNext
           thmCount := thmCount + 1
           match kind with

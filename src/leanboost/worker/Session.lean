@@ -1,6 +1,7 @@
 import Lean
 import Lean.Elab.Frontend
 import AlgebraKey
+import AlgebraApply
 import ProofSnapshot
 import NormScan
 
@@ -2057,7 +2058,7 @@ def runTryManyChild (target : TargetElab) (place : Place)
     ("cancelled", Json.bool cancelled)
   ]
 
-private def elabLookupOnce (env : Environment) (src : String) :
+private def elabLookupOnce (env : Environment) (src : String) (candidates? : Option (Array String)) :
     IO (Bool × Array Json × Array DiagEntry) := do
   let ictx := Parser.mkInputContext src "<lookup>"
   let opts := ({} : Options).setBool `Elab.async false |>.setBool `relaxedAutoImplicit false
@@ -2077,7 +2078,16 @@ private def elabLookupOnce (env : Environment) (src : String) :
           if !userName.isInternalDetail then
             let nk := NormScan.computeNormKey tv.levelParams tv.type
             let nks := NormScan.computeNormKeysAnyLevelOrder tv.levelParams tv.type
-            thms := thms.push <| Json.mkObj [
+            let algebra ← match candidates? with
+              | none => pure []
+              | some cs => do
+                let s? ← AlgebraKey.ofTheorem tv.type (← IO.mkRef {})
+                let ctx : ContextInfo := { env, fileMap := default, options := opts, ngen := {} }
+                let checked ← if cs.isEmpty && !(s?.any (·.identity)) then pure Json.null else
+                  ctx.runMetaM {} (AlgebraKey.checkCandidates tv.levelParams tv.type cs).run'
+                pure [("algebra_key", (s?.map fun s => toJson s.stored).getD .null),
+                  ("identity", Json.bool (s?.any (·.identity))), ("algebra", checked)]
+            thms := thms.push <| Json.mkObj <| algebra ++ [
               ("decl_name", Json.str userName.toString),
               ("norm_key", Json.str nk),
               ("norm_keys", Json.arr (nks.map Json.str)),
@@ -2086,9 +2096,10 @@ private def elabLookupOnce (env : Environment) (src : String) :
   return (!hasErr && !thms.isEmpty, thms, diags)
 
 /-- Elaborate the lookup statement `src` in `env` and write the answer. -/
-def answerLookup (env : Environment) (usedFileEnv : Bool) (src : String) (respPath : System.FilePath) : IO Unit := do
+def answerLookup (env : Environment) (usedFileEnv : Bool) (src : String) (candidates? : Option (Array String))
+    (respPath : System.FilePath) : IO Unit := do
   let t0 ← IO.monoNanosNow
-  let (ok, thms, diags) ← elabLookupOnce env src
+  let (ok, thms, diags) ← elabLookupOnce env src candidates?
   let hasErr := diags.any (fun d => d.severity == "error")
   let t1 ← IO.monoNanosNow
   let out := Json.mkObj [
@@ -2102,13 +2113,15 @@ def answerLookup (env : Environment) (usedFileEnv : Bool) (src : String) (respPa
   writeResponse respPath out
 
 /-- A lookup against the worker's imports alone. -/
-def runLookupChild (baseEnv : Environment) (src : String) (respPath : System.FilePath) : IO Unit := do
-  answerLookup baseEnv false src respPath
+def runLookupChild (baseEnv : Environment) (src : String) (candidates? : Option (Array String))
+    (respPath : System.FilePath) : IO Unit := do
+  answerLookup baseEnv false src candidates? respPath
 
 /-- A lookup against the file as it is on disk: the parent has brought its checkpoints up to date, and the
 commands after the last one are elaborated here, so the statement sees every declaration of the file. -/
 def runLookupInFileChild (ictx : Parser.InputContext) (pstate0 : Parser.ModuleParserState)
-    (cstate0 : Command.State) (src : String) (respPath : System.FilePath) : IO Unit := do
+    (cstate0 : Command.State) (src : String) (candidates? : Option (Array String)) (respPath : System.FilePath) :
+    IO Unit := do
   let mut pstate := pstate0
   let mut cstate := cstate0
   while true do
@@ -2117,7 +2130,7 @@ def runLookupInFileChild (ictx : Parser.InputContext) (pstate0 : Parser.ModulePa
     cstate := step.stateAfter
     if step.isTerm then
       break
-  answerLookup cstate.env true src respPath
+  answerLookup cstate.env true src candidates? respPath
 
 private partial def cloneName : Name → Name
   | .anonymous => .anonymous
@@ -2503,9 +2516,11 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
   let inlineText? := (reqJson.getObjValAs? String "text").toOption
   let isOverlay := (reqJson.getObjValAs? Bool "overlay").toOption.getD false
 
+  -- Of a lookup by algebra key: the theorems to check, none the first time.
+  let candidates? := (reqJson.getObjValAs? (Array String) "candidates").toOption
   -- With a `file_path` or inline `text`, a lookup goes through the file's sync below, as a check does.
   if op == "lookup" && (str "file_path").isEmpty && inlineText?.isNone then
-    let cpid ← runChild respPath timeoutMs (runLookupChild sess.baseEnv (str "src") respPath)
+    let cpid ← runChild respPath timeoutMs (runLookupChild sess.baseEnv (str "src") candidates? respPath)
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid []
@@ -2724,7 +2739,8 @@ def dispatchRequest (sess : ReadySession) (stateRef : IO.Ref SessionMut) (nextId
     stateRef.set stMut
     let pstateStart := (cps.back?.map (·.parserAfter)).getD hdrParser
     let cstateStart := (cps.back?.map (·.stateAfter)).getD fileBase
-    let cpid ← runChild respPath timeoutMs (runLookupInFileChild ictx pstateStart cstateStart (str "src") respPath)
+    let cpid ← runChild respPath timeoutMs <|
+      runLookupInFileChild ictx pstateStart cstateStart (str "src") candidates? respPath
     if cpid == 0xffffffff then
       return forkFailedAck
     return childAck cpid counts

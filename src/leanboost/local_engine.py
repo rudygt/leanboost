@@ -44,7 +44,9 @@ WORKER_DIR = Path(__file__).resolve().parent / "worker"
 # In import order. The same list drives both the cache key and the build.
 WORKER_MODULES = (
     WORKER_DIR.parent / "scan" / "NormScan.lean",
+    WORKER_DIR.parent / "scan" / "AlgebraValue.lean",
     WORKER_DIR / "AlgebraKey.lean",
+    WORKER_DIR / "AlgebraApply.lean",
     WORKER_DIR / "ProofSnapshot.lean",
     WORKER_DIR / "Session.lean",
 )

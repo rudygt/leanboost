@@ -66,3 +66,12 @@ renamed and rearranged, all keep their key; before, 47 of 500 did. Of 1,500 with
 have the same key, and trying every permutation shows that each of those says the same. It misses 7 that also do, where a
 variable cancels, as in `x - x`. A statement with 40 variables of one type takes under 50 ms. The six files above come out
 the same to the letter.
+
+## In the lemma index (30 December 2026)
+
+`leanboost-lemmas lookup --algebraic` looks a statement up by this key. The scanner has no environment, so there the
+key knows types and instances by name (`AlgebraKey.byName`), and `lookup` computes it the same way. In the index of
+Mathlib and a project (327,065 usable theorems with a key), 1,531 groups of theorems, 3,427 together, say the same only
+to this key. Lean proved one from the other for 376 of 400 random pairs of them. Of the other 24, most say the same in
+another universe or in a form that the tactics tried do not reach; a few do not, such as `P ≈ Q` in Jacobian and in
+projective coordinates, where only the instance differs.

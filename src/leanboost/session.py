@@ -30,7 +30,7 @@ import textwrap
 import threading
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1017,6 +1017,7 @@ class FileSessionPool:
         file_path: Path | None = None,
         timeout: float = 60.0,
         text: str | None = None,
+        candidates: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """The `NormStmtExpr` key of `statement` elaborated against `imports` (`norm_key`, the key the lemma
         store gives a theorem) and its keys under every order of its universe parameters
@@ -1024,7 +1025,9 @@ class FileSessionPool:
         when `file_path` is a `module` file, boots a module worker so `importArts` omits `.olean.private`
         and subsequent `check` calls share the same parent. When the imports alone do not elaborate the
         statement, it is elaborated again after the whole of `file_path`. With `text`, `file_path` is
-        required and the retry sees the overlay's declarations and notation."""
+        required and the retry sees the overlay's declarations and notation. With `candidates`, also the
+        statement's `algebra_key`, and whether each of these theorems proves it (`algebra`)."""
+        extra: dict[str, Any] = {} if candidates is None else {"candidates": list(candidates)}
         if text is not None and file_path is None:
             raise ValueError("statement_key with text requires file_path")
         p = file_path.resolve() if file_path is not None and (text is not None or file_path.is_file()) else None
@@ -1055,7 +1058,7 @@ class FileSessionPool:
                     lambda w: w.spec.imports_sig == imports_sig and (budget <= 0 or w.parent_dirty_kib() <= budget)))
                 if w is None:
                     w = stack.enter_context(lease(restart)).worker
-                return w.execute({"op": "lookup", "src": src}, timeout=timeout), w
+                return w.execute({"op": "lookup", "src": src, **extra}, timeout=timeout), w
 
         def run(force_restart: bool) -> dict[str, Any]:
             header_errors: list[Any] | None = None
@@ -1070,7 +1073,7 @@ class FileSessionPool:
                                   for d in res.get("diagnostics") or [])
                 if not res.get("ok") and p is not None and (text is not None or not parse_error):
                     # The file's own worker, as a check uses: another with the same imports may differ in header.
-                    in_file_payload: dict[str, Any] = {"op": "lookup", "src": src, "file_path": str(p)}
+                    in_file_payload: dict[str, Any] = {"op": "lookup", "src": src, "file_path": str(p), **extra}
                     if text is not None:
                         in_file_payload["text"] = text
                     in_file = self._execute(p, in_file_payload, timeout, restart_file)
@@ -1087,6 +1090,7 @@ class FileSessionPool:
                         "level_params": thms[0].get("level_params", []),
                         "source": src,
                         "used_file_env": bool(res.get("used_file_env")),
+                        **{k: thms[0].get(k) for k in ("algebra_key", "identity", "algebra") if extra},
                     }
                 diags = res.get("diagnostics") or []
                 errors.append(diags[0]["message"] if diags else str(res.get("error") or res))
@@ -1488,6 +1492,7 @@ def serve_daemon(
                         file_path=fp,
                         timeout=float(req.get("timeout", 60.0)),
                         text=text,
+                        candidates=req.get("candidates"),
                     )
                 else:
                     res = {"ok": False, "error": f"Unknown op: {op!r}"}

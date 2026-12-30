@@ -4,7 +4,8 @@
 rescanning only the modules rebuilt since the last index. `lookup` elaborates a statement in a warm session
 worker, takes its normalized key (`NormStmtExpr`: binder names, universe names, implicit versus explicit
 binders and `>`/`≥`/`≠` versus `<`/`≤`/`¬ =` do not matter; binder order does) and lists every theorem with
-that key; `--name` searches names instead. `dups` lists the theorems
+that key; `--algebraic` adds those that say the same up to ring arithmetic and the order of variables and
+hypotheses (`AlgebraKey`), checked by Lean; `--name` searches names instead. `dups` lists the theorems
 of some modules whose statement is already proved elsewhere.
 """
 
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +39,7 @@ from .toolchain import (
 )
 
 SCAN_DIR = Path(__file__).resolve().parent / "scan"
+KEY_MODULES = (SCAN_DIR / "NormScan.lean", SCAN_DIR / "AlgebraValue.lean")
 
 
 def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str, str]:
@@ -45,11 +49,10 @@ def lean_tool_env(sysroot: Path, lean_path: list[str] | None = None) -> dict[str
 
 
 def scan_binary(sysroot: Path) -> Path:
-    """`scan/Scan.lean` linked with `scan/NormScan.lean`, built once per toolchain and source."""
-    norm_scan = SCAN_DIR / "NormScan.lean"
+    """`scan/Scan.lean` linked with the keys' modules, built once per toolchain and source."""
     main_src = (SCAN_DIR / "Scan.lean").read_text(encoding="utf-8")
     h = hashlib.sha256(str(sysroot).encode())
-    for mod, src in [("NormScan", norm_scan.read_text(encoding="utf-8")), ("Main", main_src)]:
+    for mod, src in [*((m.stem, m.read_text(encoding="utf-8")) for m in KEY_MODULES), ("Main", main_src)]:
         h.update(f"\0{mod}\0{src}".encode())
     out = CACHE_ROOT / "bin" / f"scan-{h.hexdigest()[:16]}"
     exe = out / "leanboost-scan"
@@ -57,10 +60,10 @@ def scan_binary(sysroot: Path) -> Path:
         return exe
     out.mkdir(parents=True, exist_ok=True)
     bin_dir, env = sysroot / "bin", lean_tool_env(sysroot, [str(out)])
-    norm_scan_o = compile_module(sysroot, norm_scan, out, env)
+    objects = [compile_module(sysroot, m, out, env) for m in KEY_MODULES]
     (out / "Main.lean").write_text(main_src, encoding="utf-8")
     subprocess.run([bin_dir / "lean", "-c", "Main.c", "Main.lean"], cwd=out, env=env, check=True)
-    subprocess.run([bin_dir / "leanc", "-O2", norm_scan_o, "Main.c", "-o", "leanboost-scan.tmp", "-lleanshared",
+    subprocess.run([bin_dir / "leanc", "-O2", *objects, "Main.c", "-o", "leanboost-scan.tmp", "-lleanshared",
                     f"-Wl,-rpath,{sysroot / 'lib' / 'lean'}"], cwd=out, env=env, check=True)
     os.replace(out / "leanboost-scan.tmp", exe)
     return exe
@@ -117,10 +120,17 @@ def built_modules(checkout: Path, *, dependencies: bool = True) -> list[ModuleFi
     return mods
 
 
-def scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
-    """Stream-scan the modules' `.olean` parts (public, server, private)."""
+def scan(sysroot: Path, modules: list[ModuleFile], jobs: int | None = None) -> list[CatalogRow]:
+    """Stream-scan the modules' `.olean` parts (public, server, private), many modules in several processes."""
     if not modules:
         return []
+    scan_binary(sysroot)  # built once, before they need it
+    jobs = min(jobs or max(1, min(8, (os.cpu_count() or 1) // 2)), (len(modules) + 99) // 100)
+    with ThreadPoolExecutor(jobs) as pool:
+        return [r for rows in pool.map(lambda i: _scan(sysroot, modules[i::jobs]), range(jobs)) for r in rows]
+
+
+def _scan(sysroot: Path, modules: list[ModuleFile]) -> list[CatalogRow]:
     def parts(m: ModuleFile) -> list[str]:
         server, private = Path(f"{m.olean}.server"), Path(f"{m.olean}.private")
         return [str(server), str(private)] if server.is_file() else ["", ""]
@@ -161,13 +171,16 @@ def index(checkout: Path, *, dependencies: bool = True) -> dict[str, Any]:
 
 
 def statement_key(checkout: Path, statement: str, imports: tuple[str, ...], opens: tuple[str, ...], *,
-                  file_path: Path | None, timeout: float) -> dict[str, Any]:
-    """The statement's key, from the checkout's session daemon (started if needed)."""
+                  file_path: Path | None, timeout: float, candidates: list[str] | None = None) -> dict[str, Any]:
+    """The statement's key, from the checkout's session daemon (started if needed). With `candidates`, also its
+    algebra key, and whether each of these theorems proves it."""
     sock = ensure_daemon(default_session_dir(checkout), checkout)
     req: dict[str, Any] = {"op": "statement_key", "statement": statement, "imports": list(imports),
                            "opens": list(opens), "timeout": timeout}
     if file_path is not None:
         req["file_path"] = str(file_path.resolve())
+    if candidates is not None:
+        req["candidates"] = candidates
     return _rpc(sock, req, timeout + 120)
 
 
@@ -253,10 +266,19 @@ def cmd_lookup(args: argparse.Namespace) -> int:
     file_path = Path(args.file) if args.file else None
     default = ("Mathlib",) if dependency_dir(checkout, "mathlib") else ("Init",)
     imports = (*(file_imports(file_path) if file_path else ()), *args.imports) or default
+    if args.algebraic and not catalogs[0].has_algebra_keys():
+        print("leanboost-lemmas: the catalog has no algebra keys yet; run `leanboost-lemmas index` first",
+              file=sys.stderr)
+        return 2
+
+    def ask(candidates: list[str] | None) -> dict[str, Any]:
+        more = {} if candidates is None else {"candidates": candidates}
+        return statement_key(checkout, args.statement, imports, tuple(args.opens), file_path=file_path,
+                             timeout=args.timeout, **more)
+
     t = time.monotonic()
     try:
-        key = statement_key(checkout, args.statement, imports, tuple(args.opens), file_path=file_path,
-                            timeout=args.timeout)
+        key = ask([] if args.algebraic else None)
     except ConnectionError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}) if args.json else f"leanboost-lemmas lookup: {exc}", file=sys.stderr)
         return 3
@@ -267,16 +289,75 @@ def cmd_lookup(args: argparse.Namespace) -> int:
     keys = key.get("norm_keys_any_level_order") or [key["norm_key"]]
     rows = _merged([c.by_keys(keys) for c in catalogs])
     shown = [r for r in rows if args.all or r["kind"] != "aux"]
+    algebraic = _algebraic(args, key, catalogs, {r["decl_name"] for r in rows}, ask) if args.algebraic else {}
     if args.json:
-        print(json.dumps({**key, "wall_ms": round(wall * 1000, 1), "matches": shown}))
-        return 0 if shown else 1
+        print(json.dumps({**key, "wall_ms": round(wall * 1000, 1), "matches": shown, **algebraic}))
+        return 0 if shown or _any_proof(algebraic) else 1
     print(f"key {key['norm_key']}, elaborated in {wall:.2f} s: {len(shown)} match(es)")
     for r in shown:
         reordered = "\t[universe parameters in another order]" if r["norm_key"] != key["norm_key"] else ""
         print(describe(r) + reordered)
     if hidden := len(rows) - len(shown):
         print(f"({hidden} internal declaration(s) with this statement hidden; --all lists them)")
-    return 0 if shown else 1
+    if args.algebraic:
+        _print_algebraic(algebraic, bool(key.get("identity")))
+    return 0 if shown or _any_proof(algebraic) else 1
+
+
+def _algebraic(args: argparse.Namespace, key: dict[str, Any], catalogs: list[Catalog], exact: set[str],
+               ask: Callable[[list[str]], dict[str, Any]]) -> dict[str, Any]:
+    """The theorems with the statement's algebra key that are no `exact` match, each with what Lean says of it.
+
+    The key only suggests. Lean applies each theorem to the statement's own variables and has to prove it."""
+    def alone(answer: dict[str, Any]) -> str | None:
+        checked = (answer.get("algebra") or {}).get("checked") or []
+        return next((c["proof"] for c in checked if "decl_name" not in c), None)
+
+    if key.get("identity"):  # no theorem with this key is in the index: all identities would have the same one
+        return {"arithmetic_proof": alone(key), "algebraic_matches": [], "algebraic_total": 0}
+    if key.get("algebra_key") is None:
+        return {"algebraic_error": "this statement has no algebra key: it is too large, or the session daemon is from "
+                                   "an older leanboost (`leanboost-session stop` ends it)",
+                "algebraic_matches": [], "algebraic_total": 0}
+    rows = [r for r in _merged([c.by_algebra_key(key["algebra_key"]) for c in catalogs if c.has_algebra_keys()])
+            if r["decl_name"] not in exact]
+    first = rows[: min(args.limit, 20)]
+    proof = None
+    if first:
+        answer = ask([r["decl_name"] for r in first])
+        found, proof = answer.get("algebra") or {}, alone(answer)
+        checked = {c.get("decl_name"): c for c in found.get("checked") or []}
+        for r in first:
+            c = checked.get(r["decl_name"], {})
+            r["status"] = c.get("status", "not checked")
+            if "proof" in c:
+                r["proof"], r["intro"] = c["proof"], found.get("intro", [])
+        first.sort(key=lambda r: r["status"] != "proves")
+    return {"arithmetic_proof": proof, "algebraic_matches": first, "algebraic_total": len(rows)}
+
+
+def _any_proof(algebraic: dict[str, Any]) -> bool:
+    return bool(algebraic.get("arithmetic_proof")) or any(r["status"] == "proves"
+                                                        for r in algebraic.get("algebraic_matches", []))
+
+
+def _print_algebraic(found: dict[str, Any], identity: bool) -> None:
+    if error := found.get("algebraic_error"):
+        print(error)
+        return
+    if proof := found["arithmetic_proof"]:
+        print(f"arithmetic alone proves it: {proof}")
+    elif identity:
+        print("its two sides are equal by arithmetic, but Lean did not confirm it: a division by 0, perhaps")
+    if not identity:
+        rows = found["algebraic_matches"]
+        print("the same up to ring arithmetic and the order of variables and hypotheses: "
+              f"{found['algebraic_total']} more")
+        for r in rows:
+            says = f"proves it: {r['proof']}" if r["status"] == "proves" else f"[{r['status']}]"
+            print(f"{describe(r)}\t{says}")
+        if more := found["algebraic_total"] - len(rows):
+            print(f"({more} more not checked; --limit raises the cap, up to 20)")
 
 
 def cmd_dups(args: argparse.Namespace) -> int:
@@ -317,6 +398,9 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     p.add_argument("--file", help="elaborate in this file's context (its imports and local definitions)")
     p.add_argument("--import", dest="imports", action="append", default=[])
     p.add_argument("--open", dest="opens", action="append", default=[])
+    p.add_argument("--algebraic", action="store_true",
+                   help="also theorems that say the same up to ring arithmetic and the order of variables and "
+                        "hypotheses, each with the tactic by which Lean proves the statement from it")
     p.add_argument("--checkout", type=Path)
     p.add_argument("--catalog", dest="catalogs", type=Path, action="append", default=[],
                    help="also search this catalog, read-only, after the checkout's (repeatable)")
